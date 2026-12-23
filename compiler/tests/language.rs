@@ -445,3 +445,165 @@ fn generic_layout_limits_are_not_bypassed_by_absent_payload() {
     );
     assert_eq!(check(&deeply_nested).unwrap_err().code, "PAR-002");
 }
+
+#[test]
+fn generic_functions_are_concretely_specialized_and_deduplicated() {
+    let src = r#"
+        type CustomerId=distinct UInt64
+        type InvoiceId=distinct UInt64
+        struct Row{id:CustomerId}
+        enum State{Missing Found(row:Row)}
+        fn id<T>(v:T)->T{return v}
+        fn present<T>(v:T)->Optional<T>{return Optional<T>.Some(value:v)}
+        fn right<A,B>(a:A,b:B)->B{return id::<B>(b)}
+        fn inspect<T>(v:Optional<T>)->T {
+            match v{Optional<T>.Some(x)=>{return x} None=>{return inspect::<T>(v)}}
+        }
+        fn main(){
+            let a=id::<Int>(1)
+            let b=id::<Int64>(2)
+            let c=id::<CustomerId>(CustomerId(42))
+            let d=id::<InvoiceId>(InvoiceId(3))
+            let e=id::<Optional<Int>>(Optional<Int64>.None())
+            let f=id::<Optional<Int64>>(Optional<Int>.None())
+            let row=right::<Int,Row>(a,Row(id:c))
+            let state=id::<State>(State.Found(row:row))
+            let x=inspect::<CustomerId>(present::<CustomerId>(c))
+            let y=id::<Int>(id::<Int64>(a))
+            let less=1<2
+            let more=2>=1
+        }"#;
+    let ir = check(src).unwrap_or_else(|e| panic!("{}", e.render("test", src)));
+    let names = ir
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>();
+    for n in [
+        "id::<Int>",
+        "id::<CustomerId>",
+        "id::<InvoiceId>",
+        "id::<Optional<Int>>",
+        "id::<Row>",
+        "id::<State>",
+        "right::<Int,Row>",
+        "present::<CustomerId>",
+        "inspect::<CustomerId>",
+    ] {
+        assert_eq!(
+            names.iter().filter(|&&x| x == n).count(),
+            1,
+            "{n}: {names:?}"
+        );
+    }
+    assert_eq!(names.len(), 10);
+    assert_eq!(assembly(src).unwrap().1, assembly(src).unwrap().1);
+    let src = "fn f<T>(a:T,b:T)->T{return a+b} fn main(){let a=f::<Int8>(1,2)}";
+    assert!(check(src).is_ok());
+    let src="fn f<T>(a:T)->T{return a} fn marker<T>(){} fn main(){marker::<Bool>() let a=f::<Bool>(true)}";
+    assert!(check(src).is_ok());
+    let src="enum Choice{A B(v:Int)} fn pick<T>(T:T)->Int{match T{T.A=>{return 0} T.B(v)=>{return v}}} fn main(){let x=pick::<Choice>(Choice.B(v:42))}";
+    check(src).unwrap_or_else(|e| panic!("{}", e.render("test", src)));
+}
+#[test]
+fn generic_function_invalid_programs_fail_before_codegen() {
+    for src in [
+        "fn id<T>(v:T)->T{return v} fn main(){}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id(1)}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id<Int>(1)}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id::<Int,Bool>(1)}",
+        "fn id<T,U>(v:T)->T{return v} fn main(){let x=id::<Int>(1)}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id::<Int>(true)}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id::<Int>()}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id::<Missing>(1)}",
+        "fn id<T>(v:T)->T{return v} fn main(){let x=id::<Unit>(1)}",
+        "fn f<T>(){} fn main(){f::<Optional<Unit>>()}",
+        "fn f<T>(){} fn main(){f::<Optional<Any>>()}",
+        "fn f<T>(){} fn main(){f::<Optional<Missing>>()}",
+        "fn f<T>(){} fn main(){f::<Optional<Optional<Optional<Optional<Optional<Optional<Optional<Optional<Int>>>>>>>>>()}",
+        "fn f<T,T>(v:T)->T{return v} fn main(){let a=f::<Int,Int>(1)}",
+        "fn f<T,U,V,W,X>(){} fn main(){}",
+        "fn f<T>(){} fn main(){f::<Int,Int,Int,Int,Int>()}",
+        "fn f<> (){} fn main(){}",
+        "fn f<T,>(){} fn main(){f::<Int>()}",
+        "fn f<T>(){} fn main(){f::<>()}",
+        "fn f<T>(){} fn main(){f::<Int,>()}",
+        "fn f<T:Trait>(){} fn main(){}",
+        "fn f<T>() where T:Trait {} fn main(){}",
+        "fn f<Int>(){} fn main(){f::<Int>()}",
+        "fn f<Optional>(){} fn main(){f::<Int>()}",
+        "fn f<_>(){} fn main(){f::<Int>()}",
+        "fn f<Result>(){} fn main(){f::<Int>()}",
+        "type T=distinct Int fn f<T>(){} fn main(){f::<Int>()}",
+        "struct T{v:Int} fn f<T>(){} fn main(){f::<Int>()}",
+        "fn T(){} fn f<T>(){} fn main(){f::<Int>()}",
+        "fn T<T>(){} fn main(){T::<Int>()}",
+        "fn main<T>(){}",
+        "fn Int<T>(){} fn main(){Int::<Int>()}",
+        "type f=distinct Int fn f<T>(){} fn main(){f::<Int>()}",
+        "fn f<T>(){} fn f(){} fn main(){f::<Int>()}",
+        "fn f<T>(){} fn f<U>(){} fn main(){f::<Int>()}",
+        "fn actual(x:Int){} fn main(){actual::<Int>(1)}",
+        "fn main(){missing::<Int>()}",
+        "fn main(){let x=Optional::<Int>()}",
+        "fn main(){let x=Int::<Int>(1)}",
+        "fn main(){let x=1 ::<Int>()}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::<Int>}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::<Int>(value:1)}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::<Int>(1) let y:Bool=x}",
+        "fn f<T>(x:T)->T{return true} fn main(){let x=f::<Int>(1)}",
+        "fn f<T>(x:T)->Missing{return x} fn main(){let x=f::<Int>(1)}",
+        "fn f<T>(x:T)->T{let y:Missing=x return x} fn main(){let x=f::<Int>(1)}",
+        "fn f<T>(x:T)->T{return T(x)} fn main(){let x=f::<Int>(1)}",
+        "fn f<T>(x:T)->T{return x+x} fn main(){let x=f::<Bool>(true)}",
+        "fn f<T>(x:T)->T{return x+x} fn main(){if false{let x=f::<Bool>(true)} let x=f::<Int>(1)}",
+        "fn f<T>(x:T)->T{return x} fn main(){if false{let x=f::<Missing>(1)}}",
+        "type A=distinct Int type B=distinct Int fn f<T>(x:T)->T{return x} fn main(){let x=f::<A>(B(1))}",
+        "type A=distinct Int type B=distinct Int fn f<T>(x:T)->T{return x} fn main(){let x: B=f::<A>(A(1))}",
+        "fn f<T>(x:T)->Optional<T>{return Optional<Int>.None()} fn main(){let x=f::<Bool>(true)}",
+        "fn f<T>(x:Optional<T>)->T{match x{Some(v)=>{return v}}} fn main(){let x=f::<Int>(Optional<Int>.None())}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::<UInt8>(256)}",
+        "fn f<T>(x:T,y:T)->T{return x} fn main(){let x=f::<Int8>(Int8(1),Int16(1))}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::<Optional<Int>>(Optional<Bool>.None())}",
+        "fn f<T>(a:T,b:T,c:T,d:T,e:T,f:T)->T{return a} fn main(){let a=Optional<Int>.None() let x=f::<Optional<Int>>(a,a,a,a,a,a)}",
+        "struct Box<T>{v:T} fn main(){}",
+        "enum Box<T>{V(value:T)} fn main(){}",
+        "fn f<T>(){io.println(1)} fn main(){f::<Int>()}",
+        "fn f<T>(v:T)->T{return v} fn unused<T>(){f::<T>(true)} fn main(){let x=f::<Int>(1)}",
+        "fn f<T>(v:T)->T{return v} fn main(){let a=f::<Int>(1) let x=f::<Bool>(1)}",
+        "fn f<T>(){if true{f::<Missing>()}} fn main(){f::<Int>()}",
+        "fn f<T>(x:T)->T{return x} fn main(){let x=f::(1)}",
+    ]{
+        assert!(check(src).is_err(),"unexpected acceptance: {src}");
+    }
+}
+#[test]
+fn specialization_expansion_is_bounded_and_same_instance_recursion_deduplicates() {
+    let recursive = r#"fn go<T>(n:Int,v:T)->T {if n==0{return v} return again::<T>(n-1,v)}
+       fn again<T>(n:Int,v:T)->T{return go::<T>(n,v)}
+       fn main(){let x=go::<Optional<Int>>(5,Optional<Int>.Some(value:1))}"#;
+    let ir = check(recursive).unwrap();
+    assert_eq!(ir.functions.len(), 3);
+    let growing = "fn grow<T>(){grow::<Optional<T>>()} fn main(){grow::<Int>()}";
+    let error = check(growing).unwrap_err();
+    assert_eq!(error.code, "GEN-001");
+    assert!(error.render("test", growing).contains("expansion exceeds"));
+    let mut source = "fn marker<T>(){}".to_owned();
+    for i in 0..129 {
+        source.push_str(&format!("type Id{i}=distinct Int "));
+    }
+    source.push_str("fn main(){");
+    for i in 0..129 {
+        source.push_str(&format!("marker::<Id{i}>() "));
+    }
+    source.push('}');
+    let valid = source.replace("marker::<Id128>() ", "");
+    assert!(check(&valid).is_ok());
+    let error = check(&source).unwrap_err();
+    assert_eq!(error.code, "GEN-001");
+    assert!(error.render("test", &source).contains("limit 128"));
+    let key_growing = "fn grow<T>(){grow::<Result<T,T>>()} fn main(){grow::<Int>()}";
+    let error = check(key_growing).unwrap_err();
+    assert_eq!(error.code, "GEN-001");
+    assert!(error.render("test", key_growing).contains("2048"));
+}

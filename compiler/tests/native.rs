@@ -685,3 +685,52 @@ fn generic_optional_inactive_payload_and_bad_tag_are_hardened() {
     assert_eq!(out.status.signal(), Some(4));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn user_generic_functions_preserve_native_nominal_and_aggregate_abi() {
+    let src = r#"import std.io
+        type Id=distinct UInt64
+        type Invoice=distinct UInt64
+        struct Row{id:Id name:String}
+        enum Value{Empty Present(row:Row)}
+        fn id<T>(v:T)->T{return v}
+        fn right<A,B>(a:A,b:B)->B{return id::<B>(b)}
+        fn go<T>(n:Int,v:T)->T{if n==0{return v} return again::<T>(n-1,v)}
+        fn again<T>(n:Int,v:T)->T{return go::<T>(n,v)}
+        fn wrap<T,E>(v:T,err:E,good:Bool)->Result<Optional<T>,E>{
+            if good{return Result<Optional<T>,E>.Ok(value:Optional<T>.Some(value:v))}
+            return Result<Optional<T>,E>.Err(error:err)
+        }
+        fn show<T>(v:Optional<T>)->T{match v{Optional<T>.Some(value)=>{return value} None=>{return show::<T>(v)}}}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn main(){
+            io.println(id::<Int>(mark(1)))
+            io.println(id::<Int64>(2))
+            io.println(id::<UInt64>(18446744073709551615))
+            io.println(id::<Bool>(true))
+            io.println(id::<String>("hello"))
+            io.println(unwrap(id::<Id>(Id(42))))
+            io.println(right::<Int,Int>(mark(3),mark(4)))
+            var v=go::<Value>(5,Value.Present(row:Row(id:Id(99),name:"Ada")))
+            let copy=v
+            v=Value.Empty()
+            match copy {Empty=>{io.println(false)} Present(row)=>{io.println(row.name) io.println(unwrap(row.id))}}
+            let response=wrap::<Row,Invoice>(Row(id:Id(77),name:"Ivy"),Invoice(88),true)
+            match response{Ok(o)=>{let row=show::<Row>(o) io.println(row.name) io.println(unwrap(row.id))} Err(_)=>{io.println(false)}}
+            match wrap::<Row,Invoice>(Row(id:Id(77),name:"Ivy"),Invoice(88),false){Ok(_)=>{io.println(false)} Err(e)=>{io.println(unwrap(e))}}
+            let n=id::<Int>(id::<Int64>(5))
+            io.println(n<6 && n>=5)
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"1\n1\n2\n18446744073709551615\ntrue\nhello\n42\n3\n4\n4\nAda\n99\nIvy\n77\n88\ntrue\n"
+    );
+}
+#[test]
+fn concrete_specialization_retains_checked_arithmetic() {
+    let src = "fn add<T>(a:T,b:T)->T{return a+b} fn main(){let n=add::<Int8>(127,1)}";
+    let out = run(src);
+    assert_eq!(out.status.code(), Some(70));
+}

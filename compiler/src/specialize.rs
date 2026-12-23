@@ -1,0 +1,386 @@
+//! Closed, deterministic AST specialization. No generic values reach typed IR.
+//! Every concrete clone is subsequently checked by ordinary semantic analysis.
+//! Templates carry no universal proof or runtime type erasure.
+use crate::{
+    ast::*,
+    diag::{Diagnostic, Result},
+    types::Primitive,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_SPECIALIZATIONS: usize = 128;
+const MAX_EXPANSION_DEPTH: usize = 32;
+const MAX_TYPE_KEY: usize = 2048;
+const MAX_CONCRETE_GENERIC_TYPES: usize = 512;
+
+fn err(msg: impl Into<String>, span: &Span) -> Diagnostic {
+    Diagnostic::new("GEN-001", msg, span.clone())
+}
+fn reserved(name: &str) -> bool {
+    Primitive::from_name(name).is_some()
+        || matches!(
+            name,
+            "Unit" | "Optional" | "Result" | "unwrap" | "any" | "Any" | "main" | "io" | "_"
+        )
+}
+type Substitution = BTreeMap<String, String>;
+struct Job {
+    key: String,
+    template: String,
+    substitution: Substitution,
+    depth: usize,
+}
+struct Expander {
+    templates: BTreeMap<String, Function>,
+    known_types: BTreeSet<String>,
+    parsed_types: BTreeMap<String, GenericInstance>,
+    concrete_types: BTreeMap<String, GenericInstance>,
+    scheduled: BTreeSet<String>,
+    used_templates: BTreeSet<String>,
+    jobs: VecDeque<Job>,
+}
+impl Expander {
+    fn type_name(&mut self, name: &str, span: &Span, subst: &Substitution) -> Result<String> {
+        if let Some(v) = subst.get(name) {
+            return Ok(v.clone());
+        }
+        if let Some(generic) = self.parsed_types.get(name).cloned() {
+            let mut args = Vec::with_capacity(generic.args.len());
+            for arg in generic.args {
+                let name = self.type_name(&arg.name, &arg.span, subst)?;
+                args.push(TypeRef {
+                    name,
+                    span: arg.span,
+                });
+            }
+            let key = format!(
+                "{}<{}>",
+                generic.base,
+                args.iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            if key.len() > MAX_TYPE_KEY {
+                return Err(err(
+                    "concrete type specialization key exceeds 2048 characters",
+                    span,
+                ));
+            }
+            if !self.concrete_types.contains_key(&key) {
+                if self.concrete_types.len() >= MAX_CONCRETE_GENERIC_TYPES {
+                    return Err(err(
+                        "too many concrete Optional/Result specializations (limit 512)",
+                        span,
+                    ));
+                }
+                self.concrete_types.insert(
+                    key.clone(),
+                    GenericInstance {
+                        name: key.clone(),
+                        base: generic.base,
+                        args,
+                        span: span.clone(),
+                    },
+                );
+            }
+            return Ok(key);
+        }
+        Ok(name.to_owned())
+    }
+    fn ty(&mut self, ty: &mut TypeRef, subst: &Substitution) -> Result<()> {
+        ty.name = self.type_name(&ty.name, &ty.span, subst)?;
+        Ok(())
+    }
+    fn qualified(&mut self, name: &mut String, span: &Span, subst: &Substitution) -> Result<()> {
+        if let Some((base, variant)) = name.split_once('.') {
+            if self.parsed_types.contains_key(base) {
+                let base = self.type_name(base, span, subst)?;
+                *name = format!("{base}.{variant}");
+            }
+        }
+        Ok(())
+    }
+    fn validate_arg(&self, ty: &TypeRef) -> Result<()> {
+        if ty.name == "Unit" {
+            return Err(err(
+                "Unit is not a generic function type argument in this milestone",
+                &ty.span,
+            ));
+        }
+        if Primitive::from_name(&ty.name).is_some()
+            || self.known_types.contains(&ty.name)
+            || self.concrete_types.contains_key(&ty.name)
+        {
+            Ok(())
+        } else {
+            Err(err(
+                format!("unknown or unsupported generic type argument '{}'", ty.name),
+                &ty.span,
+            ))
+        }
+    }
+    fn request(
+        &mut self,
+        name: &str,
+        args: &mut [TypeRef],
+        span: &Span,
+        subst: &Substitution,
+        depth: usize,
+    ) -> Result<String> {
+        let template = self
+            .templates
+            .get(name)
+            .ok_or_else(|| err(format!("'{name}' is not a generic function"), span))?;
+        let params = template.type_params.clone();
+        if params.len() != args.len() {
+            return Err(err(
+                format!(
+                    "'{name}' expects {} type arguments, got {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        for ty in &mut *args {
+            self.ty(ty, subst)?;
+            self.validate_arg(ty)?;
+        }
+        let key = format!(
+            "{name}::<{}>",
+            args.iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if key.len() > MAX_TYPE_KEY {
+            return Err(err(
+                "function specialization key exceeds 2048 characters",
+                span,
+            ));
+        }
+        if !self.scheduled.contains(&key) {
+            if depth > MAX_EXPANSION_DEPTH {
+                return Err(err("generic expansion exceeds 32 specialization levels (possibly expanding recursion)",span));
+            }
+            if self.scheduled.len() >= MAX_SPECIALIZATIONS {
+                return Err(err(
+                    "too many generic function specializations (limit 128)",
+                    span,
+                ));
+            }
+            self.scheduled.insert(key.clone());
+            self.used_templates.insert(name.to_owned());
+            let substitution = params
+                .iter()
+                .zip(args.iter())
+                .map(|((n, _), t)| (n.clone(), t.name.clone()))
+                .collect();
+            self.jobs.push_back(Job {
+                key: key.clone(),
+                template: name.to_owned(),
+                substitution,
+                depth,
+            });
+        }
+        Ok(key)
+    }
+    fn expression(&mut self, e: &mut Expr, subst: &Substitution, depth: usize) -> Result<()> {
+        match &mut e.kind {
+            ExprKind::GenericCall(name, types, args) => {
+                let key = self.request(name, types, &e.span, subst, depth + 1)?;
+                for value in args.iter_mut() {
+                    self.expression(value, subst, depth)?;
+                }
+                e.kind = ExprKind::Call(key, std::mem::take(args));
+            }
+            ExprKind::Call(name, args) => {
+                if self.templates.contains_key(name) {
+                    return Err(err(
+                        format!("generic function '{name}' requires explicit ::<type arguments>"),
+                        &e.span,
+                    ));
+                }
+                if subst.contains_key(name) {
+                    return Err(err(
+                        format!("type parameter '{name}' is not a callable constructor"),
+                        &e.span,
+                    ));
+                }
+                self.qualified(name, &e.span, subst)?;
+                for value in args {
+                    self.expression(value, subst, depth)?;
+                }
+            }
+            ExprKind::Construct(name, fields) => {
+                if subst.contains_key(name) {
+                    return Err(err(
+                        format!("type parameter '{name}' is not a concrete constructor"),
+                        &e.span,
+                    ));
+                }
+                self.qualified(name, &e.span, subst)?;
+                for field in fields {
+                    self.expression(&mut field.value, subst, depth)?;
+                }
+            }
+            ExprKind::Unary(_, v) | ExprKind::Field(v, _, _) => self.expression(v, subst, depth)?,
+            ExprKind::Binary(_, a, b) => {
+                self.expression(a, subst, depth)?;
+                self.expression(b, subst, depth)?;
+            }
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::Name(_) => {}
+        }
+        Ok(())
+    }
+    fn statements(&mut self, stmts: &mut [Stmt], subst: &Substitution, depth: usize) -> Result<()> {
+        for s in stmts {
+            match &mut s.kind {
+                StmtKind::Bind {
+                    annotation, init, ..
+                } => {
+                    if let Some(ty) = annotation {
+                        self.ty(ty, subst)?;
+                    }
+                    self.expression(init, subst, depth)?;
+                }
+                StmtKind::Assign { value, .. } | StmtKind::Expr(value) => {
+                    self.expression(value, subst, depth)?
+                }
+                StmtKind::Return(value) => {
+                    if let Some(v) = value {
+                        self.expression(v, subst, depth)?;
+                    }
+                }
+                StmtKind::If { condition, yes, no } => {
+                    self.expression(condition, subst, depth)?;
+                    self.statements(yes, subst, depth)?;
+                    self.statements(no, subst, depth)?;
+                }
+                StmtKind::While { condition, body } => {
+                    self.expression(condition, subst, depth)?;
+                    self.statements(body, subst, depth)?;
+                }
+                StmtKind::Match { value, arms } => {
+                    self.expression(value, subst, depth)?;
+                    for arm in arms {
+                        if let Some(q) = &mut arm.qualifier {
+                            *q = self.type_name(q, &arm.span, subst)?;
+                        }
+                        self.statements(&mut arm.body, subst, depth)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn function(&mut self, f: &mut Function, subst: &Substitution, depth: usize) -> Result<()> {
+        for arg in &mut f.args {
+            self.ty(&mut arg.ty, subst)?;
+        }
+        self.ty(&mut f.result, subst)?;
+        self.statements(&mut f.body, subst, depth)
+    }
+}
+pub fn expand(mut p: Program) -> Result<Program> {
+    let mut known_types = BTreeSet::new();
+    for n in p
+        .distinct
+        .iter()
+        .map(|d| &d.name)
+        .chain(p.structs.iter().map(|d| &d.name))
+        .chain(p.enums.iter().map(|d| &d.name))
+    {
+        known_types.insert(n.clone());
+    }
+    let mut function_names = BTreeSet::new();
+    for f in &p.functions {
+        if !function_names.insert(f.name.clone()) {
+            return Err(Diagnostic::new(
+                "NAME-002",
+                format!("duplicate function '{}'", f.name),
+                f.span.clone(),
+            ));
+        }
+    }
+    let mut templates = BTreeMap::new();
+    let mut functions = Vec::new();
+    for f in std::mem::take(&mut p.functions) {
+        if f.type_params.is_empty() {
+            functions.push(f);
+            continue;
+        }
+        if reserved(&f.name) || known_types.contains(&f.name) {
+            return Err(err(
+                format!("invalid or conflicting generic function name '{}'", f.name),
+                &f.span,
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for (n, span) in &f.type_params {
+            if reserved(n)
+                || known_types.contains(n)
+                || function_names.contains(n)
+                || !seen.insert(n.clone())
+            {
+                return Err(err(
+                    format!("duplicate or conflicting generic type parameter '{n}'"),
+                    span,
+                ));
+            }
+        }
+        templates.insert(f.name.clone(), f);
+    }
+    let parsed_types = std::mem::take(&mut p.generic_instances)
+        .into_iter()
+        .map(|t| (t.name.clone(), t))
+        .collect();
+    let mut e = Expander {
+        templates,
+        known_types,
+        parsed_types,
+        concrete_types: BTreeMap::new(),
+        scheduled: BTreeSet::new(),
+        used_templates: BTreeSet::new(),
+        jobs: VecDeque::new(),
+    };
+    let empty = Substitution::new();
+    for d in &mut p.distinct {
+        e.ty(&mut d.base, &empty)?;
+    }
+    for d in &mut p.structs {
+        for f in &mut d.fields {
+            e.ty(&mut f.ty, &empty)?;
+        }
+    }
+    for d in &mut p.enums {
+        for v in &mut d.variants {
+            for f in &mut v.fields {
+                e.ty(&mut f.ty, &empty)?;
+            }
+        }
+    }
+    for f in &mut functions {
+        e.function(f, &empty, 0)?;
+    }
+    while let Some(job) = e.jobs.pop_front() {
+        let mut f = e
+            .templates
+            .get(&job.template)
+            .expect("scheduled known template")
+            .clone();
+        f.name = job.key;
+        f.type_params.clear();
+        e.function(&mut f, &job.substitution, job.depth)?;
+        functions.push(f);
+    }
+    for (name, f) in &e.templates {
+        if !e.used_templates.contains(name) {
+            return Err(err(format!("generic function '{name}' has no checked concrete specialization; instantiate it explicitly"),&f.span));
+        }
+    }
+    p.functions = functions;
+    p.generic_instances = e.concrete_types.into_values().collect();
+    Ok(p)
+}

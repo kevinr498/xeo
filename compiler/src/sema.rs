@@ -929,6 +929,9 @@ impl Checker<'_> {
                     })?;
                 (field.ty.clone(), I::Field(Box::new(v), field.offset))
             }
+            A::GenericCall(_, _, _) => {
+                unreachable!("generic calls must be specialized before semantic analysis")
+            }
             A::Call(name, args) => {
                 if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)? {
                     if !variant.fields.is_empty() || !args.is_empty() {

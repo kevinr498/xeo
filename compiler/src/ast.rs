@@ -91,6 +91,7 @@ pub enum ExprKind {
     String(String),
     Name(String),
     Call(String, Vec<Expr>),
+    GenericCall(String, Vec<TypeRef>, Vec<Expr>),
     Construct(String, Vec<FieldInit>),
     Field(Box<Expr>, String, Span),
     Binary(Bin, Box<Expr>, Box<Expr>),
@@ -139,6 +140,7 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,
+    pub type_params: Vec<(String, Span)>,
     pub args: Vec<Param>,
     pub result: TypeRef,
     pub body: Vec<Stmt>,

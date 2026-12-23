@@ -1,0 +1,11 @@
+# Verified Xeo 0.6.0 explicit generic functions — December 2026
+
+Experimental Linux x86-64 native console compiler. No additional external capabilities were enabled.
+
+- User-defined function templates accept one to four explicitly named type parameters and explicit `::<...>` arguments. Each scheduled concrete function instance is transformed to a closed AST and checked using ordinary semantic analysis before typed IR and native code generation. Concrete identities remain static, with canonical Int/Int64 aliases; no erasure or unrestricted dynamic value. Unused templates are rejected, not universally proven. Recursive specialization deduplicates existing instances, and new expansions are bounded (128 concrete function instances, depth 32, 512 concrete built-in Optional/Result types and 2,048-character keys).
+- Locked Rust suite **41/41 test functions** passed, including 64 new negative generic source programs, instance budget boundary checks, same-instance recursion and concrete aggregate/nominal/Optional/Result ABI tests; all prior numeric, typed layout and kernel sandbox regressions retained.
+- Independent locked release CLI **185/185** checks: 27 baseline, 45 numeric, 21 structs, 25 enums, 27 Optional/Result, and 40 generic functions. New cases include each integer width, Bool, String, alias reuse and repeat compilation, nested and multiple type arguments, nominal distinction, by-value struct and typed Optional/Result outputs, fixed recursion, actual overflow trap, type/arity/capability errors, unsupported operations and growing recursion.
+- Hello static ELF remains **8,640 bytes**, SHA256 `ce8d0099a18a6e79b99a625a5aa458d4e352d3aa7b6055bb60f6078d09196bcf`. Generic example **8,672 bytes**, SHA256 `501f76abbd17f0ca7093e1eee0b3a18d0264c9313793c858637dcc1f85e80dfd`, prints 42 and Xeo generic functions.
+- Scope is closed concrete function specialization, not universal generic checking, inference, arbitrary generic structs/enums/traits, heap ownership, typed exceptions, full capability enforcement, web/database or SMT verification. Native console seccomp profile remains unchanged.
+
+See [the generic functions reference](../specification/generic-functions.md). This is not a production security audit.

@@ -1,8 +1,8 @@
-# Xeo language specification — draft 0.5
+# Xeo language specification — draft 0.6
 
 **Secure by design. Correct by construction.**
 
-Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3 and [enums-match.md](enums-match.md) for 0.4 and [optional-result.md](optional-result.md) for 0.5. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
+Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3 and [enums-match.md](enums-match.md) for 0.4 and [optional-result.md](optional-result.md) for 0.5 and [generic-functions.md](generic-functions.md) for 0.6. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
 
 Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project declaration: `xeo.toml`; locked package graph: `xeo.lock`. Compiler initially written in Rust, independently parses Xeo, checks its own types and emits a typed IR and native machine instructions. Assembly used as a machine-code backend is not source-to-source translation into another general-purpose language. Proposed licence: Apache-2.0. Eventual self-hosting is a separate milestone.
 
@@ -13,6 +13,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.3 finite typed value structures](structs.md)
 - [Implemented 0.4 algebraic enums and exhaustive match statements](enums-match.md)
 - [Implemented 0.5 built-in Optional and Result values](optional-result.md)
+- [Implemented 0.6 explicit user-defined generic functions](generic-functions.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

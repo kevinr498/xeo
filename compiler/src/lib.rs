@@ -5,6 +5,7 @@ pub mod ir;
 mod lexer;
 mod parser;
 mod sema;
+mod specialize;
 pub mod types;
 
 use diag::{Diagnostic, Result};
@@ -28,7 +29,7 @@ pub fn check(source: &str) -> Result<ir::Program> {
         ));
     }
     let ast = parser::parse(tokens)?;
-    sema::lower(&ast)
+    sema::lower(&specialize::expand(ast)?)
 }
 
 /// Produce target machine assembly from the typed, resolved IR. GNU assembler

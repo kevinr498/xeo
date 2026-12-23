@@ -1,0 +1,20 @@
+import std.io
+
+type CustomerId = distinct UInt64
+
+fn identity<T>(value: T) -> T {
+    return value
+}
+
+fn present<T>(value: T) -> Optional<T> {
+    return Optional<T>.Some(value: identity::<T>(value))
+}
+
+fn main() {
+    let id = identity::<CustomerId>(CustomerId(42))
+    match present::<CustomerId>(id) {
+        Some(customer) => { io.println(unwrap(customer)) }
+        None => { io.println("Not found") }
+    }
+    io.println(identity::<String>("Xeo generic functions"))
+}

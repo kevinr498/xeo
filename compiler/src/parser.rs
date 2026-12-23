@@ -258,6 +258,22 @@ impl Parser {
             .span
             .start;
         let (name, _) = self.name()?;
+        let mut type_params = Vec::new();
+        if self.eat(&T::Lt) {
+            loop {
+                type_params.push(self.name()?);
+                if type_params.len() > 4 {
+                    return Err(self.err(
+                        "GEN-001",
+                        "generic function supports at most four type parameters",
+                    ));
+                }
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+            }
+            self.expect(&T::Gt, "'>' after type parameters")?;
+        }
         self.expect(&T::LParen, "'('")?;
         let mut args = Vec::new();
         if !self.at(&T::RParen) {
@@ -290,6 +306,7 @@ impl Parser {
         let end = self.tokens[self.i - 1].span.end;
         Ok(Function {
             name,
+            type_params,
             args,
             result,
             body,
@@ -516,7 +533,7 @@ impl Parser {
                     pending.push((a, depth + 1));
                     pending.push((b, depth + 1));
                 }
-                ExprKind::Call(_, args) => {
+                ExprKind::Call(_, args) | ExprKind::GenericCall(_, _, args) => {
                     for v in args {
                         pending.push((v, depth + 1));
                     }
@@ -599,6 +616,46 @@ impl Parser {
                 return Ok(expr);
             }
             T::Ident(mut n) => {
+                // Double colon unambiguously separates explicit type arguments
+                // from ordinary arithmetic and relational expressions.
+                if self.at(&T::Colon)
+                    && matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(T::Colon))
+                {
+                    self.bump();
+                    self.bump();
+                    self.expect(&T::Lt, "'<' after '::'")?;
+                    let mut types = Vec::new();
+                    loop {
+                        types.push(self.ty()?);
+                        if types.len() > 4 {
+                            return Err(self.err(
+                                "GEN-001",
+                                "generic call supports at most four type arguments",
+                            ));
+                        }
+                        if !self.eat(&T::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&T::Gt, "'>' after type arguments")?;
+                    self.expect(&T::LParen, "'(' after type arguments")?;
+                    let mut args = Vec::new();
+                    if !self.at(&T::RParen) {
+                        loop {
+                            args.push(self.expression(0)?);
+                            if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                                break;
+                            }
+                        }
+                    }
+                    let end = self.expect(&T::RParen, "')'")?.span.end;
+                    let result = Expr {
+                        kind: ExprKind::GenericCall(n, types, args),
+                        span: start..end,
+                    };
+                    self.validate_expr_depth(&result)?;
+                    return Ok(result);
+                }
                 let generic = matches!(n.as_str(), "Optional" | "Result");
                 if generic {
                     n = self.type_after_name(n, token.span.clone())?.name;
@@ -632,6 +689,10 @@ impl Parser {
                         matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Ident(_)))
                             && matches!(
                                 self.tokens.get(self.i + 1).map(|t| &t.kind),
+                                Some(T::Colon)
+                            )
+                            && !matches!(
+                                self.tokens.get(self.i + 2).map(|t| &t.kind),
                                 Some(T::Colon)
                             );
                     let kind = if named {
