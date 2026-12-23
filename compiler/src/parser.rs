@@ -301,8 +301,14 @@ impl Parser {
             loop {
                 let (n, span) = self.name()?;
                 self.expect(&T::Colon, "':'")?;
+                let borrow = if self.eat(&T::Amp) {
+                    Some(self.eat(&T::Mut))
+                } else {
+                    None
+                };
                 args.push(Param {
                     name: n,
+                    borrow,
                     ty: self.ty()?,
                     span,
                 });
@@ -470,16 +476,15 @@ impl Parser {
             };
             if let Some(compound) = compound {
                 self.bump();
-                let ExprKind::Name(name) = expr.kind else {
-                    return Err(Diagnostic::new(
-                        "PAR-003",
-                        "assignment target must be a variable",
-                        expr.span,
-                    ));
+                let (name,dereference)=match expr.kind {
+                    ExprKind::Name(name)=>(name,false),
+                    ExprKind::Deref(name)=>(name,true),
+                    _=>return Err(Diagnostic::new("PAR-003","assignment target must be a whole variable or dereferenced exclusive parameter",expr.span)),
                 };
                 let value = self.expression(0)?;
                 StmtKind::Assign {
                     name,
+                    dereference,
                     compound,
                     value,
                 }
@@ -598,6 +603,20 @@ impl Parser {
             T::Str(s) => ExprKind::String(s),
             T::True => ExprKind::Bool(true),
             T::False => ExprKind::Bool(false),
+            T::Amp | T::Star => {
+                let kind = if token.kind == T::Amp {
+                    let mutable = self.eat(&T::Mut);
+                    let (name, _) = self.name()?;
+                    ExprKind::Borrow { name, mutable }
+                } else {
+                    let (name, _) = self.name()?;
+                    ExprKind::Deref(name)
+                };
+                return Ok(Expr {
+                    kind,
+                    span: start..self.tokens[self.i - 1].span.end,
+                });
+            }
             T::Minus | T::Not => {
                 let op = if token.kind == T::Minus {
                     Unary::Neg

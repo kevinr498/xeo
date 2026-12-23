@@ -801,3 +801,65 @@ fn generic_enum_inactive_payload_is_zero_and_bad_tag_traps() {
     assert_eq!(out.status.signal(), Some(4));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn call_scoped_borrows_read_write_and_copy_native_values() {
+    let src = r#"import std.io
+        type Id=distinct UInt64
+        struct Row{id:Id name:String}
+        enum State{Empty Found(row:Row)}
+        fn read<T>(p:&T)->T{return *p}
+        fn set<T>(p:&mut T,v:T){*p=v}
+        fn bump(p:&mut Int)->Int{*p+=1 return *p}
+        fn shared(a:&Int,b:&Int,c:Int)->Int{return *a+*b+c}
+        fn change(p:&mut Row){let old=*p; *p=Row(id:Id(9),name:old.name)}
+        fn state(p:&State)->String{match *p{Empty=>{return "empty"} Found(row)=>{return row.name}}}
+        fn many(a:&mut Int,b:&mut Int,c:&Int,d:Int,e:Int,f:Int){*a=*c+d; *b=e+f}
+        fn half(a:&mut Int,b:Int)->Int{*a=b/2 return *a}
+        fn plus(a:Int,b:Int)->Int{return a+b}
+        fn main(){
+            var n=1
+            io.println(bump(&mut n))
+            io.println(shared(&n,&n,n))
+            io.println(plus(bump(&mut n),read::<Int>(&n)))
+            var m=0
+            let k=3
+            many(&mut n,&mut m,&k,4,5,6)
+            io.println(n) io.println(m)
+            io.println(half(&mut m,12))
+            var row=Row(id:Id(42),name:"Ada")
+            let before=read::<Row>(&row)
+            change(&mut row)
+            io.println(unwrap(before.id))
+            io.println(unwrap(row.id))
+            io.println(row.name)
+            var s=State.Empty()
+            set::<State>(&mut s,State.Found(row:row))
+            io.println(state(&s))
+            let snapshot=read::<State>(&s)
+            set::<State>(&mut s,State.Empty())
+            match snapshot{Empty=>{io.println(false)} Found(r)=>{io.println(unwrap(r.id))}}
+            io.println(state(&s))
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"2\n6\n6\n7\n11\n6\n42\n9\nAda\nAda\n9\nempty\n"
+    );
+}
+#[test]
+fn aggregate_value_arguments_snapshot_before_later_mutation() {
+    let src = r#"import std.io struct P{x:Int name:String}
+        fn change(p:&mut P)->Int{*p=P(x:99,name:"new") return 1}
+        fn show(p:P,n:Int){io.println(p.x) io.println(p.name) io.println(n)}
+        fn main(){var p=P(x:42,name:"old") show(p,change(&mut p)) io.println(p.x) io.println(p.name)}"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"42\nold\n1\n99\nnew\n");
+}
+#[test]
+fn reference_mutation_retains_checked_arithmetic() {
+    let src = "fn bump(x:&mut UInt8){*x+=1} fn main(){var x:UInt8=255 bump(&mut x)}";
+    assert_eq!(run(src).status.code(), Some(70));
+}

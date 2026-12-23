@@ -32,6 +32,11 @@ pub enum ExprKind {
     Bool(bool),
     String(String),
     Local(usize),
+    Borrow {
+        slot: usize,
+        mutable: bool,
+    },
+    Deref(usize),
     Call(usize, Vec<Expr>),
     Construct(Vec<(usize, Expr)>),
     EnumConstruct {
@@ -53,6 +58,7 @@ pub enum ExprKind {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Store(usize, Expr),
+    StoreRef(usize, Expr),
     Expr(Expr),
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
@@ -80,7 +86,24 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
         match &e.kind {
             ExprKind::Call(_, args) => {
                 e.ty.aggregate().then(|| e.ty.words()).unwrap_or(0)
-                    + args.iter().map(expr).sum::<usize>()
+                    + args
+                        .iter()
+                        .map(|arg| {
+                            expr(arg)
+                                + if arg.ty.aggregate() {
+                                    arg.ty.words()
+                                } else {
+                                    0
+                                }
+                        })
+                        .sum::<usize>()
+            }
+            ExprKind::Deref(_) => {
+                if e.ty.aggregate() {
+                    e.ty.words()
+                } else {
+                    0
+                }
             }
             ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => {
                 e.ty.words() + fields.iter().map(|(_, v)| expr(v)).sum::<usize>()
@@ -97,7 +120,7 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
     }
     body.iter()
         .map(|s| match s {
-            Stmt::Store(_, e) | Stmt::Expr(e) => expr(e),
+            Stmt::Store(_, e) | Stmt::StoreRef(_, e) | Stmt::Expr(e) => expr(e),
             Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
             Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),
             Stmt::While(c, b) => expr(c) + scratch_words(b),
@@ -106,4 +129,28 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             }
         })
         .sum()
+}
+
+/// Is there an overlapping use of the root of an outer call loan? Local
+/// slots are activation-unique; dereferenced parameter roots cannot be
+/// reborrowed and therefore cannot alias any borrowable local slot.
+pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
+    match &e.kind {
+        ExprKind::Local(slot) => *slot == root && exclusive,
+        ExprKind::Borrow { slot, mutable } => *slot == root && (exclusive || *mutable),
+        ExprKind::Call(_, args) => args.iter().any(|v| conflicts_with_loan(v, root, exclusive)),
+        ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| conflicts_with_loan(v, root, exclusive)),
+        ExprKind::Field(v, _)
+        | ExprKind::Print(v)
+        | ExprKind::NominalWrap(v)
+        | ExprKind::NominalUnwrap(v)
+        | ExprKind::Convert { value: v, .. }
+        | ExprKind::Unary(_, v) => conflicts_with_loan(v, root, exclusive),
+        ExprKind::Binary(_, a, b) => {
+            conflicts_with_loan(a, root, exclusive) || conflicts_with_loan(b, root, exclusive)
+        }
+        _ => false,
+    }
 }

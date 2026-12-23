@@ -344,7 +344,12 @@ impl Expander {
                 self.expression(a, subst, depth)?;
                 self.expression(b, subst, depth)?;
             }
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::Name(_) => {}
+            ExprKind::Int(_)
+            | ExprKind::Bool(_)
+            | ExprKind::String(_)
+            | ExprKind::Name(_)
+            | ExprKind::Borrow { .. }
+            | ExprKind::Deref(_) => {}
         }
         Ok(())
     }

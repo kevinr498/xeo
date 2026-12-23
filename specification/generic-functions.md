@@ -61,3 +61,5 @@ GEN-001: missing/wrong type args, invalid generic names, unknown/nongeneric targ
 41 Rust test functions passed (five new), including 64 negative programs, valid 128 versus rejected 129 specialization boundary, depth and key-length cutoffs, direct/mutual same-instance recursion and concrete native behavior. Independent CLI suite passed all 185 checks (40 new generic cases). `examples/generic_functions.xeo` compiled to an 8,672-byte native Linux x86-64 executable printing `42` and `Xeo generic functions`; SHA-256 `501f76abbd17f0ca7093e1eee0b3a18d0264c9313793c858637dcc1f85e80dfd`. These validate the experimental concrete subset, not universal generic soundness, general memory/borrow safety or production security.
 
 The later [0.7 generic-aggregate extension](generic-aggregates.md) supersedes earlier limitations on user-defined generic struct/enum declarations only; inference, constraints, heap and ownership remain planned.
+
+The [0.8 stack borrowing reference](stack-borrows.md) adds generic pointee types in reference parameters, not reference type arguments or generic reference storage.

@@ -246,6 +246,23 @@ impl Generator {
                         ))
                     }
                 }
+                ir::Stmt::StoreRef(slot, e) => {
+                    self.expr(e);
+                    // Load the trusted pointer AFTER RHS evaluation; calls
+                    // may clobber registers but cannot rebind the reference.
+                    self.emit(&format!(
+                        "mov rdx, QWORD PTR {}",
+                        Self::frame_mem(*slot, 1, 0)
+                    ));
+                    if e.ty.aggregate() {
+                        for i in 0..e.ty.words() {
+                            self.emit(&format!("mov r10, QWORD PTR [rax + {}]", 8 * i));
+                            self.emit(&format!("mov QWORD PTR [rdx + {}], r10", 8 * i));
+                        }
+                    } else {
+                        self.emit("mov QWORD PTR [rdx], rax");
+                    }
+                }
                 ir::Stmt::Expr(e) => self.expr(e),
                 ir::Stmt::Return(e) => {
                     if let Some(e) = e {
@@ -411,6 +428,31 @@ impl Generator {
                     ))
                 }
             }
+            E::Borrow { slot, .. } => {
+                let Type::Reference { pointee, .. } = &e.ty else {
+                    unreachable!("borrow typed as reference");
+                };
+                self.emit(&format!(
+                    "lea rax, {}",
+                    Self::frame_mem(*slot, pointee.words(), 0)
+                ));
+            }
+            E::Deref(slot) => {
+                self.emit(&format!(
+                    "mov rax, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                if e.ty.aggregate() {
+                    let temp = self.scratch(e.ty.words());
+                    self.copy_to_frame("rax", temp, e.ty.words(), 0, e.ty.words());
+                    self.emit(&format!(
+                        "lea rax, {}",
+                        Self::frame_mem(temp, e.ty.words(), 0)
+                    ));
+                } else {
+                    self.emit("mov rax, QWORD PTR [rax]");
+                }
+            }
             E::Construct(fields) => {
                 let words = e.ty.words();
                 let slot = self.scratch(words);
@@ -475,6 +517,17 @@ impl Generator {
                 };
                 for arg in args {
                     self.expr(arg);
+                    // Snapshot by-value aggregates at their evaluation point.
+                    // A later argument may call a function which mutates its
+                    // owner through an exclusive call-scoped loan.
+                    if arg.ty.aggregate() {
+                        let temp = self.scratch(arg.ty.words());
+                        self.copy_to_frame("rax", temp, arg.ty.words(), 0, arg.ty.words());
+                        self.emit(&format!(
+                            "lea rax, {}",
+                            Self::frame_mem(temp, arg.ty.words(), 0)
+                        ));
+                    }
                     self.push("rax")
                 }
                 for reg in ARGS

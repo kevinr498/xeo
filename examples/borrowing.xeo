@@ -1,0 +1,23 @@
+import std.io
+
+struct Account {
+    balance: Int
+    name: String
+}
+
+fn balance(account: &Account) -> Int {
+    return (*account).balance
+}
+
+fn deposit(account: &mut Account, amount: Int) {
+    let previous = *account;
+    *account = Account(balance: previous.balance + amount, name: previous.name)
+}
+
+fn main() {
+    var account = Account(balance: 42, name: "Ada")
+    io.println(balance(&account))
+    deposit(&mut account, 10)
+    io.println(balance(&account))
+    io.println(account.name)
+}

@@ -11,3 +11,5 @@ Model shared handles and atomic/synchronized types explicitly. Shared ownership 
 Implement scalar value and lexical scope subset first, then stack/heap owners, move, borrow, region inference and aggregate cleanup. No heap/borrow feature advertised simply because a scalar subset has no exposed allocation. Trusted low-level runtime operations need isolated implementation modules, minimal FFI, audits and target-specific invariants. Arena ownership and escape analysis must not bypass lifetime rules; optimizers may remove allocations only with preservation proof. Heap and network resource limits remain mandatory to prevent denial of service.
 
 The [0.7 generic aggregates](generic-aggregates.md) are finite copy-only values. They do not implement ownership, borrowing, heap allocation or region inference.
+
+The [0.8 stack borrowing reference](stack-borrows.md) extends this with explicit shared/exclusive call-scoped whole-local loans. The broader move/ownership/heap/region model below is still a target.

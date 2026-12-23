@@ -1,0 +1,9 @@
+# Verified Xeo 0.8.0 call-scoped stack borrowing — December 2026
+
+Experimental Linux x86-64 native console compiler. No additional external capabilities enabled.
+
+- Typed reference parameters `&T` and `&mut T`, explicit whole initialized local borrow, exact mutability and nominal equality, whole-call conservative same-slot overlap analysis including nested argument expressions, by-value copies of dereferenced finite values, checked updates for exclusive references. Source cannot store, return, forward or inspect references. Value snapshots capture aggregate arguments before later nested mutation. Compiler-generated addresses/stack slots only.
+- Locked Rust suite **50/50** test functions passed; four new functions including 59 invalid programs, 11 positive source programs, native scalar/aggregate/enum/generic references, six-parameter ABI, sequential nested borrowing, copied values/arguments and checked overflowing exclusive mutation. Prior security, arithmetic, type and layout tests retained.
+- Independent CLI suite **274/274**: 229 prior and 45 new stack borrowing cases. Real native scalar, nominal, generic and aggregate reads, disjoint exclusive and repeated shared loans, checked mutation, nested sequential loans, snapshot/alias regression, no escapes or hidden casts/reborrow and conservative rejection in both argument orders.
+- Native borrowing example **8,632 bytes**, SHA-256 `e2cc4dd9fe53624deb8608242a082e70c07712387185623a63564ace22cdc4d2` prints 42, 52 and Ada. Hello remains **8,640 bytes**, SHA-256 `ce8d0099a18a6e79b99a625a5aa458d4e352d3aa7b6055bb60f6078d09196bcf`.
+- See [exact stack borrow reference](../specification/stack-borrows.md). General moves, stored references, reborrow, heap ownership, lifetime inference and formal proof remain future work. Existing Linux seccomp is still the narrow console profile. No production assurance.

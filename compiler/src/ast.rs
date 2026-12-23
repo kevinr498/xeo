@@ -92,6 +92,8 @@ pub enum ExprKind {
     Bool(bool),
     String(String),
     Name(String),
+    Borrow { name: String, mutable: bool },
+    Deref(String),
     Call(String, Vec<Expr>),
     GenericCall(String, Vec<TypeRef>, Vec<Expr>),
     Construct(String, Vec<FieldInit>),
@@ -114,6 +116,7 @@ pub enum StmtKind {
     },
     Assign {
         name: String,
+        dereference: bool,
         compound: Option<Bin>,
         value: Expr,
     },
@@ -136,6 +139,8 @@ pub enum StmtKind {
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
+    // None is by-value; Some(false) is shared, Some(true) exclusive.
+    pub borrow: Option<bool>,
     pub ty: TypeRef,
     pub span: Span,
 }

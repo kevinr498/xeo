@@ -385,7 +385,24 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         let args: Vec<_> = f
             .args
             .iter()
-            .map(|x| resolve_type(&x.ty, &nominals, &layouts))
+            .map(|x| {
+                let ty = resolve_type(&x.ty, &nominals, &layouts)?;
+                if let Some(mutable) = x.borrow {
+                    if ty == Type::Unit {
+                        return Err(Diagnostic::new(
+                            "BORROW-001",
+                            "cannot borrow Unit",
+                            x.span.clone(),
+                        ));
+                    }
+                    Ok(Type::Reference {
+                        mutable,
+                        pointee: Box::new(ty),
+                    })
+                } else {
+                    Ok(ty)
+                }
+            })
             .collect::<Result<_>>()?;
         if args.contains(&Type::Unit) {
             return Err(Diagnostic::new(
@@ -594,28 +611,57 @@ impl Checker<'_> {
             }
             S::Assign {
                 name,
+                dereference,
                 compound,
                 value,
             } => {
                 let local = self.lookup(name, &s.span)?;
-                if !local.mutable {
-                    return Err(Diagnostic::new(
-                        "TYPE-005",
-                        format!("'{name}' is immutable; declare it with var to assign to it"),
-                        s.span.clone(),
-                    ));
-                }
-                let value_ir = self.expr_expected(value, Some(&local.ty))?;
-                self.same(&local.ty, &value_ir.ty, &value.span)?;
+                let target = if *dereference {
+                    match &local.ty {
+                        Type::Reference {
+                            mutable: true,
+                            pointee,
+                        } => pointee.as_ref().clone(),
+                        Type::Reference { mutable: false, .. } => {
+                            return Err(Diagnostic::new(
+                                "BORROW-002",
+                                "cannot assign through a shared reference",
+                                s.span.clone(),
+                            ))
+                        }
+                        _ => {
+                            return Err(Diagnostic::new(
+                                "BORROW-001",
+                                "dereference requires a reference parameter",
+                                s.span.clone(),
+                            ))
+                        }
+                    }
+                } else {
+                    if !local.mutable {
+                        return Err(Diagnostic::new(
+                            "TYPE-005",
+                            format!("'{name}' is immutable; declare it with var to assign to it"),
+                            s.span.clone(),
+                        ));
+                    }
+                    local.ty.clone()
+                };
+                let value_ir = self.expr_expected(value, Some(&target))?;
+                self.same(&target, &value_ir.ty, &value.span)?;
                 let value_ir = if let Some(op) = compound {
-                    self.require_integer(&local.ty, &s.span)?;
+                    self.require_integer(&target, &s.span)?;
                     ir::Expr {
-                        ty: local.ty.clone(),
+                        ty: target.clone(),
                         kind: ir::ExprKind::Binary(
                             op.clone(),
                             Box::new(ir::Expr {
-                                ty: local.ty,
-                                kind: ir::ExprKind::Local(local.slot),
+                                ty: target,
+                                kind: if *dereference {
+                                    ir::ExprKind::Deref(local.slot)
+                                } else {
+                                    ir::ExprKind::Local(local.slot)
+                                },
                             }),
                             Box::new(value_ir),
                         ),
@@ -623,7 +669,14 @@ impl Checker<'_> {
                 } else {
                     value_ir
                 };
-                (I::Store(local.slot, value_ir), false)
+                (
+                    if *dereference {
+                        I::StoreRef(local.slot, value_ir)
+                    } else {
+                        I::Store(local.slot, value_ir)
+                    },
+                    false,
+                )
             }
             S::Expr(expr) => {
                 let v = self.expr(expr)?;
@@ -789,7 +842,16 @@ impl Checker<'_> {
             A::String(v) => (Type::STRING, I::String(v.clone())),
             A::Name(n) => {
                 let local = self.lookup(n, &expr.span)?;
+                if matches!(local.ty,Type::Reference{..}){
+                    return Err(Diagnostic::new("BORROW-001","reference parameters are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
+                }
                 (local.ty, I::Local(local.slot))
+            }
+            A::Borrow{..}=>return Err(Diagnostic::new("BORROW-001","borrow is only permitted as a direct whole-local argument to a reference parameter",expr.span.clone())),
+            A::Deref(name)=>{
+                let local=self.lookup(name,&expr.span)?;
+                let Type::Reference{pointee,..}=local.ty else{return Err(Diagnostic::new("BORROW-001","dereference requires a reference parameter",expr.span.clone()));};
+                (*pointee,I::Deref(local.slot))
             }
             A::Unary(op, v) => {
                 let v_ir = self.expr(v)?;
@@ -1051,9 +1113,40 @@ impl Checker<'_> {
                     }
                     let mut values = vec![];
                     for (arg, expected) in args.iter().zip(&sig.args) {
-                        let v = self.expr_expected(arg, Some(expected))?;
-                        self.same(expected, &v.ty, &arg.span)?;
+                        let v=if let Type::Reference{mutable,pointee}=expected {
+                            let A::Borrow{name,mutable:actual}= &arg.kind else {
+                                return Err(Diagnostic::new("BORROW-001","reference parameter requires explicit &local or &mut local; reference forwarding and subobject borrows are unsupported",arg.span.clone()));
+                            };
+                            let local=self.lookup(name,&arg.span)?;
+                            if matches!(local.ty,Type::Reference{..}){
+                                return Err(Diagnostic::new("BORROW-001","reference parameters cannot be reborrowed or forwarded",arg.span.clone()));
+                            }
+                            if actual!=mutable {
+                                return Err(Diagnostic::new("BORROW-002",format!("borrow mutability does not match expected {expected}"),arg.span.clone()));
+                            }
+                            if *mutable && !local.mutable {
+                                return Err(Diagnostic::new("BORROW-002",format!("cannot exclusively borrow immutable local '{name}'; declare it with var"),arg.span.clone()));
+                            }
+                            self.same(pointee,&local.ty,&arg.span)?;
+                            ir::Expr{ty:expected.clone(),kind:I::Borrow{slot:local.slot,mutable:*mutable}}
+                        }else{
+                            let v=self.expr_expected(arg,Some(expected))?;
+                            self.same(expected,&v.ty,&arg.span)?;
+                            v
+                        };
                         values.push(v)
+                    }
+                    // Exclusivity is conservatively enforced across the entire
+                    // argument list (not just after its evaluation point).
+                    // Inspect nested calls and all expression paths as well.
+                    for(i,v) in values.iter().enumerate(){
+                        if let I::Borrow{slot,mutable}=v.kind {
+                            for(j,other) in values.iter().enumerate(){
+                                if i!=j && ir::conflicts_with_loan(other,slot,mutable){
+                                    return Err(Diagnostic::new("BORROW-003","overlapping argument access conflicts with a whole-call reference loan",args[j].span.clone()));
+                                }
+                            }
+                        }
                     }
                     (sig.ret.clone(), I::Call(sig.index, values))
                 }
