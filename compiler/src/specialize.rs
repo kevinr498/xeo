@@ -9,6 +9,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_SPECIALIZATIONS: usize = 128;
+const MAX_AGGREGATE_SPECIALIZATIONS: usize = 128;
 const MAX_EXPANSION_DEPTH: usize = 32;
 const MAX_TYPE_KEY: usize = 2048;
 const MAX_CONCRETE_GENERIC_TYPES: usize = 512;
@@ -24,7 +25,27 @@ fn reserved(name: &str) -> bool {
         )
 }
 type Substitution = BTreeMap<String, String>;
+#[derive(Clone)]
+enum AggregateTemplate {
+    Struct(StructDecl),
+    Enum(EnumDecl),
+}
+impl AggregateTemplate {
+    fn params(&self) -> &[(String, Span)] {
+        match self {
+            Self::Struct(d) => &d.type_params,
+            Self::Enum(d) => &d.type_params,
+        }
+    }
+    fn span(&self) -> &Span {
+        match self {
+            Self::Struct(d) => &d.span,
+            Self::Enum(d) => &d.span,
+        }
+    }
+}
 struct Job {
+    aggregate: bool,
     key: String,
     template: String,
     substitution: Substitution,
@@ -32,22 +53,31 @@ struct Job {
 }
 struct Expander {
     templates: BTreeMap<String, Function>,
+    aggregate_templates: BTreeMap<String, AggregateTemplate>,
     known_types: BTreeSet<String>,
     parsed_types: BTreeMap<String, GenericInstance>,
     concrete_types: BTreeMap<String, GenericInstance>,
     scheduled: BTreeSet<String>,
+    scheduled_aggregates: BTreeSet<String>,
+    used_aggregate_templates: BTreeSet<String>,
     used_templates: BTreeSet<String>,
     jobs: VecDeque<Job>,
 }
 impl Expander {
-    fn type_name(&mut self, name: &str, span: &Span, subst: &Substitution) -> Result<String> {
+    fn type_name(
+        &mut self,
+        name: &str,
+        span: &Span,
+        subst: &Substitution,
+        depth: usize,
+    ) -> Result<String> {
         if let Some(v) = subst.get(name) {
             return Ok(v.clone());
         }
         if let Some(generic) = self.parsed_types.get(name).cloned() {
             let mut args = Vec::with_capacity(generic.args.len());
             for arg in generic.args {
-                let name = self.type_name(&arg.name, &arg.span, subst)?;
+                let name = self.type_name(&arg.name, &arg.span, subst, depth)?;
                 args.push(TypeRef {
                     name,
                     span: arg.span,
@@ -66,6 +96,10 @@ impl Expander {
                     "concrete type specialization key exceeds 2048 characters",
                     span,
                 ));
+            }
+            if !matches!(generic.base.as_str(), "Optional" | "Result") {
+                self.request_aggregate(&generic.base, &key, &args, span, depth + 1)?;
+                return Ok(key);
             }
             if !self.concrete_types.contains_key(&key) {
                 if self.concrete_types.len() >= MAX_CONCRETE_GENERIC_TYPES {
@@ -86,31 +120,110 @@ impl Expander {
             }
             return Ok(key);
         }
+        if self.aggregate_templates.contains_key(name) {
+            return Err(err(
+                format!("generic aggregate '{name}' requires explicit type arguments"),
+                span,
+            ));
+        }
         Ok(name.to_owned())
     }
-    fn ty(&mut self, ty: &mut TypeRef, subst: &Substitution) -> Result<()> {
-        ty.name = self.type_name(&ty.name, &ty.span, subst)?;
+    fn ty(&mut self, ty: &mut TypeRef, subst: &Substitution, depth: usize) -> Result<()> {
+        ty.name = self.type_name(&ty.name, &ty.span, subst, depth)?;
         Ok(())
     }
-    fn qualified(&mut self, name: &mut String, span: &Span, subst: &Substitution) -> Result<()> {
+    fn qualified(
+        &mut self,
+        name: &mut String,
+        span: &Span,
+        subst: &Substitution,
+        depth: usize,
+    ) -> Result<()> {
         if let Some((base, variant)) = name.split_once('.') {
             if self.parsed_types.contains_key(base) {
-                let base = self.type_name(base, span, subst)?;
+                let base = self.type_name(base, span, subst, depth)?;
                 *name = format!("{base}.{variant}");
+            } else if self.aggregate_templates.contains_key(base) {
+                return Err(err(
+                    format!("generic aggregate '{base}' requires explicit ::<type arguments>"),
+                    span,
+                ));
             }
+        } else if self.parsed_types.contains_key(name) {
+            *name = self.type_name(name, span, subst, depth)?;
+        } else if self.aggregate_templates.contains_key(name) {
+            return Err(err(
+                format!("generic aggregate '{name}' requires explicit ::<type arguments>"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+    fn request_aggregate(
+        &mut self,
+        base: &str,
+        key: &str,
+        args: &[TypeRef],
+        span: &Span,
+        depth: usize,
+    ) -> Result<()> {
+        let params = self
+            .aggregate_templates
+            .get(base)
+            .ok_or_else(|| err(format!("'{base}' is not a generic struct or enum"), span))?
+            .params()
+            .to_vec();
+        if params.len() != args.len() {
+            return Err(err(
+                format!(
+                    "'{base}' expects {} type arguments, got {}",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        for ty in args {
+            self.validate_arg(ty)?;
+        }
+        if !self.scheduled_aggregates.contains(key) {
+            if depth > MAX_EXPANSION_DEPTH {
+                return Err(err("generic expansion exceeds 32 specialization levels (possibly expanding recursion)",span));
+            }
+            if self.scheduled_aggregates.len() >= MAX_AGGREGATE_SPECIALIZATIONS {
+                return Err(err(
+                    "too many generic aggregate specializations (limit 128)",
+                    span,
+                ));
+            }
+            self.scheduled_aggregates.insert(key.to_owned());
+            self.used_aggregate_templates.insert(base.to_owned());
+            let substitution = params
+                .iter()
+                .zip(args.iter())
+                .map(|((n, _), t)| (n.clone(), t.name.clone()))
+                .collect();
+            self.jobs.push_back(Job {
+                aggregate: true,
+                key: key.to_owned(),
+                template: base.to_owned(),
+                substitution,
+                depth,
+            });
         }
         Ok(())
     }
     fn validate_arg(&self, ty: &TypeRef) -> Result<()> {
         if ty.name == "Unit" {
             return Err(err(
-                "Unit is not a generic function type argument in this milestone",
+                "Unit is not a generic type argument in this milestone",
                 &ty.span,
             ));
         }
         if Primitive::from_name(&ty.name).is_some()
             || self.known_types.contains(&ty.name)
             || self.concrete_types.contains_key(&ty.name)
+            || self.scheduled_aggregates.contains(&ty.name)
         {
             Ok(())
         } else {
@@ -144,7 +257,7 @@ impl Expander {
             ));
         }
         for ty in &mut *args {
-            self.ty(ty, subst)?;
+            self.ty(ty, subst, depth)?;
             self.validate_arg(ty)?;
         }
         let key = format!(
@@ -178,6 +291,7 @@ impl Expander {
                 .map(|((n, _), t)| (n.clone(), t.name.clone()))
                 .collect();
             self.jobs.push_back(Job {
+                aggregate: false,
                 key: key.clone(),
                 template: name.to_owned(),
                 substitution,
@@ -208,7 +322,7 @@ impl Expander {
                         &e.span,
                     ));
                 }
-                self.qualified(name, &e.span, subst)?;
+                self.qualified(name, &e.span, subst, depth)?;
                 for value in args {
                     self.expression(value, subst, depth)?;
                 }
@@ -220,7 +334,7 @@ impl Expander {
                         &e.span,
                     ));
                 }
-                self.qualified(name, &e.span, subst)?;
+                self.qualified(name, &e.span, subst, depth)?;
                 for field in fields {
                     self.expression(&mut field.value, subst, depth)?;
                 }
@@ -241,7 +355,7 @@ impl Expander {
                     annotation, init, ..
                 } => {
                     if let Some(ty) = annotation {
-                        self.ty(ty, subst)?;
+                        self.ty(ty, subst, depth)?;
                     }
                     self.expression(init, subst, depth)?;
                 }
@@ -266,7 +380,7 @@ impl Expander {
                     self.expression(value, subst, depth)?;
                     for arm in arms {
                         if let Some(q) = &mut arm.qualifier {
-                            *q = self.type_name(q, &arm.span, subst)?;
+                            *q = self.type_name(q, &arm.span, subst, depth)?;
                         }
                         self.statements(&mut arm.body, subst, depth)?;
                     }
@@ -277,22 +391,44 @@ impl Expander {
     }
     fn function(&mut self, f: &mut Function, subst: &Substitution, depth: usize) -> Result<()> {
         for arg in &mut f.args {
-            self.ty(&mut arg.ty, subst)?;
+            self.ty(&mut arg.ty, subst, depth)?;
         }
-        self.ty(&mut f.result, subst)?;
+        self.ty(&mut f.result, subst, depth)?;
         self.statements(&mut f.body, subst, depth)
     }
 }
+fn validate_params(
+    params: &[(String, Span)],
+    types: &BTreeSet<String>,
+    functions: &BTreeSet<String>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for (n, span) in params {
+        if reserved(n) || types.contains(n) || functions.contains(n) || !seen.insert(n.clone()) {
+            return Err(err(
+                format!("duplicate or conflicting generic type parameter '{n}'"),
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
 pub fn expand(mut p: Program) -> Result<Program> {
-    let mut known_types = BTreeSet::new();
-    for n in p
+    let mut all_types = BTreeSet::new();
+    for (n, span) in p
         .distinct
         .iter()
-        .map(|d| &d.name)
-        .chain(p.structs.iter().map(|d| &d.name))
-        .chain(p.enums.iter().map(|d| &d.name))
+        .map(|d| (&d.name, &d.span))
+        .chain(p.structs.iter().map(|d| (&d.name, &d.span)))
+        .chain(p.enums.iter().map(|d| (&d.name, &d.span)))
     {
-        known_types.insert(n.clone());
+        if !all_types.insert(n.clone()) {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("duplicate type declaration '{n}'"),
+                span.clone(),
+            ));
+        }
     }
     let mut function_names = BTreeSet::new();
     for f in &p.functions {
@@ -311,26 +447,48 @@ pub fn expand(mut p: Program) -> Result<Program> {
             functions.push(f);
             continue;
         }
-        if reserved(&f.name) || known_types.contains(&f.name) {
+        if reserved(&f.name) || all_types.contains(&f.name) {
             return Err(err(
                 format!("invalid or conflicting generic function name '{}'", f.name),
                 &f.span,
             ));
         }
-        let mut seen = BTreeSet::new();
-        for (n, span) in &f.type_params {
-            if reserved(n)
-                || known_types.contains(n)
-                || function_names.contains(n)
-                || !seen.insert(n.clone())
-            {
-                return Err(err(
-                    format!("duplicate or conflicting generic type parameter '{n}'"),
-                    span,
-                ));
-            }
-        }
+        validate_params(&f.type_params, &all_types, &function_names)?;
         templates.insert(f.name.clone(), f);
+    }
+    let mut aggregate_templates = BTreeMap::new();
+    let mut known_types = all_types.clone();
+    let mut structs = Vec::new();
+    let mut enums = Vec::new();
+    for d in std::mem::take(&mut p.structs) {
+        if d.type_params.is_empty() {
+            structs.push(d);
+            continue;
+        }
+        if reserved(&d.name) || function_names.contains(&d.name) {
+            return Err(err(
+                format!("invalid or conflicting generic struct name '{}'", d.name),
+                &d.span,
+            ));
+        }
+        validate_params(&d.type_params, &all_types, &function_names)?;
+        known_types.remove(&d.name);
+        aggregate_templates.insert(d.name.clone(), AggregateTemplate::Struct(d));
+    }
+    for d in std::mem::take(&mut p.enums) {
+        if d.type_params.is_empty() {
+            enums.push(d);
+            continue;
+        }
+        if reserved(&d.name) || function_names.contains(&d.name) {
+            return Err(err(
+                format!("invalid or conflicting generic enum name '{}'", d.name),
+                &d.span,
+            ));
+        }
+        validate_params(&d.type_params, &all_types, &function_names)?;
+        known_types.remove(&d.name);
+        aggregate_templates.insert(d.name.clone(), AggregateTemplate::Enum(d));
     }
     let parsed_types = std::mem::take(&mut p.generic_instances)
         .into_iter()
@@ -338,26 +496,29 @@ pub fn expand(mut p: Program) -> Result<Program> {
         .collect();
     let mut e = Expander {
         templates,
+        aggregate_templates,
         known_types,
         parsed_types,
         concrete_types: BTreeMap::new(),
         scheduled: BTreeSet::new(),
+        scheduled_aggregates: BTreeSet::new(),
         used_templates: BTreeSet::new(),
+        used_aggregate_templates: BTreeSet::new(),
         jobs: VecDeque::new(),
     };
     let empty = Substitution::new();
     for d in &mut p.distinct {
-        e.ty(&mut d.base, &empty)?;
+        e.ty(&mut d.base, &empty, 0)?;
     }
-    for d in &mut p.structs {
+    for d in &mut structs {
         for f in &mut d.fields {
-            e.ty(&mut f.ty, &empty)?;
+            e.ty(&mut f.ty, &empty, 0)?;
         }
     }
-    for d in &mut p.enums {
+    for d in &mut enums {
         for v in &mut d.variants {
             for f in &mut v.fields {
-                e.ty(&mut f.ty, &empty)?;
+                e.ty(&mut f.ty, &empty, 0)?;
             }
         }
     }
@@ -365,22 +526,57 @@ pub fn expand(mut p: Program) -> Result<Program> {
         e.function(f, &empty, 0)?;
     }
     while let Some(job) = e.jobs.pop_front() {
-        let mut f = e
-            .templates
-            .get(&job.template)
-            .expect("scheduled known template")
-            .clone();
-        f.name = job.key;
-        f.type_params.clear();
-        e.function(&mut f, &job.substitution, job.depth)?;
-        functions.push(f);
+        if job.aggregate {
+            match e
+                .aggregate_templates
+                .get(&job.template)
+                .expect("scheduled aggregate template")
+                .clone()
+            {
+                AggregateTemplate::Struct(mut d) => {
+                    d.name = job.key;
+                    d.type_params.clear();
+                    for f in &mut d.fields {
+                        e.ty(&mut f.ty, &job.substitution, job.depth)?;
+                    }
+                    structs.push(d);
+                }
+                AggregateTemplate::Enum(mut d) => {
+                    d.name = job.key;
+                    d.type_params.clear();
+                    for v in &mut d.variants {
+                        for f in &mut v.fields {
+                            e.ty(&mut f.ty, &job.substitution, job.depth)?;
+                        }
+                    }
+                    enums.push(d);
+                }
+            }
+        } else {
+            let mut f = e
+                .templates
+                .get(&job.template)
+                .expect("scheduled function template")
+                .clone();
+            f.name = job.key;
+            f.type_params.clear();
+            e.function(&mut f, &job.substitution, job.depth)?;
+            functions.push(f);
+        }
     }
     for (name, f) in &e.templates {
         if !e.used_templates.contains(name) {
             return Err(err(format!("generic function '{name}' has no checked concrete specialization; instantiate it explicitly"),&f.span));
         }
     }
+    for (name, d) in &e.aggregate_templates {
+        if !e.used_aggregate_templates.contains(name) {
+            return Err(err(format!("generic aggregate '{name}' has no checked concrete specialization; instantiate it explicitly"),d.span()));
+        }
+    }
     p.functions = functions;
+    p.structs = structs;
+    p.enums = enums;
     p.generic_instances = e.concrete_types.into_values().collect();
     Ok(p)
 }

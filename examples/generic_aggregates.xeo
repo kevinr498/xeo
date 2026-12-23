@@ -1,0 +1,34 @@
+import std.io
+
+type CustomerId = distinct UInt64
+
+struct Record<T> {
+    identifier: T
+    name: String
+}
+
+enum Lookup<T, E> {
+    Missing
+    Found(value: T)
+    Failed(error: E)
+}
+
+fn customer(id: CustomerId) -> Lookup<Record<CustomerId>, String> {
+    if unwrap(id) == 42 {
+        return Lookup::<Record<CustomerId>, String>.Found(
+            value: Record::<CustomerId>(identifier: id, name: "Ada")
+        )
+    }
+    return Lookup::<Record<CustomerId>, String>.Missing()
+}
+
+fn main() {
+    match customer(CustomerId(42)) {
+        Found(record) => {
+            io.println(unwrap(record.identifier))
+            io.println(record.name)
+        }
+        Missing => { io.println("Not found") }
+        Failed(error) => { io.println(error) }
+    }
+}

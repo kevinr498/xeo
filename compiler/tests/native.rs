@@ -734,3 +734,70 @@ fn concrete_specialization_retains_checked_arithmetic() {
     let out = run(src);
     assert_eq!(out.status.code(), Some(70));
 }
+
+#[test]
+fn user_generic_structs_and_enums_preserve_native_value_layout() {
+    let src = r#"import std.io
+        type CustomerId=distinct UInt64
+        type InvoiceId=distinct UInt64
+        struct Box<T>{value:T}
+        struct Pair<A,B>{first:A second:B}
+        enum Choice<T,E>{Empty Value(value:T) Error(error:E)}
+        struct Envelope{data:Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId> seq:UInt8}
+        fn wrap<T>(v:T)->Box<T>{return Box::<T>(value:v)}
+        fn choose<T,E>(v:T,e:E,mode:Int)->Choice<T,E>{
+            if mode==0{return Choice::<T,E>.Empty()}
+            if mode==1{return Choice::<T,E>.Error(error:e)}
+            return Choice::<T,E>.Value(value:v)
+        }
+        fn cycle<T>(n:Int,v:T)->T{if n==0{return v} return cycle::<T>(n-1,v)}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn show(v:Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>){
+            match v{
+                Empty=>{io.println("empty")}
+                Value(pair)=>{io.println(unwrap(pair.first.value)) match pair.second{Some(s)=>{io.println(s)} None=>{io.println("none")}}}
+                Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>.Error(e)=>{io.println(unwrap(e))}
+            }
+        }
+        fn main(){
+            let numbers=Pair::<Int,Int>(second:mark(2),first:mark(1))
+            io.println(numbers.first) io.println(numbers.second)
+            let a:Box<Int>=Box::<Int64>(value:42)
+            let b:Box<Box<Int64>>=Box::<Box<Int>>(value:a)
+            io.println(b.value.value)
+            let pair=Pair::<Box<CustomerId>,Optional<String>>(second:Optional<String>.Some(value:"Ada"),first:wrap::<CustomerId>(CustomerId(18446744073709551615)))
+            var choice=choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),2)
+            let snapshot=choice
+            choice=choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),0)
+            show(choice) show(snapshot)
+            let envelope=cycle::<Envelope>(6,Envelope(data:choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),1),seq:255))
+            io.println(envelope.seq)
+            show(envelope.data)
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"2\n1\n1\n2\n42\nempty\n18446744073709551615\nAda\n255\n88\n"
+    );
+}
+#[test]
+fn generic_enum_inactive_payload_is_zero_and_bad_tag_traps() {
+    let src = r#"import std.io enum E<T>{Empty Large(v:T)} struct Pair<A,B>{first:A second:B}
+        fn main(){match E::<Pair<Int,Int>>.Empty(){Empty=>{io.println("ok")} Large(_)=>{}}}"#;
+    let (ir, asm) = assembly(src).unwrap();
+    assert_eq!(ir.functions[ir.main].scratch, 3);
+    let first = "  mov QWORD PTR [rbp - 24], 0";
+    assert!(asm.contains(first));
+    let dirty=asm.replacen(first,"  mov QWORD PTR [rbp - 16], 77\n  mov QWORD PTR [rbp - 8], 88\n  mov QWORD PTR [rbp - 24], 0",1);
+    let cmp = "  cmp QWORD PTR [rax], 0";
+    assert_eq!(dirty.matches(cmp).count(), 1);
+    let checked=dirty.replace(cmp,"  cmp QWORD PTR [rax + 8], 0\n  jne .Larithmetic_fail\n  cmp QWORD PTR [rax + 16], 0\n  jne .Larithmetic_fail\n  cmp QWORD PTR [rax], 0");
+    let out = run_asm(&checked);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"ok\n");
+    let corrupt = asm.replace(cmp, "  mov QWORD PTR [rax], 99\n  cmp QWORD PTR [rax], 0");
+    let out = run_asm(&corrupt);
+    assert_eq!(out.status.signal(), Some(4));
+    assert!(out.stdout.is_empty());
+}

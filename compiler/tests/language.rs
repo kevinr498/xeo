@@ -607,3 +607,176 @@ fn specialization_expansion_is_bounded_and_same_instance_recursion_deduplicates(
     assert_eq!(error.code, "GEN-001");
     assert!(error.render("test", key_growing).contains("2048"));
 }
+
+#[test]
+fn user_generic_aggregate_types_have_exact_canonical_identity() {
+    let src = r#"
+        type Id=distinct UInt64
+        struct Box<T>{value:T}
+        struct Pair<A,B>{first:A second:B}
+        enum Choice<T,E>{Empty Value(value:T) Error(error:E)}
+        struct Mixed{data:Choice<Pair<Box<Id>,Optional<Bool>>,String>}
+        fn wrap<T>(value:T)->Box<T>{return Box::<T>(value:value)}
+        fn get<T,E>(v:Choice<T,E>,fallback:T)->T{
+            match v{Choice<T,E>.Value(value)=>{return value} Error(_)=>{return fallback} Empty=>{return fallback}}
+        }
+        fn main(){
+            let v:Box<Int>=Box::<Int64>(value:42)
+            let a=wrap::<Id>(Id(1))
+            let b:Pair<Box<Id>,Optional<Bool>>=Pair::<Box<Id>,Optional<Bool>>(second:Optional<Bool>.None(),first:a)
+            let m=Mixed(data:Choice::<Pair<Box<Id>,Optional<Bool>>,String>.Value(value:b))
+            let f=get::<Pair<Box<Id>,Optional<Bool>>,String>(m.data,b)
+            let raw=unwrap(f.first.value)
+            let z:Box<Box<Int64>>=Box::<Box<Int>>(value:v)
+            let n:Int=z.value.value
+            let less=1<2
+            let more=2>=1
+        }"#;
+    let ir = check(src).unwrap_or_else(|e| panic!("{}", e.render("test", src)));
+    assert_eq!(ir.functions.len(), 3);
+    assert_eq!(assembly(src).unwrap().1, assembly(src).unwrap().1);
+    for src in [
+        "struct EmptyTag<T>{flag:Bool} fn f<T>(v:EmptyTag<T>)->EmptyTag<T>{return v} fn main(){let a=f::<Int>(EmptyTag::<Int64>(flag:true))}",
+        "struct Box<T>{v:T} fn f<T>(x:T)->T{return x} fn main(){let a=f::<Box<Int64>>(Box::<Int>(v:1))}",
+        "enum E<T>{V(v:T) A} fn f<T>(v:T)->Int{match v{T.V(x)=>{return x} T.A=>{return 0}}} fn main(){let x=f::<E<Int>>(E::<Int>.V(v:1))}",
+        "struct Box<A,B,C,D>{a:A b:B c:C d:D} fn main(){let x=Box::<Int,Bool,String,UInt8>(d:255,c:\"s\",a:1,b:true)}",
+        "struct Marker<T>{flag:Bool} struct A{marker:Marker<A>} fn main(){let a=A(marker:Marker::<A>(flag:true))}",
+        "enum E<T>{Empty} fn main(){let x:E<Int>=E::<Int64>.Empty() match x{E<Int>.Empty=>{}}}",
+        "struct Box<T>{v:Optional<T>} fn main(){let x=Box::<Box<Int>>(v:Optional<Box<Int>>.None())}",
+        "struct Box<T>{v:T} fn main(){let x:Box < Int > = Box :: < Int > ( v: 1 )}",
+    ]{check(src).unwrap_or_else(|e|panic!("{src}: {}",e.render("test",src)));}
+}
+
+#[test]
+fn user_generic_aggregate_invalid_programs_fail_before_codegen() {
+    for src in [
+        "struct Box<T>{v:T} fn main(){}",
+        "enum E<T>{V(v:T)} fn main(){}",
+        "struct Box<T>{v:T} fn main(){let x=Box(v:1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>(1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box<Int>(v:1)}",
+        "struct Box<T>{v:T} fn main(){let x:Box=Box::<Int>(v:1)}",
+        "struct Box<T>{v:T} fn f(x:Box){} fn main(){}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int,Bool>(v:1)}",
+        "struct Pair<A,B>{a:A b:B} fn main(){let x=Pair::<Int>(a:1,b:true)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<>(v:1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int,>(v:1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>(v:true)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>(wrong:1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>(v:1,v:2)}",
+        "struct Pair<A,B>{a:A b:B} fn main(){let x=Pair::<Int,Bool>(a:1)}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Unit>(v:1)}",
+        "struct Tag<T>{flag:Bool} fn main(){let x=Tag::<Missing>(flag:true)}",
+        "struct Tag<T>{flag:Bool} fn main(){let x=Tag::<Any>(flag:true)}",
+        "struct Tag<T>{flag:Bool} fn main(){let x=Tag::<Unit>(flag:true)}",
+        "struct Tag<T>{flag:Bool} fn main(){let x=Tag::<Optional<Missing>>(flag:true)}",
+        "struct Tag<T>{flag:Bool} fn main(){let a:Tag<Int>=Tag::<Bool>(flag:true)}",
+        "struct A<T>{v:T} struct B<T>{v:T} fn main(){let a:A<Int>=B::<Int>(v:1)}",
+        "type A=distinct Int type B=distinct Int struct Tag<T>{flag:Bool} fn main(){let a:Tag<A>=Tag::<B>(flag:true)}",
+        "struct Box<T>{v:T} fn main(){let a:Box<Int>=Box::<Bool>(v:true)}",
+        "struct Box<T>{v:T} fn main(){let a=Box::<Int>(v:1) let b=a.nope}",
+        "struct Box<T>{v:T} fn main(){var a=Box::<Int>(v:1) a.v=2}",
+        "struct Box<T>{v:T} fn main(){let a=Box::<Int>(v:1) let x=a==a}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>.Missing()}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>()}",
+        "struct Box<T>{v:T} fn main(){let x=Optional<Box>.None()}",
+        "struct Box<T>{v:T} fn main(){let x=Optional<Box<UInt8>>.Some(value:Box::<UInt16>(v:1))}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E.V(v:1)}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.V(1)}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.V(v:false)}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Missing()}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Empty(v:1)}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.V() }",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Empty() match v{Empty=>{}}}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Empty() match v{E<Bool>.Empty=>{} V(x)=>{}}}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Empty() match v{Empty=>{} V(x)=>{let b:Bool=x}}}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v=E::<Int>.Empty() let x=v.v}",
+        "enum E<T>{V(v:T) Empty} fn main(){let v:E<Int>=E::<Bool>.Empty()}",
+        "struct Box<T,T>{v:T} fn main(){let x=Box::<Int,Bool>(v:1)}",
+        "struct Box<> {v:Int} fn main(){}",
+        "struct Box<T,>{v:T} fn main(){}",
+        "struct Box<T,U,V,W,X>{v:T} fn main(){}",
+        "enum E<T:Trait>{V(v:T)} fn main(){}",
+        "struct Box<Int>{v:Int} fn main(){let x=Box::<Bool>(v:1)}",
+        "struct Box<_>{v:Int} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{v:T} struct T{x:Int} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{v:T} fn T(){} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<Box>{v:Box} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Optional<T>{v:T} fn main(){}",
+        "enum Result<T>{V(v:T)} fn main(){}",
+        "struct Box<T>{v:T} struct Box{n:Int} fn main(){}",
+        "struct Box<T>{v:T} enum Box<T>{V(v:T)} fn main(){}",
+        "struct Box<T>{v:T} fn Box(){} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{v:T} fn Box<U>(x:U)->U{return x} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{v:Missing} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{v:U} fn main(){let x=Box::<Int>(v:1)}",
+        "struct Box<T>{} fn main(){let x:Optional<Box<Int>>=Optional<Box<Int>>.None()}",
+        "enum E<T>{} fn main(){let x=Optional<E<Int>>.None()}",
+        "struct Box<T>{v:T v:Int} fn main(){let x=Optional<Box<Int>>.None()}",
+        "enum E<T>{V(v:T) V} fn main(){let x=Optional<E<Int>>.None()}",
+        "struct A<T>{child:A<T>} fn main(){let x=Optional<A<Int>>.None()}",
+        "struct A<T>{child:Optional<A<T>>} fn main(){let x=Optional<A<Int>>.None()}",
+        "enum E<T>{Empty V(child:E<T>)} fn main(){let x=E::<Int>.Empty()}",
+        "struct A<T>{b:B<T>} enum B<T>{Empty V(a:A<T>)} fn main(){let x=B::<Int>.Empty()}",
+        "struct A{b:B<Int>} struct B<T>{a:A} fn main(){}",
+        "enum A<T>{E V(v:Result<T,A<T>>)} fn main(){let x=A::<Int>.E()}",
+        "struct Box<T>{v:T} fn main(){let x=Optional<Box<Int,Bool>>.None()}",
+        "struct Box{v:Int} fn main(){let x=Box::<Int>(v:1)}",
+        "fn f<T>(v:T)->T{return v} fn main(){let x: f<Int>=1}",
+        "struct Box<T>{v:T} type Alias=distinct Box<Int> fn main(){}",
+        "struct Box<T>{v:T} fn f<T>(v:T)->T{return T(v)} fn main(){let x=f::<Box<Int>>(Box::<Int>(v:1))}",
+        "struct Box<T>{v:T} fn main(){let x=Box::<Int>(v:1) if false{let y=Box::<Bool>(v:1)}}",
+    ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
+}
+
+#[test]
+fn generic_aggregate_specializations_respect_finite_layout_and_expansion() {
+    let valid="struct Pair<T>{a:T b:T} struct Quad<T>{a:Pair<T> b:Pair<T>} struct Eight<T>{a:Quad<T> b:Quad<T>} fn main(){let x:Eight<Int>=Eight::<Int>(a:Quad::<Int>(a:Pair::<Int>(a:1,b:2),b:Pair::<Int>(a:3,b:4)),b:Quad::<Int>(a:Pair::<Int>(a:5,b:6),b:Pair::<Int>(a:7,b:8)))}";
+    check(valid).unwrap();
+    let too_large="struct Pair<T>{a:T b:T} struct Quad<T>{a:Pair<T> b:Pair<T>} struct Eight<T>{a:Quad<T> b:Quad<T>} fn main(){let x=Optional<Eight<Int>>.None()}";
+    assert_eq!(check(too_large).unwrap_err().code, "TYPE-011");
+    let phantom="struct Tag<T>{flag:Bool} struct Pair<T>{a:T b:T} struct Quad<T>{a:Pair<T> b:Pair<T>} struct Eight<T>{a:Quad<T> b:Quad<T>} fn main(){let x=Tag::<Optional<Eight<Int>>>(flag:true)}";
+    assert_eq!(check(phantom).unwrap_err().code, "TYPE-011");
+    let phantom="struct Tag<T>{flag:Bool} struct Bad<T>{v:Missing} fn main(){let x=Tag::<Bad<Int>>(flag:true)}";
+    assert_eq!(check(phantom).unwrap_err().code, "TYPE-001");
+    let at_depth = format!(
+        "struct Box<T>{{value:T}} fn marker<T>(){{}} fn main(){{marker::<{}Int{}>()}}",
+        "Box<".repeat(64),
+        ">".repeat(64)
+    );
+    check(&at_depth).unwrap();
+    let past_depth = format!(
+        "struct Box<T>{{value:T}} fn marker<T>(){{}} fn main(){{marker::<{}Int{}>()}}",
+        "Box<".repeat(65),
+        ">".repeat(65)
+    );
+    assert_eq!(check(&past_depth).unwrap_err().code, "TYPE-011");
+    let cycle = "enum E<T>{Empty V(v:Optional<E<T>>)} fn main(){let x=E::<Int>.Empty()}";
+    assert_eq!(check(cycle).unwrap_err().code, "TYPE-011");
+    let grow =
+        "struct Grow<T>{child:Grow<Optional<T>>} fn main(){let x=Optional<Grow<Int>>.None()}";
+    let error = check(grow).unwrap_err();
+    assert_eq!(error.code, "GEN-001");
+    assert!(error.render("test", grow).contains("expansion exceeds"));
+    let grow =
+        "struct Grow<T>{child:Grow<Result<T,T>>} fn main(){let x=Optional<Grow<Int>>.None()}";
+    let error = check(grow).unwrap_err();
+    assert_eq!(error.code, "GEN-001");
+    assert!(error.render("test", grow).contains("2048"));
+    let mut src = "struct Tag<T>{flag:Bool}".to_owned();
+    for i in 0..129 {
+        src.push_str(&format!("type Id{i}=distinct Int "));
+    }
+    src.push_str("fn main(){");
+    for i in 0..129 {
+        src.push_str(&format!("let x{i}=Tag::<Id{i}>(flag:true) "));
+    }
+    src.push('}');
+    let valid = src.replace("let x128=Tag::<Id128>(flag:true) ", "");
+    assert!(check(&valid).is_ok());
+    let e = check(&src).unwrap_err();
+    assert_eq!(e.code, "GEN-001");
+    assert!(e
+        .render("test", &src)
+        .contains("aggregate specializations (limit 128)"));
+}

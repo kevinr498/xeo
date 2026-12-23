@@ -1,0 +1,10 @@
+# Verified Xeo 0.7.0 generic aggregates — December 2026
+
+Experimental Linux x86-64 native console compiler. No additional external capabilities were enabled.
+
+- User-defined `struct Box<T>` and `enum Choice<T,E>` with explicit arguments: type annotations `Box<Int>`, named constructors `Box::<Int>(v:42)`, qualified enum constructors `Choice::<Int,String>.Yes(v:42)`, exact typed pattern qualifiers. Deterministic concrete specialization with exact ordered nominal identity, canonical Int/Int64 normalization, mixed generic function/aggregate/built-in instantiation, phantom argument validation, finite acyclic physical layouts and native copy ABI. No inference, bounds/traits, recursive heap types, dynamic values or universal proof.
+- Locked Rust suite **46/46** test functions passed, including five new test functions, 76 invalid programs, 128/129 specialization boundary, eight-qword and layout nesting limits, physical recursive-cycle detection, phantom arguments, recursive concrete native calls/copies, dirty inactive-payload zeroing and corrupted tag traps; existing security and arithmetic regressions retained.
+- Independent CLI suite **229/229** checks: 185 prior and 44 new generic aggregate cases including real native struct/enum values, nesting, canonical/nominal identities, field order, copy/rebind, qualified pattern matching, generic return, built-in interoperation, phantom markers, invalid arguments, unsupported mutation, nonexhaustive matching, cycle/expansion/layout rejection and repeat compilation.
+- Generic aggregate example **8,656 bytes**, SHA256 `acd1d0914f0494e9fd9a7baf276829d67802e6df8aa3c282540ae7944c59183a`, prints 42 and Ada. Hello remains **8,640 bytes**, SHA256 `ce8d0099a18a6e79b99a625a5aa458d4e352d3aa7b6055bb60f6078d09196bcf`.
+
+See [the precise generic aggregate reference](../specification/generic-aggregates.md). No ownership/borrow checker, heap, exceptions, general capability manifests, formal proof, web or database yet. Experimental security profile remains the narrow fail-closed Linux console sandbox; this is not a production audit.

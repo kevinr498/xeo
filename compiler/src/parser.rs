@@ -67,42 +67,59 @@ impl Parser {
         self.type_after_name(name, span)
     }
     fn type_after_name(&mut self, name: String, span: Span) -> Result<TypeRef> {
-        let arity = match name.as_str() {
-            "Optional" => 1,
-            "Result" => 2,
-            _ => {
-                // Canonicalize the sole primitive alias in specialization keys.
-                return Ok(TypeRef {
-                    name: if name == "Int64" { "Int".into() } else { name },
-                    span,
-                });
-            }
+        let builtin_arity = match name.as_str() {
+            "Optional" => Some(1),
+            "Result" => Some(2),
+            _ => None,
         };
+        if builtin_arity.is_none() && !self.at(&T::Lt) {
+            return Ok(TypeRef {
+                name: if name == "Int64" { "Int".into() } else { name },
+                span,
+            });
+        }
         self.depth += 1;
         if self.depth > 128 {
             return Err(self.err("PAR-002", "generic syntax nested too deeply (limit 128)"));
         }
         self.expect(&T::Lt, "'<' and explicit type arguments")?;
-        let mut args = Vec::with_capacity(arity);
-        for i in 0..arity {
-            if i != 0 {
-                self.expect(&T::Comma, "',' separating type arguments")?;
-            }
+        let mut args = Vec::new();
+        loop {
             args.push(self.ty()?);
+            if args.len() > 4 {
+                return Err(self.err(
+                    "GEN-001",
+                    "generic type supports at most four type arguments",
+                ));
+            }
+            if !self.eat(&T::Comma) {
+                break;
+            }
         }
-        // A type close immediately followed by assignment may have been lexed
-        // as >=. Split only in type context; ordinary comparisons stay intact.
+        if let Some(arity) = builtin_arity {
+            if args.len() != arity {
+                return Err(self.err(
+                    "GEN-001",
+                    format!(
+                        "'{name}' expects {arity} type arguments, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+        }
+        // A type close followed by assignment may be lexed >=; split only here.
         let end = if self.at(&T::Ge) {
             let end = self.cur().span.start + 1;
             self.tokens[self.i].kind = T::Eq;
             self.tokens[self.i].span.start = end;
             end
         } else {
-            self.expect(&T::Gt, "'>' after exact type argument count")?
-                .span
-                .end
+            self.expect(&T::Gt, "'>' after type arguments")?.span.end
         };
         self.depth -= 1;
+        Ok(self.register_type(name, args, span.start..end))
+    }
+    fn register_type(&mut self, name: String, args: Vec<TypeRef>, span: Span) -> TypeRef {
         let key = format!(
             "{}<{}>",
             name,
@@ -111,19 +128,34 @@ impl Parser {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let range = span.start..end;
         self.generic_instances
             .entry(key.clone())
             .or_insert_with(|| GenericInstance {
                 name: key.clone(),
                 base: name,
                 args,
-                span: range.clone(),
+                span: span.clone(),
             });
-        Ok(TypeRef {
-            name: key,
-            span: range,
-        })
+        TypeRef { name: key, span }
+    }
+    fn type_params(&mut self) -> Result<Vec<(String, Span)>> {
+        let mut params = Vec::new();
+        if self.eat(&T::Lt) {
+            loop {
+                params.push(self.name()?);
+                if params.len() > 4 {
+                    return Err(self.err(
+                        "GEN-001",
+                        "generic declaration supports at most four type parameters",
+                    ));
+                }
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+            }
+            self.expect(&T::Gt, "'>' after type parameters")?;
+        }
+        Ok(params)
     }
     fn program(&mut self) -> Result<Program> {
         let mut stdout = false;
@@ -172,6 +204,7 @@ impl Parser {
             } else if self.eat(&T::Struct) {
                 let start = self.tokens[self.i - 1].span.start;
                 let (name, _) = self.name()?;
+                let type_params = self.type_params()?;
                 self.expect(&T::LBrace, "'{'")?;
                 let mut fields = Vec::new();
                 while !self.at(&T::RBrace) {
@@ -190,6 +223,7 @@ impl Parser {
                 let end = self.expect(&T::RBrace, "'}'")?.span.end;
                 structs.push(StructDecl {
                     name,
+                    type_params,
                     fields,
                     span: start..end,
                 });
@@ -197,6 +231,7 @@ impl Parser {
             } else if self.eat(&T::Enum) {
                 let start = self.tokens[self.i - 1].span.start;
                 let (name, _) = self.name()?;
+                let type_params = self.type_params()?;
                 self.expect(&T::LBrace, "'{'")?;
                 let mut variants = Vec::new();
                 while !self.at(&T::RBrace) {
@@ -233,6 +268,7 @@ impl Parser {
                 let end = self.expect(&T::RBrace, "'}'")?.span.end;
                 enums.push(EnumDecl {
                     name,
+                    type_params,
                     variants,
                     span: start..end,
                 });
@@ -258,22 +294,7 @@ impl Parser {
             .span
             .start;
         let (name, _) = self.name()?;
-        let mut type_params = Vec::new();
-        if self.eat(&T::Lt) {
-            loop {
-                type_params.push(self.name()?);
-                if type_params.len() > 4 {
-                    return Err(self.err(
-                        "GEN-001",
-                        "generic function supports at most four type parameters",
-                    ));
-                }
-                if !self.eat(&T::Comma) {
-                    break;
-                }
-            }
-            self.expect(&T::Gt, "'>' after type parameters")?;
-        }
+        let type_params = self.type_params()?;
         self.expect(&T::LParen, "'('")?;
         let mut args = Vec::new();
         if !self.at(&T::RParen) {
@@ -393,7 +414,7 @@ impl Parser {
             let mut arms = Vec::new();
             while !self.at(&T::RBrace) {
                 let (mut first, span) = self.name()?;
-                let generic = matches!(first.as_str(), "Optional" | "Result");
+                let generic = matches!(first.as_str(), "Optional" | "Result") || self.at(&T::Lt);
                 if generic {
                     first = self.type_after_name(first, span.clone())?.name;
                     if !self.at(&T::Dot) {
@@ -637,24 +658,41 @@ impl Parser {
                             break;
                         }
                     }
-                    self.expect(&T::Gt, "'>' after type arguments")?;
-                    self.expect(&T::LParen, "'(' after type arguments")?;
-                    let mut args = Vec::new();
-                    if !self.at(&T::RParen) {
-                        loop {
-                            args.push(self.expression(0)?);
-                            if !self.eat(&T::Comma) || self.at(&T::RParen) {
-                                break;
+                    let type_end = self.expect(&T::Gt, "'>' after type arguments")?.span.end;
+                    let named = self.at(&T::LParen)
+                        && matches!(
+                            self.tokens.get(self.i + 1).map(|t| &t.kind),
+                            Some(T::Ident(_))
+                        )
+                        && matches!(self.tokens.get(self.i + 2).map(|t| &t.kind), Some(T::Colon))
+                        && !matches!(self.tokens.get(self.i + 3).map(|t| &t.kind), Some(T::Colon));
+                    if self.at(&T::Dot) || named {
+                        if matches!(n.as_str(), "Optional" | "Result") {
+                            return Err(self.err(
+                                "PAR-001",
+                                "built-in value constructors use Type<...>.Variant(...) syntax",
+                            ));
+                        }
+                        n = self.register_type(n, types, start..type_end).name;
+                    } else {
+                        self.expect(&T::LParen, "'(' after type arguments")?;
+                        let mut args = Vec::new();
+                        if !self.at(&T::RParen) {
+                            loop {
+                                args.push(self.expression(0)?);
+                                if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                                    break;
+                                }
                             }
                         }
+                        let end = self.expect(&T::RParen, "')'")?.span.end;
+                        let result = Expr {
+                            kind: ExprKind::GenericCall(n, types, args),
+                            span: start..end,
+                        };
+                        self.validate_expr_depth(&result)?;
+                        return Ok(result);
                     }
-                    let end = self.expect(&T::RParen, "')'")?.span.end;
-                    let result = Expr {
-                        kind: ExprKind::GenericCall(n, types, args),
-                        span: start..end,
-                    };
-                    self.validate_expr_depth(&result)?;
-                    return Ok(result);
                 }
                 let generic = matches!(n.as_str(), "Optional" | "Result");
                 if generic {

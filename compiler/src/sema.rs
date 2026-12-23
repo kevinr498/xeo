@@ -340,6 +340,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             };
             ast::EnumDecl {
                 name: instance.name.clone(),
+                type_params: vec![],
                 variants,
                 span: instance.span.clone(),
             }
