@@ -1,0 +1,22 @@
+import std.io
+
+type CustomerId = distinct UInt64
+type InvoiceId = distinct UInt64
+
+fn findCustomer(id: CustomerId) -> CustomerId {
+    return id
+}
+
+fn main() {
+    let customer = CustomerId(18446744073709551615)
+    let invoice = InvoiceId(42)
+    let found = findCustomer(customer)
+    io.println(found == customer)
+    io.println(unwrap(found))
+    io.println(unwrap(invoice))
+    var attempts: UInt8 = 3
+    attempts += 1
+    io.println(attempts)
+    // findCustomer(invoice) fails nominal identity checks.
+    // UInt8(256) fails literal range checking.
+}

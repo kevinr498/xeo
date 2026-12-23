@@ -1,0 +1,18 @@
+# Xeo Roadmap
+
+Xeo aims to combine approachable syntax, native execution, rigorous static typing, capability-based security and verifiable correctness. This is a roadmap, not a promise of production support. Every completed item requires tests and evidence.
+
+| Milestone | Status | Release gate |
+|---|---|---|
+| 0.1: Native console bootstrap | **Complete (experimental)** | Independent Rust compiler, native static Linux x86-64 ELF, typed basic language, tested deny-by-default console sandbox |
+| 0.2: Numeric and nominal types | **Complete (experimental)** | Checked widths and conversions, distinct identity and rejection tests, differential arithmetic |
+| Core types and ownership | Planned | Structs, enums, generics, Optional/Result, borrowing, lifetime and cleanup tests |
+| Typed exceptions and effects | Planned | try/catch/finally, static throws tracking and deterministic cleanup |
+| Capability security | Planned | Manifest enforcement, explicit networking/filesystem scopes, package capability attenuation; fail-closed OS enforcement |
+| Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |
+| Native web | Planned | Bounded secure HTTP static serving and embedded assets first, then typed APIs, TLS, SSR and browser target |
+| Native PostgreSQL | Planned | Audited secure connection, typed queries, migrations, bounded pooling and actual RLS/tenant tests |
+| Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
+| Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |
+
+See [the detailed feature matrix and engineering roadmap](specification/roadmap.md), [security model](specification/security.md), [web architecture](specification/web.md), [database architecture](specification/database.md), and [all requirements](requirements/acceptance-map.md). High-stakes guarantees require independent review; new capabilities are never enabled until enforcement and negative tests pass.

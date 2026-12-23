@@ -1,0 +1,17 @@
+[package]
+name = "xeo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xeo-compiler = { path = "../compiler" }
+
+[[bin]]
+name = "xeo"
+path = "src/main.rs"
+
+[[bin]]
+name = "xeoc"
+path = "src/compiler.rs"

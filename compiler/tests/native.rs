@@ -1,0 +1,397 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::os::unix::process::ExitStatusExt;
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use xeo_compiler::assembly;
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "xeo-native-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn run_asm(text: &str) -> Output {
+    let dir = Dir::new();
+    let a = dir.0.join("a.s");
+    let o = dir.0.join("a.o");
+    let exe = dir.0.join("native");
+    fs::write(&a, text).unwrap();
+    let r = Command::new("as")
+        .arg("--64")
+        .arg("-o")
+        .arg(&o)
+        .arg(&a)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let r = Command::new("ld")
+        .args([
+            "-m",
+            "elf_x86_64",
+            "--build-id=none",
+            "-static",
+            "-z",
+            "noexecstack",
+            "-s",
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(&o)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    Command::new(&exe).output().unwrap()
+}
+fn run(s: &str) -> Output {
+    run_asm(&assembly(s).unwrap().1)
+}
+#[test]
+fn actual_native_values_and_control_flow() {
+    let s = r#"import std.io
+        fn six(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int)->Int{return a+2*b+3*c+4*d+5*e+6*f}
+        fn twice(n:Int)->Int{return n*2}
+        fn text(a:Bool)->String {if a{return "café 🌊"}else{return "else"}}
+        fn main(){
+            io.println(six(1,twice(1),3,4,5,6))
+            io.println(10 + twice(twice(5)))
+            io.println(-9223372036854775808)
+            io.println(9223372036854775807)
+            io.println(-9/2)
+            io.println(-9%2)
+            io.println(0)
+            io.println(1<2 && !(1==2))
+            io.println(false && (1/0==0))
+            io.println(true || (1/0==0))
+            io.println(text(true))
+            io.println("")
+            var i=0
+            while i<3{io.println(i) i+=1}
+        }"#;
+    let out = run(s);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(),"91\n30\n-9223372036854775808\n9223372036854775807\n-4\n-1\n0\ntrue\nfalse\ntrue\ncafé 🌊\n\n0\n1\n2\n");
+}
+#[test]
+fn overflow_and_division_trap() {
+    for expr in [
+        "9223372036854775807+1",
+        "-9223372036854775808-1",
+        "9223372036854775807*2",
+        "-(-9223372036854775808)",
+        "1/0",
+        "1%0",
+        "-9223372036854775808 / -1",
+        "-9223372036854775808 % -1",
+    ] {
+        let out = run(&format!("import std.io fn main(){{io.println({expr})}}"));
+        assert_eq!(out.status.code(), Some(70), "{expr}: {:?}", out.status);
+        assert!(out.stdout.is_empty(), "{expr}");
+    }
+}
+#[test]
+fn generated_policy_allows_stdout_or_exit_only() {
+    assert_eq!(
+        run("import std.io fn main(){io.println(\"allowed\")}").stdout,
+        b"allowed\n"
+    );
+    assert!(run("fn main(){}").status.success());
+}
+// Test-only harness replaces the call into already generated safe Xeo code.
+// There is no source-level assembly escape hatch. Each test runs the actual
+// production startup/filter bytes generated for that specific import policy.
+fn test_injected_syscall(stdout_authorized: bool, instructions: &str) -> Output {
+    let s = if stdout_authorized {
+        "import std.io fn main(){}"
+    } else {
+        "fn main(){}"
+    };
+    let asm = assembly(s).unwrap().1;
+    let needle = "  call .Lfn0";
+    assert_eq!(asm.matches(needle).count(), 1);
+    run_asm(&asm.replace(needle, instructions))
+}
+#[test]
+fn policy_rejects_socket_openat_getpid_and_x32() {
+    for nr in [41, 257, 39, 0x40000001] {
+        let out = test_injected_syscall(
+            true,
+            &format!("  mov eax, {nr}\n  xor edi, edi\n  xor esi, esi\n  xor edx, edx\n  syscall"),
+        );
+        assert_eq!(
+            out.status.signal(),
+            Some(31),
+            "syscall {nr}: {:?}",
+            out.status
+        );
+    }
+}
+#[test]
+fn policy_rejects_other_fd_and_ungranted_stdout() {
+    for (auth, fd_setup) in [
+        (true, "mov edi, 2"),
+        (true, "mov rdi, 4294967297"),
+        (false, "mov edi, 1"),
+    ] {
+        let out = test_injected_syscall(
+            auth,
+            &format!("  mov eax, 1\n  {fd_setup}\n  xor esi, esi\n  xor edx, edx\n  syscall"),
+        );
+        assert_eq!(
+            out.status.signal(),
+            Some(31),
+            "stdout={auth}, {fd_setup}: {:?}",
+            out.status
+        );
+    }
+}
+#[test]
+fn invalid_startup_configuration_fails_closed() {
+    let original = assembly("import std.io fn main(){io.println(\"should not run\")}")
+        .unwrap()
+        .1;
+    // Replace the invalid seccomp mode number (only test harness).
+    let altered = original.replace("  mov esi, 2\n  lea rdx", "  mov esi, 99\n  lea rdx");
+    assert_ne!(original, altered);
+    let out = run_asm(&altered);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(out.stdout.is_empty());
+}
+
+const WIDTHS: [(&str, bool, u8); 8] = [
+    ("Int8", true, 8),
+    ("Int16", true, 16),
+    ("Int32", true, 32),
+    ("Int64", true, 64),
+    ("UInt8", false, 8),
+    ("UInt16", false, 16),
+    ("UInt32", false, 32),
+    ("UInt64", false, 64),
+];
+fn limits(signed: bool, bits: u8) -> (i128, i128) {
+    if signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+fn in_range(value: i128, min: i128, max: i128) -> bool {
+    value >= min && value <= max
+}
+fn boundary_values(min: i128, max: i128) -> Vec<i128> {
+    let mut values = vec![min, min + 1, 0, 1, 2, max / 2, max - 1, max];
+    if min < 0 {
+        values.extend([-2, -1]);
+    }
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+fn assert_native_batch(lines: &[(String, String)]) {
+    for chunk in lines.chunks(64) {
+        let mut src = String::from("import std.io fn main(){\n");
+        let mut expected = String::new();
+        for (expr, answer) in chunk {
+            src.push_str("io.println(");
+            src.push_str(expr);
+            src.push_str(")\n");
+            expected.push_str(answer);
+            expected.push('\n');
+        }
+        src.push('}');
+        let result = run(&src);
+        assert!(
+            result.status.success(),
+            "native differential program failed: {:?}\n{src}",
+            result.status
+        );
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            expected,
+            "\n{src}"
+        );
+    }
+}
+#[test]
+fn all_widths_differential_valid_arithmetic_and_comparisons() {
+    let mut lines = vec![];
+    for (ty, signed, bits) in WIDTHS {
+        let (min, max) = limits(signed, bits);
+        let values = boundary_values(min, max);
+        for &a in &values {
+            lines.push((format!("{ty}({a})"), a.to_string()));
+            for &b in &values {
+                for (op, result) in [
+                    ("+", a.checked_add(b)),
+                    ("-", a.checked_sub(b)),
+                    ("*", a.checked_mul(b)),
+                    (
+                        "/",
+                        if signed && a == min && b == -1 {
+                            None
+                        } else {
+                            a.checked_div(b)
+                        },
+                    ),
+                    (
+                        "%",
+                        if signed && a == min && b == -1 {
+                            None
+                        } else {
+                            a.checked_rem(b)
+                        },
+                    ),
+                ] {
+                    if let Some(v) = result.filter(|&v| in_range(v, min, max)) {
+                        lines.push((format!("{ty}({a}){op}{ty}({b})"), v.to_string()));
+                    }
+                }
+                for (op, value) in [
+                    ("<", a < b),
+                    ("<=", a <= b),
+                    (">", a > b),
+                    (">=", a >= b),
+                    ("==", a == b),
+                    ("!=", a != b),
+                ] {
+                    lines.push((format!("{ty}({a}){op}{ty}({b})"), value.to_string()));
+                }
+            }
+        }
+    }
+    assert!(
+        lines.len() > 3500,
+        "too few generated cases: {}",
+        lines.len()
+    );
+    eprintln!(
+        "Native width arithmetic/comparison oracle cases: {}",
+        lines.len()
+    );
+    assert_native_batch(&lines);
+}
+#[test]
+fn all_widths_boundary_traps() {
+    let mut expressions = vec![];
+    for (ty, signed, bits) in WIDTHS {
+        let (min, max) = limits(signed, bits);
+        expressions.extend([
+            format!("{ty}({max})+{ty}(1)"),
+            format!("{ty}({min})-{ty}(1)"),
+            format!("{ty}({max})*{ty}(2)"),
+            format!("{ty}(1)/{ty}(0)"),
+            format!("{ty}(1)%{ty}(0)"),
+        ]);
+        if signed {
+            expressions.extend([
+                format!("-{ty}({min})"),
+                format!("{ty}({min})/{ty}(-1)"),
+                format!("{ty}({min})%{ty}(-1)"),
+                format!("{ty}({min})*{ty}(-1)"),
+            ]);
+        }
+    }
+    expressions.push("UInt64(4294967296)*UInt64(4294967296)".into());
+    for expr in &expressions {
+        let result = run(&format!("import std.io fn main(){{io.println({expr})}}"));
+        assert_eq!(
+            result.status.code(),
+            Some(70),
+            "{expr}: {:?}",
+            result.status
+        );
+        assert!(result.stdout.is_empty(), "{expr}");
+    }
+    eprintln!("Native width arithmetic trap cases: {}", expressions.len());
+}
+#[test]
+fn all_width_pairs_checked_dynamic_conversion() {
+    let mut successful = 0;
+    let mut failed = 0;
+    for (from, fs, fb) in WIDTHS {
+        let (fmin, fmax) = limits(fs, fb);
+        for (to, ts, tb) in WIDTHS {
+            let (tmin, tmax) = limits(ts, tb);
+            let mut values = boundary_values(fmin, fmax);
+            for v in [tmin - 1, tmin, tmin + 1, tmax - 1, tmax, tmax + 1] {
+                if in_range(v, fmin, fmax) {
+                    values.push(v)
+                }
+            }
+            values.sort_unstable();
+            values.dedup();
+            let mut source =
+                format!("import std.io fn cv(x:{from})->{to}{{return {to}(x)}} fn main(){{\n");
+            let mut expected = String::new();
+            for &v in &values {
+                if in_range(v, tmin, tmax) {
+                    source.push_str(&format!("io.println(cv({from}({v})))\n"));
+                    expected.push_str(&format!("{v}\n"));
+                    successful += 1;
+                } else {
+                    let fail=run(&format!("import std.io fn cv(x:{from})->{to}{{return {to}(x)}} fn main(){{io.println(cv({from}({v})))}}"));
+                    assert_eq!(
+                        fail.status.code(),
+                        Some(70),
+                        "{from}({v}) to {to}: {:?}",
+                        fail.status
+                    );
+                    assert!(fail.stdout.is_empty());
+                    failed += 1;
+                }
+            }
+            source.push('}');
+            let result = run(&source);
+            assert!(
+                result.status.success(),
+                "{from} to {to}: {:?}",
+                result.status
+            );
+            assert_eq!(
+                String::from_utf8(result.stdout).unwrap(),
+                expected,
+                "{from} to {to}"
+            );
+        }
+    }
+    assert!(successful > 300 && failed > 100);
+    eprintln!("Dynamic conversion oracle cases: {successful} accepted, {failed} trapped");
+}
+#[test]
+fn nominal_values_survive_native_abi_and_contextual_literals() {
+    let s = r#"import std.io
+        type InvoiceId=distinct UInt64
+        type Flag=distinct Bool
+        type Label=distinct String
+        fn identity(a:InvoiceId)->InvoiceId{return a}
+        fn number(a:UInt64,b:UInt8,c:Int8,d:UInt64,e:Int16,f:UInt32)->UInt64{
+            io.println(b) io.println(c) io.println(d) io.println(e) io.println(f) return a
+        }
+        fn max()->UInt64{return 18446744073709551615}
+        fn main(){
+            let id=identity(InvoiceId(max()))
+            io.println(unwrap(id)) io.println(id==InvoiceId(18446744073709551615))
+            io.println(id!=InvoiceId(0)) io.println(unwrap(Label("label"))) io.println(unwrap(Flag(true)))
+            var n:UInt8=254 n+=1 io.println(n)
+            io.println(1 + UInt32(10))
+            io.println(number(18446744073709551615,255,-128,9223372036854775808,-32768,4294967295))
+        }
+    "#;
+    let result = run(s);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(String::from_utf8(result.stdout).unwrap(),"18446744073709551615\ntrue\ntrue\nlabel\ntrue\n255\n11\n255\n-128\n9223372036854775808\n-32768\n4294967295\n18446744073709551615\n");
+}

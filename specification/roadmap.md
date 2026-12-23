@@ -1,0 +1,65 @@
+# Roadmap and feature status
+
+## Current status (0.2 experimental bootstrap)
+
+This table records the implemented Rust source subset as described in [bootstrap.md](bootstrap.md) (0.1) and [numeric-nominal.md](numeric-nominal.md) (0.2), versus long-term scope. The compiler increment passed actual native arithmetic and conversion boundary tests; independent release acceptance and exact measurements are recorded separately. **Targeted** is not implemented or tested. **Implemented** indicates actual feature logic. **Tested** requires reproducible successful and negative test evidence; **formally verified** requires exact proof report meeting assumptions; **experimental** is usable subset without production assurance. Planned features remain explicit. Unsupported constructs must fail at compiler diagnostics and unsupported security targets must fail before application code.
+
+| Area | Bootstrap scope | Full target status |
+|---|---|---|
+| Native compilation | Implemented (experimental): Linux x86-64 ELF from independently parsed Xeo; no interpreter | ARM64 / macOS / Windows / WASM planned |
+| Lexer/parser/AST/type checker/IR | Implemented: primitive subset, lexical scopes and typed functions | Full grammar/resolution/generics planned |
+| Int, Bool, String, Unit | Implemented: static scalar/immutable strings, checked signed/unsigned arithmetic for 8/16/32/64-bit integer widths | Decimal, optional, enums, structs, ADT, collections planned |
+| Distinct nominal types and numeric conversion | Implemented/tested: primitive-backed declaration, exact identity, explicit constructor/unwrap, checked integer conversions | UUID, module identity, refinements, generic/aggregate nominal representations planned |
+| Control flow/function calls | Implemented: let/var, assignment, return/if/else/while, strict typing | Exhaustive match, pattern/closures planned |
+| Memory safety | Implemented limited value subset: no user-visible unsafe pointers or dynamic allocation | Ownership/loans/heap/region/generic safety planned; no proof claim |
+| Exceptions | Implemented checked terminal arithmetic/conversion traps only | Typed try/catch/finally, tracked effects planned |
+| I/O and capabilities | Implemented explicit std.io narrow stdout and no arbitrary effects | Manifest, network/destination/FS/env/package attenuation planned |
+| OS enforcement | Implemented experimental Linux x86-64 minimal seccomp deny-by-default, fail-closed startup | Linux general scoped resource policy and all other platform backends planned |
+| Formal verification | Not implemented in bootstrap | VC/SMT/independent checker planned |
+| Secret/untrusted/validated types | Not implemented | Information-flow and validated sinks planned |
+| Async/concurrency | Not implemented | Structured bounded concurrency planned |
+| CLI and reports | Implemented build/check/run and basic hash-bound sidecars; no proof report | Full package, LSP, docs, security/provenance planned |
+| PostgreSQL models/queries/ORM | Not implemented | Stages 1–8 planned |
+| Web/static serving | Not implemented | Priority after capability/type foundation |
+| Native frontend/SSR | Not implemented | Stages 4–6 planned |
+| Benchmarks and binary size | Measure actual bootstrap binary and tests | Comparative workloads pending |
+| Production readiness | Not approved | Independent threat/TCB review and validation required |
+| Self hosting | Not implemented | Long-term milestone after stable core |
+
+## Major phases
+
+1. **Language foundations** — stabilize grammar and semantics, threat model/TCB, type/ownership/capability/exception/verification designs, Rust workspace, native backend, actual hello binary, positive/negative tests, reproducibility and actual size. Prefer a compact independent bootstrap over unnecessary complexity, then evaluate Cranelift/LLVM/LLD.
+2. **Core language** — variables/functions/control flow, structs/enums/generics, inference, nominal/refinement types, checked arithmetic, optional/Result, exhaustive match.
+3. **Memory** — ownership, exclusive/shared borrows, region inference, deterministic cleanup, safe allocation/collections and negative lifetime/alias/thread tests.
+4. **Exceptions/effects** — typed throws, try/catch/finally, propagation/inference, cleanup, cancellation and exact diagnostics.
+5. **Security** — capability algebra/manifest, runtime+OS fail closed, port/network/FS/dependency restrictions, secrets/untrusted flow, bypass tests.
+6. **Formal verification** — contracts and VC generation, solver/proof checker, refinements/arithmetic/loops, reports and unresolved obligations.
+7. **Standard library/concurrency** — modular core/string/collections/math/decimal/UUID/time, JSON/TOML/CSV, compression/encoding, audited crypto/RNG, HTTP/TLS/TCP/UDP/FS/env/process, logs/metrics/tests, async/channels, DB. Establish early web and PostgreSQL stages in parallel only where foundations are stable.
+8. **Toolchain** — package resolver, tidy/format, LSP, tests/bench/docs/audit, locked integrity, reproducible artifacts and secure publishing.
+9. **Optimization** — selective links, LTO, specialization, escape, DCE, startup/size/memory, incremental/cross-compile and reproducible benchmarks. Security retained.
+10. **Self-hosting** — implement compiler in Xeo, bootstrap reproducibly, validate independently and explore diverse double compilation.
+11. **Production readiness** — independent audits, memory/effect/verification soundness, differential/fuzz and runtime penetration tests, platform enforcement, stable spec and compatibility guarantees.
+
+## Native web milestones (after required minimum enforcement)
+
+1. Secure HTTP/1.1 static serving, bounded requests/connections, embedded hashed manifest, MIME/conditional/range compression and actual negative tests.
+2. Typed routes/JSON/errors/authn+authz, async and TLS; compiler route analysis and typed API clients.
+3. HTTP/2, WebSockets/SSE/streaming, platform I/O/load testing, HTTP/3+QUIC.
+4. Declarative native components, SSR, static generation/escaping, stream and progressive enhancements.
+5. WASM target and audited interop, reactive components, typed client/hydration/routing and no server secrets.
+6. Full-stack optimization and independent security evaluation.
+
+## PostgreSQL milestones
+
+1. Audited secure driver, TLS, typed bind/decode, scoped capability, simple bounded pool and actual PostgreSQL tests.
+2. Native models/schema/query validation/relationships/introspection.
+3. Migration plans/checksum/drift/locking/destructive approval and separate identity.
+4. Advanced async bounded pools/cleanup/cancellation/rotation/serverless.
+5. Tenant-aware models and actual RLS/role/foreign key/connection isolation, separate admin scope.
+6. Database invariants and formal contracts including isolation/concurrency/retry assumptions.
+7. Binary/pipelining/prepared/streaming/COPY/replica consistency-aware optimization and measurements.
+8. Independent audits/compatibility/load/fault and migration safety, documented precise guarantees.
+
+## Release discipline
+
+Every increment supplies runnable examples, automated positive/negative tests, documented supported features, reproducible build instructions and incremental commit history; if tests unavailable, say exactly what was not verified. Do not introduce fake checks, silently accept syntax, hide target limitations, report unverifiable properties as proven, or disable security for speed. Benchmarks and technical tests do not substitute for independent production security review. Full scope is multi-stage engineering, not a claim of completed language based on a prototype.

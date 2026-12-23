@@ -1,0 +1,100 @@
+pub type Span = std::ops::Range<usize>;
+
+/// Syntactic type reference; names are resolved before typed IR exists.
+#[derive(Debug, Clone)]
+pub struct TypeRef {
+    pub name: String,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct DistinctDecl {
+    pub name: String,
+    pub base: TypeRef,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unary {
+    Neg,
+    Not,
+}
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(i128),
+    Bool(bool),
+    String(String),
+    Name(String),
+    Call(String, Vec<Expr>),
+    Binary(Bin, Box<Expr>, Box<Expr>),
+    Unary(Unary, Box<Expr>),
+}
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum StmtKind {
+    Bind {
+        name: String,
+        mutable: bool,
+        annotation: Option<TypeRef>,
+        init: Expr,
+    },
+    Assign {
+        name: String,
+        compound: Option<Bin>,
+        value: Expr,
+    },
+    Expr(Expr),
+    Return(Option<Expr>),
+    If {
+        condition: Expr,
+        yes: Vec<Stmt>,
+        no: Vec<Stmt>,
+    },
+    While {
+        condition: Expr,
+        body: Vec<Stmt>,
+    },
+}
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub args: Vec<Param>,
+    pub result: TypeRef,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub stdout: bool,
+    pub distinct: Vec<DistinctDecl>,
+    pub functions: Vec<Function>,
+}

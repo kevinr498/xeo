@@ -1,0 +1,91 @@
+# Grammar and syntax
+
+Status: draft for target language. The grammar below is a **design direction**, not a claim that all productions are implemented. The [0.1 bootstrap reference](bootstrap.md), [0.2 numeric/nominal grammar delta](numeric-nominal.md) and feature matrix identify the accepted subset. Bootstrap whitespace is not layout-sensitive; the target line-termination design below is explicitly prospective. Unknown syntax must be rejected at a precise span. File encoding UTF-8, normalized line breaks; invalid UTF-8 is an error. Identifiers in the bootstrap may be ASCII only; Unicode identifiers are a future decision, including confusable handling.
+
+## Lexical rules
+
+Keywords reserved in target release: `import fn let var struct enum type distinct where match if else while for return break continue true false throws throw try catch finally requires ensures assert old ghost pure async await parallel transaction model component state view test`. Primitive names are reserved type identifiers per type environment. An IDENT is initially ASCII letter/underscore followed by ASCII letters/digits/underscores. Numeric literal forms are explicit: base 10 integer, future exponent/fixed-decimal syntax (not implicit float conversion). String literals are delimited by double quotes; define approved escapes (newline, tab, backslash, quote, Unicode escape) per release and reject unknown escapes. Comments `//` to end of line; block comments and nested block comments require separate grammar and parser tests.
+
+End of line terminates statements in the initial design, except where an unclosed grouping or operator explicitly continues the expression; block braces can delimit the last statement. Semicolon is an optional statement delimiter only where explicitly implemented. No automatic token insertion that changes the interpretation of an otherwise invalid expression. A source formatter MUST preserve meaning. Future postfix/generic syntax must resolve '<' ambiguity through explicit grammar/context rather than guessing types during lexing.
+
+## Target grammar skeleton (EBNF)
+
+Terminals are quoted. Brackets denote optional components and braces repetition, except quoted punctuation. Exact layout-sensitive termination and parser precedence require grammar conformance tests. This skeleton specifies parse structure rather than all future tokens.
+
+```ebnf
+module       = { import_decl | declaration } EOF ;
+import_decl  = "import" path [ "with" capability_mapping ] terminator ;
+path         = IDENT { "." IDENT } ;
+declaration  = { annotation } (function | type_decl | struct_decl | enum_decl
+                | model_decl | component_decl | test_decl) ;
+function     = [ "async" ] [ "transaction" ] [ "pure" ] "fn" IDENT
+               [ type_params ] "(" [ params ] ")" [ "->" type_expr ]
+               [ "throws" type_expr { "," type_expr } ] { contract } block ;
+params       = param { "," param } ;
+param        = IDENT ":" type_expr ;
+contract     = ("requires" | "ensures") expression ;
+type_decl    = "type" IDENT [ type_params ] "=" [ "distinct" ]
+               type_expr [ "where" expression ] terminator ;
+type_expr    = [ "&" [ "mut" ] ] path [ "<" type_expr { "," type_expr } ">" ]
+               | "[" type_expr ";" CONST_INT "]"
+               | "(" [ type_expr { "," type_expr } ] ")" ;
+struct_decl  = "struct" IDENT [ type_params ] "{" { field_decl } "}" ;
+enum_decl    = "enum" IDENT [ type_params ] "{" { variant_decl } "}" ;
+model_decl   = "model" IDENT "{" { field_decl } "}" ;
+field_decl   = { annotation } IDENT ":" type_expr [ "=" expression ] terminator ;
+variant_decl = IDENT [ "(" [ params ] ")" ] terminator ;
+annotation   = "@" path [ "(" [ arguments ] ")" ] ;
+block        = "{" { statement } "}" ;
+statement    = binding | assignment | return_stmt | if_stmt
+               | while_stmt | match_stmt | try_stmt | throw_stmt
+               | "assert" expression terminator
+               | transaction_stmt | parallel_stmt | expression terminator ;
+binding      = ("let" | "var") IDENT [ ":" type_expr ] "=" expression terminator ;
+return_stmt  = "return" [ expression ] terminator ;
+assignment   = place ("=" | "+=" | "-=") expression terminator ;
+if_stmt      = "if" expression block [ "else" (block | if_stmt) ] ;
+while_stmt   = "while" expression { loop_contract } block ;
+try_stmt     = "try" block { catch_clause } [ "finally" block ] ;
+catch_clause = "catch" type_expr [ "as" IDENT ] block ;
+throw_stmt   = "throw" expression terminator ;
+transaction_stmt = "transaction" path [ "(" [ arguments ] ")" ] block ;
+parallel_stmt = "parallel" block ;
+match_stmt   = "match" expression "{" { pattern "=>" (expression | block) } "}" ;
+expression   = parsed by precedence below ;
+primary      = literal | path | "(" expression ")" | constructor
+             | "sql" "<" type_expr ">" "{" sql_token_stream "}" ;
+postfix      = primary { "(" [ arguments ] ")" | "." IDENT | "[" expression "]" } ;
+arguments    = argument { "," argument } ;
+argument     = [ IDENT ":" ] expression ;
+unary        = [ "!" | "-" | "&" [ "mut" ] | "await" ] postfix ;
+terminator   = NEWLINE | ";" | implicit end-before-close-brace ;
+```
+
+Operator precedence descending: postfix access, unary, multiplication/division/remainder, addition/subtraction, ordered comparison, equality, logical AND, logical OR. Logical AND/OR short circuit; comparison chains disallowed unless explicitly supported. Assignment is a statement, not an expression. All operands evaluated left-to-right unless explicitly short-circuiting. Numeric operators are checked or produce typed arithmetic failure. A compile-time constant overflow is a diagnostic.
+
+## Examples (target, not all executable in bootstrap)
+
+```xeo
+import std.io
+fn main() {
+    let message = "Hello, Xeo!"
+    io.println(message)
+}
+```
+
+```xeo
+fn add(a: Int, b: Int) -> Int {
+    return a + b
+}
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+type Port = UInt16 where value > 0
+```
+
+```xeo
+fn findCustomer(id: CustomerId) -> Customer throws NotFoundError, DatabaseError {
+    return database.customers.find(id)
+}
+```
+
+A model, component, or SQL token stream has its own grammar selected by the leading keyword. Do not accidentally parse arbitrary SQL text as a Xeo expression or allow runtime interpolation. Declarative component syntax requires lifecycle semantics before implementation. No grammar production admits an unsafe block, unchecked cast, dynamic any, or raw FFI.

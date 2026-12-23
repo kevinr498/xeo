@@ -1,0 +1,43 @@
+# Capability algebra and manifests
+
+## Semantics
+
+Authority is deny-by-default. Capabilities are unforgeable runtime objects with static phantom/domain/scope type and controlled constructors in a trusted boundary. A capability denotes a set of authorized operations on resources with conditions (identity, destination, temporal constraints, limits). Ordering (a preceq b) denotes every operation in a also in b. Attenuation is meet/intersection ((a \wedge b)); no ambient union operation is available to ordinary application code. Explicitly authorized delegation supplies a subset to a function/package/task. Effects cannot exceed capabilities in scope:
+
+```
+Γ ; Δ ; A ⊢ call f(args) : τ ! ε
+if ε.capabilities ⊆ A and each arg is type/ownership valid.
+A_runtime = A_compiled ∩ A_deployment ∩ A_host
+```
+
+Compile-time declaration establishes upper bound, not runtime acquisition or firewall change. An imported package does not receive application's authorities transitively; every callable interface must declare/expose effects and all capability handoffs are deliberate. A library may not forge broader authority through deserialization, dynamic loading, callbacks or unsafe FFI. Untrusted components may require stronger process/Wasm sandboxing than language restrictions.
+
+## Manifest model
+
+```toml
+[package]
+name = "billing-api"
+version = "1.0.0"
+[security]
+default = "deny"
+[network.inbound]
+tcp = [8080]
+udp = []
+[network.outbound]
+"api.stripe.com" = [443]
+"database.internal" = [5432]
+[filesystem]
+read = ["/app/config"]
+write = ["/tmp/billing"]
+[environment]
+allow = ["DATABASE_URL"]
+[process]
+spawn = false
+```
+
+Compile-time constant destinations checked against allowed scope; dynamic destinations checked immediately before OS operation, after normalization/resolution and redirects. Distinguish inbound listeners vs outbound connections vs outbound ephemeral source ports. Protocol TCP vs UDP, interface/address, CIDR, IPv4/IPv6, DNS, explicit ephemeral inbound ports, sockets inherited from parent, raw sockets, Unix domain sockets and network namespace are separately scoped. DNS rebind defenses pin connection to a suitably authorized resolved address, validate TLS hostname and recheck each new resolution/redirect. Avoid treating DNS result or URL validation as sufficient authorization by itself. Prevent mapped v6 or alternate textual name/ID bypasses.
+
+Filesystem path resolution must defend against symlink traversal, rename races and traversal; use directory-based constrained open mechanisms and/or OS policy with bounded roots. No implicit filesystem read from embedded frontend serving. File descriptors are authority; inherited FDs must be closed or validated against explicit grants, including standard I/O. Bootstrap defines only a narrow stdout effect granted by explicit source import std.io (not ambient access), distinct from general filesystem/network access; it is not permission to reopen arbitrary file descriptors or call arbitrary syscalls. Environment, subprocess, IPC, devices, secret stores, native loading, shared memory, and privilege changes are separately denied. Credentials are not capabilities; capability and credential both needed to exercise protected services.
+
+All builds including dev/testing preserve baseline security. Permit tighter execution profiles; no ordinary unrestricted grant-all. Artifact manifest edits cannot widen baked authorities. A manifest usage diagnostics reports unused capabilities, proposed changes with review, and transitive package requirements; unused code elimination does not automatically expand or shrink granted authorities without clear reporting.
+

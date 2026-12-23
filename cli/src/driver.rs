@@ -1,0 +1,325 @@
+use std::{
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
+const HELP:&str="Xeo 0.2.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nOnly the documented console-native subset is implemented. No external modules,\nnetwork, general filesystem or database capability are supported in this version.\n";
+pub fn entry(compiler: bool) -> i32 {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    match execute(args, compiler) {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("{msg}");
+            1
+        }
+    }
+}
+fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print!("{HELP}");
+        return Ok(0);
+    }
+    if args[0] == "--version" {
+        println!("xeo 0.2.0 (experimental linux-x86_64)");
+        return Ok(0);
+    }
+    let (cmd, tail) = if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run")) {
+        ("build", &args[..])
+    } else {
+        (
+            args[0].to_str().ok_or("invalid command encoding")?,
+            &args[1..],
+        )
+    };
+    if !matches!(cmd, "build" | "check" | "run") {
+        return Err(format!(
+            "error[CLI-001]: unsupported command '{cmd}'\n{HELP}"
+        ));
+    }
+    let mut source = None::<PathBuf>;
+    let mut output = None::<PathBuf>;
+    let mut i = 0;
+    let mut release = false;
+    let mut profile = None;
+    while i < tail.len() {
+        match tail[i].to_str() {
+            Some("-o" | "--output") => {
+                if cmd != "build" || output.is_some() || i + 1 >= tail.len() {
+                    return Err("error[CLI-001]: expected one -o OUTPUT on build".into());
+                }
+                i += 1;
+                output = Some(PathBuf::from(&tail[i]));
+            }
+            Some("--release") if cmd == "build" => release = true,
+            Some("--size" | "--speed") if cmd == "build" => {
+                let requested = tail[i].to_str().unwrap();
+                if let Some(previous) = profile {
+                    if previous != requested {
+                        return Err(
+                            "error[CLI-001]: --size and --speed are mutually exclusive".into()
+                        );
+                    }
+                }
+                profile = Some(requested)
+            }
+            Some(s) if s.starts_with('-') => {
+                return Err(format!("error[CLI-001]: unsupported option '{s}'"))
+            }
+            _ => {
+                if source.is_some() {
+                    return Err("error[CLI-001]: exactly one source file is required".into());
+                }
+                source = Some(PathBuf::from(&tail[i]))
+            }
+        }
+        i += 1;
+    }
+    if profile.is_some() && !release {
+        return Err("error[CLI-001]: --size/--speed require --release".into());
+    }
+    let source = source.ok_or("error[CLI-001]: source file is required")?;
+    if source.extension().and_then(|x| x.to_str()) != Some("xeo") {
+        return Err("error[CLI-001]: expected a .xeo source file".into());
+    }
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err("error[TARGET-001]: security/backend enforcement for this host is unsupported; only linux-x86_64 is implemented".into());
+    }
+    // A manifest with permissions must never be silently ignored. This
+    // bootstrap is intentionally single-file; its only authority declaration
+    // is an explicit std.io import.
+    let source = fs::canonicalize(&source)
+        .map_err(|e| format!("error[CLI-002]: cannot read source: {e}"))?;
+    let source_dir = source.parent().ok_or("invalid source path")?;
+    for base in source_dir.ancestors() {
+        if base.join("xeo.toml").exists() {
+            return Err("error[SEC-004]: xeo.toml manifests are not implemented; refusing to ignore declared security policy".into());
+        }
+    }
+    let text = fs::read_to_string(&source)
+        .map_err(|e| format!("error[CLI-002]: source must be valid UTF-8: {e}"))?;
+    if cmd == "check" {
+        let ir =
+            xeo_compiler::check(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        println!("Checked {} function(s). Types and console capability checks passed. Formal verification not implemented.",ir.functions.len());
+        return Ok(0);
+    }
+    if release || profile.is_some() {
+        eprintln!("note: all bootstrap builds use the same stripped native backend; optimization profiles are not yet differentiated")
+    }
+    let (ir, asm) =
+        xeo_compiler::assembly(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let stem = source.file_stem().ok_or("invalid source file stem")?;
+    let output = output.unwrap_or_else(|| source_dir.join("build").join(stem));
+    let output = if output.is_absolute() {
+        output
+    } else {
+        env::current_dir().map_err(|e| e.to_string())?.join(output)
+    };
+    let output_dir = output.parent().ok_or("invalid output path")?;
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("error[BUILD-001]: cannot create output directory: {e}"))?;
+    let output_dir = fs::canonicalize(output_dir).map_err(|e| e.to_string())?;
+    let output = output_dir.join(output.file_name().ok_or("invalid output filename")?);
+    // Avoid clobbering source or existing non-regular files with a user-chosen
+    // output path. Existing binaries may be atomically replaced on success.
+    for candidate in std::iter::once(output.clone()).chain(
+        [
+            ".security.json",
+            ".verification.json",
+            ".sbom.json",
+            ".provenance.json",
+        ]
+        .iter()
+        .map(|s| append_suffix(&output, s)),
+    ) {
+        if candidate == source {
+            return Err("error[BUILD-001]: output must not overwrite source".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "error[BUILD-001]: unsafe existing output path {}",
+                    candidate.display()
+                ));
+            }
+            if fs::canonicalize(&candidate).ok().as_ref() == Some(&source) {
+                return Err("error[BUILD-001]: output must not overwrite source".into());
+            }
+        }
+    }
+    let stage = Stage::new(&output_dir).map_err(|e| format!("error[BUILD-001]: {e}"))?;
+    let a = stage.0.join("module.s");
+    let o = stage.0.join("module.o");
+    let exe = stage.0.join("application");
+    fs::write(&a, asm).map_err(|e| e.to_string())?;
+    tool(
+        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+        "GNU assembler",
+    )?;
+    tool(
+        Command::new("ld")
+            .args([
+                "-m",
+                "elf_x86_64",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-s",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o),
+        "GNU linker",
+    )?;
+    validate_elf(&exe)?;
+    let sha = digest(&exe)?;
+    // Hash the exact source bytes consumed, not a possibly changed source file.
+    let input = stage.0.join("input.xeo");
+    fs::write(&input, text.as_bytes()).map_err(|e| e.to_string())?;
+    let source_hash = digest(&input)?;
+    let auth = ir.stdout;
+    let syscall_names = if auth {
+        r#"["write(fd=1)", "exit"]"#
+    } else {
+        r#"["exit"]"#
+    };
+    let security=format!("{{\n  \"profile\": \"console-bootstrap\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"inbound_tcp_ports\": [],\n  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"No resource limits or arbitrary network/filesystem paths implemented\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
+    let verification=format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and console bootstrap runtime\",\"version\":\"0.2.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"compiler_version\":\"0.2.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let sidecars = [
+        (".security.json", security),
+        (".verification.json", verification),
+        (".sbom.json", sbom),
+        (".provenance.json", provenance),
+    ];
+    for (suffix, data) in &sidecars {
+        fs::write(stage.0.join(format!("artifact{suffix}")), data).map_err(|e| e.to_string())?
+    }
+    // Publish only after all code generation, ELF validation, and sidecar
+    // writes succeed. The executable is committed last. The reports contain a
+    // digest so a partial filesystem rename cannot be mistaken for a match.
+    for (suffix, _) in &sidecars {
+        fs::rename(
+            stage.0.join(format!("artifact{suffix}")),
+            append_suffix(&output, suffix),
+        )
+        .map_err(|e| format!("error[BUILD-001]: report publish failed: {e}"))?
+    }
+    fs::rename(&exe, &output)
+        .map_err(|e| format!("error[BUILD-001]: executable publish failed: {e}"))?;
+    let bytes = fs::metadata(&output).map_err(|e| e.to_string())?.len();
+    if cmd == "run" {
+        // Never execute a stale image after failed compilation.
+        let status = Command::new(&output)
+            .status()
+            .map_err(|e| format!("error[RUN-001]: {e}"))?;
+        return Ok(exit_code(status));
+    }
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  console sandbox: fail-closed startup, {}\n  formal verification: not implemented",output.display(),bytes,sha,if auth{"stdout fd 1 and exit only"}else{"exit only"});
+    Ok(0)
+}
+fn exit_code(status: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+}
+fn append_suffix(p: &Path, s: &str) -> PathBuf {
+    let mut x = p.as_os_str().to_owned();
+    x.push(s);
+    PathBuf::from(x)
+}
+fn tool(cmd: &mut Command, description: &str) -> Result<(), String> {
+    let res = cmd
+        .output()
+        .map_err(|e| format!("error[BUILD-002]: cannot launch {description}: {e}"))?;
+    if !res.status.success() {
+        Err(format!(
+            "error[BUILD-002]: {description} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn digest(path: &Path) -> Result<String, String> {
+    let output = Command::new("sha256sum")
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("error[BUILD-003]: sha256sum unavailable: {e}"))?;
+    let sha = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    if !output.status.success() || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("error[BUILD-003]: SHA-256 failed".into());
+    }
+    Ok(sha)
+}
+fn validate_elf(p: &Path) -> Result<(), String> {
+    let b = fs::read(p).map_err(|e| e.to_string())?;
+    let bad = || {
+        "error[BUILD-004]: generated image is not a valid static little-endian x86_64 ELF"
+            .to_string()
+    };
+    if b.len() < 64
+        || &b[..7] != b"\x7fELF\x02\x01\x01"
+        || u16::from_le_bytes(b[16..18].try_into().unwrap()) != 2
+        || u16::from_le_bytes(b[18..20].try_into().unwrap()) != 62
+    {
+        return Err(bad());
+    }
+    let offset = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+    let entsize = u16::from_le_bytes(b[54..56].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
+    if entsize != 56
+        || count == 0
+        || offset
+            .checked_add(count.checked_mul(entsize).ok_or_else(bad)?)
+            .ok_or_else(bad)?
+            > b.len()
+    {
+        return Err(bad());
+    }
+    for i in 0..count {
+        let n = offset + i * entsize;
+        let kind = u32::from_le_bytes(b[n..n + 4].try_into().unwrap());
+        let flags = u32::from_le_bytes(b[n + 4..n + 8].try_into().unwrap());
+        if kind == 3
+            || kind == 2
+            || (kind == 0x6474e551 && flags & 1 != 0)
+            || (kind == 1 && flags & 3 == 3)
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+struct Stage(PathBuf);
+impl Stage {
+    fn new(parent: &Path) -> io::Result<Self> {
+        for n in 0..1000 {
+            let p = parent.join(format!(".xeo-stage-{}-{n}", std::process::id()));
+            match fs::create_dir(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unable to allocate staging directory",
+        ))
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

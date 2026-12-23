@@ -1,0 +1,438 @@
+use crate::{
+    ast::*,
+    diag::{Diagnostic, Result},
+    lexer::{Token, TokenKind as T},
+};
+pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    Parser {
+        tokens,
+        i: 0,
+        depth: 0,
+    }
+    .program()
+}
+struct Parser {
+    tokens: Vec<Token>,
+    i: usize,
+    depth: usize,
+}
+impl Parser {
+    fn cur(&self) -> &Token {
+        &self.tokens[self.i]
+    }
+    fn at(&self, k: &T) -> bool {
+        std::mem::discriminant(&self.cur().kind) == std::mem::discriminant(k)
+    }
+    fn bump(&mut self) -> Token {
+        let t = self.cur().clone();
+        if !self.at(&T::Eof) {
+            self.i += 1
+        }
+        t
+    }
+    fn eat(&mut self, k: &T) -> bool {
+        if self.at(k) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, k: &T, desc: &str) -> Result<Token> {
+        if self.at(k) {
+            Ok(self.bump())
+        } else {
+            Err(self.err(
+                "PAR-001",
+                format!("expected {desc}, found {:?}", self.cur().kind),
+            ))
+        }
+    }
+    fn err(&self, code: &'static str, msg: impl Into<String>) -> Diagnostic {
+        Diagnostic::new(code, msg, self.cur().span.clone())
+    }
+    fn name(&mut self) -> Result<(String, Span)> {
+        let t = self.expect(&T::Ident(String::new()), "identifier")?;
+        if let T::Ident(n) = t.kind {
+            Ok((n, t.span))
+        } else {
+            unreachable!()
+        }
+    }
+    fn ty(&mut self) -> Result<TypeRef> {
+        let (name, span) = self.name()?;
+        Ok(TypeRef { name, span })
+    }
+    fn program(&mut self) -> Result<Program> {
+        let mut stdout = false;
+        while self.eat(&T::Import) {
+            let (a, span) = self.name()?;
+            self.expect(&T::Dot, "'.'")?;
+            let (b, end) = self.name()?;
+            if a != "std" || b != "io" {
+                return Err(Diagnostic::new(
+                    "SEC-001",
+                    format!("module '{a}.{b}' has no supported capability implementation"),
+                    span.start..end.end,
+                ));
+            }
+            if stdout {
+                return Err(Diagnostic::new(
+                    "NAME-001",
+                    "duplicate import std.io",
+                    span.start..end.end,
+                ));
+            }
+            stdout = true;
+            self.eat(&T::Semi);
+        }
+        let mut functions = Vec::new();
+        let mut distinct = Vec::new();
+        while !self.at(&T::Eof) {
+            if self.eat(&T::Type) {
+                let start = self.tokens[self.i - 1].span.start;
+                let (name, _) = self.name()?;
+                self.expect(&T::Eq, "'='")?;
+                self.expect(
+                    &T::Distinct,
+                    "'distinct' (ordinary aliases are not supported)",
+                )?;
+                let base = self.ty()?;
+                let end = base.span.end;
+                distinct.push(DistinctDecl {
+                    name,
+                    base,
+                    span: start..end,
+                });
+                self.eat(&T::Semi);
+            } else {
+                functions.push(self.function()?);
+            }
+        }
+        Ok(Program {
+            stdout,
+            distinct,
+            functions,
+        })
+    }
+    fn function(&mut self) -> Result<Function> {
+        let start = self
+            .expect(&T::Fn, "'fn' (unsupported top-level syntax)")?
+            .span
+            .start;
+        let (name, _) = self.name()?;
+        self.expect(&T::LParen, "'('")?;
+        let mut args = Vec::new();
+        if !self.at(&T::RParen) {
+            loop {
+                let (n, span) = self.name()?;
+                self.expect(&T::Colon, "':'")?;
+                args.push(Param {
+                    name: n,
+                    ty: self.ty()?,
+                    span,
+                });
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+                if self.at(&T::RParen) {
+                    break;
+                }
+            }
+        }
+        self.expect(&T::RParen, "')'")?;
+        let result = if self.eat(&T::Arrow) {
+            self.ty()?
+        } else {
+            TypeRef {
+                name: "Unit".into(),
+                span: start..start,
+            }
+        };
+        let body = self.block()?;
+        let end = self.tokens[self.i - 1].span.end;
+        Ok(Function {
+            name,
+            args,
+            result,
+            body,
+            span: start..end,
+        })
+    }
+    fn block(&mut self) -> Result<Vec<Stmt>> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err(self.err("PAR-002", "syntax nested too deeply (limit 128)"));
+        }
+        self.expect(&T::LBrace, "'{'")?;
+        let mut stmts = Vec::new();
+        while !self.at(&T::RBrace) {
+            if self.at(&T::Eof) {
+                return Err(self.err("PAR-001", "expected '}' before end of file"));
+            }
+            if self.eat(&T::Semi) {
+                continue;
+            }
+            stmts.push(self.stmt()?);
+            self.eat(&T::Semi);
+        }
+        self.bump();
+        self.depth -= 1;
+        Ok(stmts)
+    }
+    fn stmt(&mut self) -> Result<Stmt> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err(self.err("PAR-002", "syntax nested too deeply (limit 128)"));
+        }
+        let start = self.cur().span.start;
+        let kind = if self.at(&T::Let) || self.at(&T::Var) {
+            let mutable = self.eat(&T::Var);
+            if !mutable {
+                self.bump();
+            }
+            let (name, _) = self.name()?;
+            let annotation = if self.eat(&T::Colon) {
+                Some(self.ty()?)
+            } else {
+                None
+            };
+            self.expect(
+                &T::Eq,
+                "'=' and an initializer (uninitialized variables are not supported)",
+            )?;
+            let init = self.expression(0)?;
+            StmtKind::Bind {
+                name,
+                mutable,
+                annotation,
+                init,
+            }
+        } else if self.eat(&T::Return) {
+            // Bare return must be followed by a closing brace or semicolon.
+            let value = if self.at(&T::RBrace) || self.at(&T::Semi) {
+                None
+            } else {
+                Some(self.expression(0)?)
+            };
+            StmtKind::Return(value)
+        } else if self.eat(&T::If) {
+            let condition = self.expression(0)?;
+            let yes = self.block()?;
+            let no = if self.eat(&T::Else) {
+                if self.at(&T::If) {
+                    vec![self.stmt()?]
+                } else {
+                    self.block()?
+                }
+            } else {
+                vec![]
+            };
+            StmtKind::If { condition, yes, no }
+        } else if self.eat(&T::While) {
+            let condition = self.expression(0)?;
+            let body = self.block()?;
+            StmtKind::While { condition, body }
+        } else {
+            let expr = self.expression(0)?;
+            let compound = match self.cur().kind {
+                T::Eq => Some(None),
+                T::PlusEq => Some(Some(Bin::Add)),
+                T::MinusEq => Some(Some(Bin::Sub)),
+                T::StarEq => Some(Some(Bin::Mul)),
+                T::SlashEq => Some(Some(Bin::Div)),
+                T::PercentEq => Some(Some(Bin::Rem)),
+                _ => None,
+            };
+            if let Some(compound) = compound {
+                self.bump();
+                let ExprKind::Name(name) = expr.kind else {
+                    return Err(Diagnostic::new(
+                        "PAR-003",
+                        "assignment target must be a variable",
+                        expr.span,
+                    ));
+                };
+                let value = self.expression(0)?;
+                StmtKind::Assign {
+                    name,
+                    compound,
+                    value,
+                }
+            } else {
+                StmtKind::Expr(expr)
+            }
+        };
+        self.depth -= 1;
+        Ok(Stmt {
+            kind,
+            span: start..self.tokens[self.i - 1].span.end,
+        })
+    }
+    fn precedence(k: &T) -> Option<(u8, Bin)> {
+        Some(match k {
+            T::Or => (1, Bin::Or),
+            T::And => (2, Bin::And),
+            T::EqEq => (3, Bin::Eq),
+            T::Ne => (3, Bin::Ne),
+            T::Lt => (4, Bin::Lt),
+            T::Le => (4, Bin::Le),
+            T::Gt => (4, Bin::Gt),
+            T::Ge => (4, Bin::Ge),
+            T::Plus => (5, Bin::Add),
+            T::Minus => (5, Bin::Sub),
+            T::Star => (6, Bin::Mul),
+            T::Slash => (6, Bin::Div),
+            T::Percent => (6, Bin::Rem),
+            _ => return None,
+        })
+    }
+    fn expression(&mut self, min: u8) -> Result<Expr> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err(self.err("PAR-002", "syntax nested too deeply (limit 128)"));
+        }
+        let mut lhs = self.prefix()?;
+        let mut chain = 0;
+        while let Some((prec, op)) = Self::precedence(&self.cur().kind) {
+            if prec < min {
+                break;
+            }
+            chain += 1;
+            if chain > 64 {
+                return Err(self.err("PAR-002", "expression operator chain exceeds limit 64"));
+            }
+            self.bump();
+            let rhs = self.expression(prec + 1)?;
+            let span = lhs.span.start..rhs.span.end;
+            lhs = Expr {
+                kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)),
+                span,
+            };
+            self.validate_expr_depth(&lhs)?;
+        }
+        self.depth -= 1;
+        Ok(lhs)
+    }
+    fn validate_expr_depth(&self, expr: &Expr) -> Result<()> {
+        let mut pending = vec![(expr, 1usize)];
+        while let Some((e, depth)) = pending.pop() {
+            if depth > 128 {
+                return Err(Diagnostic::new(
+                    "PAR-002",
+                    "expression tree exceeds depth 128",
+                    e.span.clone(),
+                ));
+            }
+            match &e.kind {
+                ExprKind::Unary(_, v) => pending.push((v, depth + 1)),
+                ExprKind::Binary(_, a, b) => {
+                    pending.push((a, depth + 1));
+                    pending.push((b, depth + 1));
+                }
+                ExprKind::Call(_, args) => {
+                    for v in args {
+                        pending.push((v, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn prefix(&mut self) -> Result<Expr> {
+        let token = self.bump();
+        let start = token.span.start;
+        let end = token.span.end;
+        let kind = match token.kind {
+            T::Number(n) => ExprKind::Int(n.parse::<u64>().map_err(|_| {
+                Diagnostic::new(
+                    "TYPE-002",
+                    "integer literal magnitude outside unsigned 64-bit range",
+                    token.span.clone(),
+                )
+            })? as i128),
+            T::Str(s) => ExprKind::String(s),
+            T::True => ExprKind::Bool(true),
+            T::False => ExprKind::Bool(false),
+            T::Minus | T::Not => {
+                let op = if token.kind == T::Minus {
+                    Unary::Neg
+                } else {
+                    Unary::Not
+                };
+                // Preserve sign+literal until semantic width inference.
+                if op == Unary::Neg {
+                    if let T::Number(n) = &self.cur().kind {
+                        let magnitude = n.parse::<u64>().map_err(|_| {
+                            Diagnostic::new(
+                                "TYPE-002",
+                                "integer literal magnitude outside unsigned 64-bit range",
+                                self.cur().span.clone(),
+                            )
+                        })?;
+                        let e = self.bump().span.end;
+                        return Ok(Expr {
+                            kind: ExprKind::Int(-(magnitude as i128)),
+                            span: start..e,
+                        });
+                    }
+                }
+                let expr = self.expression(7)?;
+                let end = expr.span.end;
+                let result = Expr {
+                    kind: ExprKind::Unary(op, Box::new(expr)),
+                    span: start..end,
+                };
+                self.validate_expr_depth(&result)?;
+                return Ok(result);
+            }
+            T::LParen => {
+                let mut expr = self.expression(0)?;
+                let e = self.expect(&T::RParen, "')'")?.span.end;
+                expr.span = start..e;
+                return Ok(expr);
+            }
+            T::Ident(mut n) => {
+                if self.eat(&T::Dot) {
+                    let (part, _) = self.name()?;
+                    n.push('.');
+                    n.push_str(&part)
+                }
+                if self.eat(&T::LParen) {
+                    let mut args = Vec::new();
+                    if !self.at(&T::RParen) {
+                        loop {
+                            args.push(self.expression(0)?);
+                            if !self.eat(&T::Comma) {
+                                break;
+                            }
+                            if self.at(&T::RParen) {
+                                break;
+                            }
+                        }
+                    }
+                    let e = self.expect(&T::RParen, "')'")?.span.end;
+                    let result = Expr {
+                        kind: ExprKind::Call(n, args),
+                        span: start..e,
+                    };
+                    self.validate_expr_depth(&result)?;
+                    return Ok(result);
+                }
+                ExprKind::Name(n)
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    "PAR-001",
+                    format!("expected expression, found {:?}", token.kind),
+                    token.span,
+                ))
+            }
+        };
+        Ok(Expr {
+            kind,
+            span: start..end,
+        })
+    }
+}

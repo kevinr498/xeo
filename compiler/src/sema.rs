@@ -1,0 +1,568 @@
+use crate::{
+    ast::{self, Bin, Unary},
+    diag::{Diagnostic, Result},
+    ir,
+    types::{Integer, Primitive, Type},
+};
+use std::collections::{BTreeMap, HashMap};
+
+type Nominals = BTreeMap<String, Primitive>;
+#[derive(Clone)]
+struct Signature {
+    index: usize,
+    args: Vec<Type>,
+    ret: Type,
+}
+#[derive(Clone)]
+struct Local {
+    slot: usize,
+    ty: Type,
+    mutable: bool,
+}
+
+fn builtin(name: &str) -> bool {
+    Primitive::from_name(name).is_some() || matches!(name, "Unit" | "unwrap" | "any" | "Any")
+}
+fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals) -> Result<Type> {
+    if ty.name == "Unit" {
+        return Ok(Type::Unit);
+    }
+    if let Some(p) = Primitive::from_name(&ty.name) {
+        return Ok(Type::Primitive(p));
+    }
+    if let Some(repr) = nominals.get(&ty.name) {
+        return Ok(Type::Nominal {
+            name: ty.name.clone(),
+            repr: *repr,
+        });
+    }
+    Err(Diagnostic::new(
+        "TYPE-001",
+        format!(
+            "unknown or unsupported type '{}' (use a primitive or a declared distinct type)",
+            ty.name
+        ),
+        ty.span.clone(),
+    ))
+}
+pub fn lower(p: &ast::Program) -> Result<ir::Program> {
+    let mut nominals = Nominals::new();
+    for d in &p.distinct {
+        if builtin(&d.name) || d.name == "main" {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("'{}' is reserved and cannot name a distinct type", d.name),
+                d.span.clone(),
+            ));
+        }
+        let Some(base) = Primitive::from_name(&d.base.name) else {
+            return Err(Diagnostic::new("TYPE-010","distinct types require an existing primitive Int/UInt width, Bool, or String; nested nominal types and aliases are not supported",d.base.span.clone()));
+        };
+        if nominals.insert(d.name.clone(), base).is_some() {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("duplicate distinct type '{}'", d.name),
+                d.span.clone(),
+            ));
+        }
+    }
+    let mut signatures = BTreeMap::new();
+    for (index, f) in p.functions.iter().enumerate() {
+        if f.args.len() > 6 {
+            return Err(Diagnostic::new(
+                "TYPE-003",
+                "initial native ABI supports at most six parameters",
+                f.span.clone(),
+            ));
+        }
+        if builtin(&f.name) || nominals.contains_key(&f.name) {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!(
+                    "function '{}' conflicts with a reserved type or intrinsic name",
+                    f.name
+                ),
+                f.span.clone(),
+            ));
+        }
+        let args: Vec<_> = f
+            .args
+            .iter()
+            .map(|x| resolve_type(&x.ty, &nominals))
+            .collect::<Result<_>>()?;
+        if args.contains(&Type::Unit) {
+            return Err(Diagnostic::new(
+                "TYPE-003",
+                "Unit is a return-only type in this milestone",
+                f.span.clone(),
+            ));
+        }
+        let signature = Signature {
+            index,
+            args,
+            ret: resolve_type(&f.result, &nominals)?,
+        };
+        if signatures.insert(f.name.clone(), signature).is_some() {
+            return Err(Diagnostic::new(
+                "NAME-002",
+                format!("duplicate function '{}'", f.name),
+                f.span.clone(),
+            ));
+        }
+    }
+    let Some(main) = signatures.get("main") else {
+        return Err(Diagnostic::new(
+            "TYPE-003",
+            "program must have fn main() with no parameters and Unit result",
+            0..0,
+        ));
+    };
+    if !main.args.is_empty() || main.ret != Type::Unit {
+        return Err(Diagnostic::new(
+            "TYPE-003",
+            "main requires no parameters and Unit result",
+            p.functions[main.index].span.clone(),
+        ));
+    }
+    let main = main.index;
+    let mut functions = vec![];
+    for f in &p.functions {
+        let sig = signatures.get(&f.name).expect("checked signature");
+        let mut checker = Checker {
+            signatures: &signatures,
+            nominals: &nominals,
+            stdout: p.stdout,
+            scopes: vec![HashMap::new()],
+            slots: 0,
+            ret: sig.ret.clone(),
+        };
+        for (param, ty) in f.args.iter().zip(&sig.args) {
+            checker.declare(&param.name, ty.clone(), false, &param.span)?;
+        }
+        let (body, returns) = checker.block(&f.body, false)?;
+        if sig.ret != Type::Unit && !returns {
+            return Err(Diagnostic::new(
+                "TYPE-006",
+                format!(
+                    "function '{}' can finish without returning {}",
+                    f.name, sig.ret
+                ),
+                f.span.clone(),
+            ));
+        }
+        functions.push(ir::Function {
+            name: f.name.clone(),
+            args: sig.args.clone(),
+            result: sig.ret.clone(),
+            locals: checker.slots,
+            body,
+        });
+    }
+    Ok(ir::Program {
+        stdout: p.stdout,
+        functions,
+        main,
+    })
+}
+struct Checker<'a> {
+    signatures: &'a BTreeMap<String, Signature>,
+    nominals: &'a Nominals,
+    stdout: bool,
+    scopes: Vec<HashMap<String, Local>>,
+    slots: usize,
+    ret: Type,
+}
+impl Checker<'_> {
+    fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
+        let scope = self.scopes.last_mut().unwrap();
+        if scope.contains_key(name) {
+            return Err(Diagnostic::new(
+                "NAME-003",
+                format!("duplicate local '{name}' in this scope"),
+                span.clone(),
+            ));
+        }
+        if ty == Type::Unit {
+            return Err(Diagnostic::new(
+                "TYPE-003",
+                "cannot store Unit in a variable",
+                span.clone(),
+            ));
+        }
+        if self.slots >= 4096 {
+            return Err(Diagnostic::new(
+                "TYPE-007",
+                "too many local slots in one function (limit 4096)",
+                span.clone(),
+            ));
+        }
+        let slot = self.slots;
+        self.slots += 1;
+        scope.insert(name.to_owned(), Local { slot, ty, mutable });
+        Ok(slot)
+    }
+    fn lookup(&self, name: &str, span: &ast::Span) -> Result<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "NAME-004",
+                    format!("unknown variable '{name}'"),
+                    span.clone(),
+                )
+            })
+    }
+    fn same(&self, expected: &Type, actual: &Type, span: &ast::Span) -> Result<()> {
+        if expected == actual {
+            Ok(())
+        } else {
+            let extra = if matches!(expected, Type::Nominal { .. })
+                || matches!(actual, Type::Nominal { .. })
+            {
+                " (distinct types require an explicit constructor or unwrap)"
+            } else if expected.integer().is_some() && actual.integer().is_some() {
+                " (integer width or signedness differs; use an explicit checked conversion)"
+            } else {
+                ""
+            };
+            Err(Diagnostic::new(
+                "TYPE-004",
+                format!("incompatible types: expected {expected}, received {actual}{extra}"),
+                span.clone(),
+            ))
+        }
+    }
+    fn require_integer(&self, ty: &Type, span: &ast::Span) -> Result<Integer> {
+        ty.integer().ok_or_else(||Diagnostic::new("TYPE-010",format!("operation requires a primitive integer, received {ty}; explicitly unwrap a distinct value before arithmetic"),span.clone()))
+    }
+    fn block(&mut self, body: &[ast::Stmt], nested: bool) -> Result<(Vec<ir::Stmt>, bool)> {
+        if nested {
+            self.scopes.push(HashMap::new())
+        }
+        let mut result = vec![];
+        let mut returns = false;
+        for stmt in body {
+            if returns {
+                return Err(Diagnostic::new(
+                    "FLOW-001",
+                    "unreachable statement after guaranteed return",
+                    stmt.span.clone(),
+                ));
+            }
+            let (s, terminal) = self.stmt(stmt)?;
+            result.push(s);
+            returns = terminal;
+        }
+        if nested {
+            self.scopes.pop();
+        }
+        Ok((result, returns))
+    }
+    fn stmt(&mut self, s: &ast::Stmt) -> Result<(ir::Stmt, bool)> {
+        use ast::StmtKind as S;
+        use ir::Stmt as I;
+        Ok(match &s.kind {
+            S::Bind {
+                name,
+                mutable,
+                annotation,
+                init,
+            } => {
+                let annotation = annotation
+                    .as_ref()
+                    .map(|t| resolve_type(t, self.nominals))
+                    .transpose()?;
+                let value = self.expr_expected(init, annotation.as_ref())?;
+                if let Some(ty) = &annotation {
+                    self.same(ty, &value.ty, &init.span)?
+                }
+                let slot = self.declare(name, value.ty.clone(), *mutable, &s.span)?;
+                (I::Store(slot, value), false)
+            }
+            S::Assign {
+                name,
+                compound,
+                value,
+            } => {
+                let local = self.lookup(name, &s.span)?;
+                if !local.mutable {
+                    return Err(Diagnostic::new(
+                        "TYPE-005",
+                        format!("'{name}' is immutable; declare it with var to assign to it"),
+                        s.span.clone(),
+                    ));
+                }
+                let value_ir = self.expr_expected(value, Some(&local.ty))?;
+                self.same(&local.ty, &value_ir.ty, &value.span)?;
+                let value_ir = if let Some(op) = compound {
+                    self.require_integer(&local.ty, &s.span)?;
+                    ir::Expr {
+                        ty: local.ty.clone(),
+                        kind: ir::ExprKind::Binary(
+                            op.clone(),
+                            Box::new(ir::Expr {
+                                ty: local.ty,
+                                kind: ir::ExprKind::Local(local.slot),
+                            }),
+                            Box::new(value_ir),
+                        ),
+                    }
+                } else {
+                    value_ir
+                };
+                (I::Store(local.slot, value_ir), false)
+            }
+            S::Expr(expr) => {
+                let v = self.expr(expr)?;
+                if v.ty != Type::Unit {
+                    return Err(Diagnostic::new(
+                        "TYPE-008",
+                        format!("unused {} value; assign or return it", v.ty),
+                        expr.span.clone(),
+                    ));
+                }
+                (I::Expr(v), false)
+            }
+            S::Return(value) => {
+                let v = if let Some(e) = value {
+                    let v = self.expr_expected(e, Some(&self.ret))?;
+                    self.same(&self.ret, &v.ty, &e.span)?;
+                    Some(v)
+                } else {
+                    self.same(&self.ret, &Type::Unit, &s.span)?;
+                    None
+                };
+                (I::Return(v), true)
+            }
+            S::If { condition, yes, no } => {
+                let c = self.expr(condition)?;
+                self.same(&Type::BOOL, &c.ty, &condition.span)?;
+                let (a, ra) = self.block(yes, true)?;
+                let (b, rb) = self.block(no, true)?;
+                (I::If(c, a, b), ra && rb)
+            }
+            S::While { condition, body } => {
+                let c = self.expr(condition)?;
+                self.same(&Type::BOOL, &c.ty, &condition.span)?;
+                let (b, _) = self.block(body, true)?;
+                (I::While(c, b), false)
+            }
+        })
+    }
+    fn int_literal(&self, value: i128, ty: Integer, span: &ast::Span) -> Result<ir::Expr> {
+        if !ty.contains(value) {
+            return Err(Diagnostic::new(
+                "TYPE-002",
+                format!(
+                    "integer literal {value} outside {ty} range {}..={}",
+                    ty.min(),
+                    ty.max()
+                ),
+                span.clone(),
+            ));
+        }
+        Ok(ir::Expr {
+            ty: Type::Primitive(Primitive::Integer(ty)),
+            kind: ir::ExprKind::Int(value as u64),
+        })
+    }
+    /// Only raw integer literals may adopt an expected primitive width.
+    /// Existing typed values are not converted, nor are nominals inferred.
+    fn expr_expected(&self, expr: &ast::Expr, expected: Option<&Type>) -> Result<ir::Expr> {
+        if let ast::ExprKind::Int(value) = &expr.kind {
+            return self.int_literal(
+                *value,
+                expected.and_then(Type::integer).unwrap_or(Integer::INT),
+                &expr.span,
+            );
+        }
+        self.expr(expr)
+    }
+    fn expr(&self, expr: &ast::Expr) -> Result<ir::Expr> {
+        use ast::ExprKind as A;
+        use ir::ExprKind as I;
+        let (ty, kind) = match &expr.kind {
+            A::Int(v) => return self.int_literal(*v, Integer::INT, &expr.span),
+            A::Bool(v) => (Type::BOOL, I::Bool(*v)),
+            A::String(v) => (Type::STRING, I::String(v.clone())),
+            A::Name(n) => {
+                let local = self.lookup(n, &expr.span)?;
+                (local.ty, I::Local(local.slot))
+            }
+            A::Unary(op, v) => {
+                let v_ir = self.expr(v)?;
+                let ty = match op {
+                    Unary::Neg => {
+                        let i = self.require_integer(&v_ir.ty, &v.span)?;
+                        if !i.signed {
+                            return Err(Diagnostic::new(
+                                "TYPE-010",
+                                "negation requires a signed primitive integer",
+                                expr.span.clone(),
+                            ));
+                        }
+                        v_ir.ty.clone()
+                    }
+                    Unary::Not => {
+                        self.same(&Type::BOOL, &v_ir.ty, &v.span)?;
+                        Type::BOOL
+                    }
+                };
+                (ty, I::Unary(op.clone(), Box::new(v_ir)))
+            }
+            A::Binary(op, a, b) => {
+                // Resolve the nonliteral first if needed to form the raw
+                // literal at the known width. Runtime order stays left-to-right.
+                let (lhs, rhs) = if matches!(&a.kind, A::Int(_)) && !matches!(&b.kind, A::Int(_)) {
+                    let rhs = self.expr(b)?;
+                    let lhs = self.expr_expected(a, Some(&rhs.ty))?;
+                    (lhs, rhs)
+                } else {
+                    let lhs = self.expr(a)?;
+                    let rhs = self.expr_expected(b, Some(&lhs.ty))?;
+                    (lhs, rhs)
+                };
+                let ty = match op {
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem => {
+                        self.require_integer(&lhs.ty, &a.span)?;
+                        self.same(&lhs.ty, &rhs.ty, &b.span)?;
+                        lhs.ty.clone()
+                    }
+                    Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge => {
+                        self.require_integer(&lhs.ty, &a.span)?;
+                        self.same(&lhs.ty, &rhs.ty, &b.span)?;
+                        Type::BOOL
+                    }
+                    Bin::Eq | Bin::Ne => {
+                        if !lhs.ty.comparable() {
+                            return Err(Diagnostic::new("TYPE-009","equality is currently supported only for integer or Bool representations",expr.span.clone()));
+                        }
+                        self.same(&lhs.ty, &rhs.ty, &b.span)?;
+                        Type::BOOL
+                    }
+                    Bin::And | Bin::Or => {
+                        self.same(&Type::BOOL, &lhs.ty, &a.span)?;
+                        self.same(&Type::BOOL, &rhs.ty, &b.span)?;
+                        Type::BOOL
+                    }
+                };
+                (ty, I::Binary(op.clone(), Box::new(lhs), Box::new(rhs)))
+            }
+            A::Call(name, args) => {
+                if name == "io.println" {
+                    if !self.stdout {
+                        return Err(Diagnostic::new(
+                            "SEC-002",
+                            "io.println requires explicit 'import std.io'",
+                            expr.span.clone(),
+                        ));
+                    }
+                    let arg = self.one_arg(name, args, &expr.span)?;
+                    let arg = self.expr(arg)?;
+                    if !matches!(arg.ty, Type::Primitive(_)) {
+                        return Err(Diagnostic::new("TYPE-003","cannot print Unit or a distinct value; explicitly unwrap a distinct value",expr.span.clone()));
+                    }
+                    (Type::Unit, I::Print(Box::new(arg)))
+                } else if name == "unwrap" {
+                    let arg = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                    let Type::Nominal { repr, .. } = &arg.ty else {
+                        return Err(Diagnostic::new(
+                            "TYPE-010",
+                            "unwrap requires a distinct value",
+                            expr.span.clone(),
+                        ));
+                    };
+                    (Type::Primitive(*repr), I::NominalUnwrap(Box::new(arg)))
+                } else if let Some(repr) = self.nominals.get(name) {
+                    let arg = self.one_arg(name, args, &expr.span)?;
+                    let base = Type::Primitive(*repr);
+                    let v = self.expr_expected(arg, Some(&base))?;
+                    self.same(&base, &v.ty, &arg.span)?;
+                    (
+                        Type::Nominal {
+                            name: name.clone(),
+                            repr: *repr,
+                        },
+                        I::NominalWrap(Box::new(v)),
+                    )
+                } else if let Some(to) = Integer::from_name(name) {
+                    let arg = self.one_arg(name, args, &expr.span)?;
+                    let target = Type::Primitive(Primitive::Integer(to));
+                    if let A::Int(v) = &arg.kind {
+                        return self.int_literal(*v, to, &arg.span);
+                    }
+                    let value = self.expr(arg)?;
+                    let from = self.require_integer(&value.ty, &arg.span)?;
+                    (
+                        target,
+                        I::Convert {
+                            from,
+                            to,
+                            value: Box::new(value),
+                        },
+                    )
+                } else {
+                    if name.contains('.') {
+                        return Err(Diagnostic::new(
+                            "SEC-003",
+                            format!("unknown or unsupported external operation '{name}'"),
+                            expr.span.clone(),
+                        ));
+                    }
+                    let sig = self.signatures.get(name).ok_or_else(|| {
+                        Diagnostic::new(
+                            "NAME-005",
+                            format!("unknown function '{name}'"),
+                            expr.span.clone(),
+                        )
+                    })?;
+                    if name == "main" {
+                        return Err(Diagnostic::new(
+                            "TYPE-003",
+                            "cannot call entry-point main",
+                            expr.span.clone(),
+                        ));
+                    }
+                    if args.len() != sig.args.len() {
+                        return Err(Diagnostic::new(
+                            "TYPE-003",
+                            format!(
+                                "'{}' expects {} arguments, got {}",
+                                name,
+                                sig.args.len(),
+                                args.len()
+                            ),
+                            expr.span.clone(),
+                        ));
+                    }
+                    let mut values = vec![];
+                    for (arg, expected) in args.iter().zip(&sig.args) {
+                        let v = self.expr_expected(arg, Some(expected))?;
+                        self.same(expected, &v.ty, &arg.span)?;
+                        values.push(v)
+                    }
+                    (sig.ret.clone(), I::Call(sig.index, values))
+                }
+            }
+        };
+        Ok(ir::Expr { ty, kind })
+    }
+    fn one_arg<'a>(
+        &self,
+        name: &str,
+        args: &'a [ast::Expr],
+        span: &ast::Span,
+    ) -> Result<&'a ast::Expr> {
+        if args.len() != 1 {
+            Err(Diagnostic::new(
+                "TYPE-003",
+                format!("'{name}' expects one argument, got {}", args.len()),
+                span.clone(),
+            ))
+        } else {
+            Ok(&args[0])
+        }
+    }
+}

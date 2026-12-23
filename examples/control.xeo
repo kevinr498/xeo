@@ -1,0 +1,19 @@
+import std.io
+fn factorial(n: Int) -> Int {
+    var product: Int = 1
+    var i: Int = 2
+    while i <= n {
+        product *= i
+        i += 1
+    }
+    return product
+}
+fn main() {
+    let result = factorial(6)
+    if result == 720 {
+        io.println("factorial:")
+        io.println(result)
+    } else {
+        io.println(false)
+    }
+}

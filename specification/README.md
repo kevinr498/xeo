@@ -1,0 +1,37 @@
+# Xeo language specification — draft 0.2
+
+**Secure by design. Correct by construction.**
+
+Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
+
+Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project declaration: `xeo.toml`; locked package graph: `xeo.lock`. Compiler initially written in Rust, independently parses Xeo, checks its own types and emits a typed IR and native machine instructions. Assembly used as a machine-code backend is not source-to-source translation into another general-purpose language. Proposed licence: Apache-2.0. Eventual self-hosting is a separate milestone.
+
+## Documents
+
+- [Implemented 0.1 bootstrap baseline](bootstrap.md)
+- [Implemented 0.2 checked integer widths and distinct nominal types](numeric-nominal.md)
+- [Grammar and syntax](grammar.md)
+- [Operational and compilation semantics](semantics.md)
+- [Types and validation](types.md)
+- [Ownership and memory safety](ownership.md)
+- [Exceptions and effects](exceptions.md)
+- [Capability algebra and manifests](capabilities.md)
+- [Threat model, TCB and enforcement](security.md)
+- [Concurrency](concurrency.md)
+- [Formal verification](verification.md)
+- [Native web and browser applications](web.md)
+- [Native PostgreSQL and ORM](database.md)
+- [CLI, package management and build artifacts](toolchain.md)
+- [Roadmap and feature gates](roadmap.md)
+
+## Reading the specifications
+
+**MUST** and **MUST NOT** are acceptance requirements for a feature's eventual implementation. **SHOULD** identifies a default subject to documented trade-offs. Aspirational performance objectives are not guaranteed. Syntax marked "proposed" requires a grammar revision and tests before release. No production security guarantee may be inferred from a document or successful happy-path demo. Platform and feature restrictions are part of the language contract, not optional warnings.
+
+## Design constraints
+
+1. One statically known type per expression; no universal dynamic escape hatch, implicit unsafe casts, unchecked pointers, null references or uninitialized values.
+2. Explicit, non-escalating authority; compile-time effects plus runtime/OS controls, fail closed if required enforcement cannot be established.
+3. Ownership, deterministic cleanup, checked arithmetic, typed exceptions and proof obligations are language properties, not opt-in framework conventions.
+4. Native, modular standard library, no separately installed general-purpose runtime for supported native binaries; existing audited protocol and crypto implementations are legitimate implementation components.
+5. Truthful diagnostics, independent validation, reproducible artifact manifests, no unvalidated throughput or safety guarantees.

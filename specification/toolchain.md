@@ -1,0 +1,55 @@
+# Toolchain, package management and artifacts
+
+Target CLI and compiler: `xeoc` compiles, `xeo` unified user-facing. Bootstrap must provide actual supported `xeo build hello.xeo` and native output; other commands are future until working. CLI command family:
+
+```
+xeo init
+xeo new
+xeo run
+xeo build [--release] [--size|--speed] [--locked|--frozen]
+xeo check
+xeo test
+xeo verify
+xeo tidy [--check|--dry-run]
+xeo fmt
+xeo add package
+xeo remove package
+xeo update
+xeo audit
+xeo inspect
+xeo bench
+xeo doc
+xeo publish
+xeo clean
+```
+
+Stable diagnostic IDs, source ranges, related spans, useful human suggestions and machine output; distinguish user error vs compiler defects. Compile-fail tests, property tests, fuzzing, differential tests, actual OS and DB integration/performance/security regression suites. Watch/incremental/parallel builds, LSP, bounded dependency caches, reproducible locked/offline build profiles, typed generated documentation and security inspection. Keep dependency count modular/selective.
+
+## Hygiene
+
+Automatic safe deterministic cleanup in local modes only, no source deletion of public logic or intentional unused declarations without approval. `xeo tidy --check` and `--dry-run` not mutating. Remove unused imports/provably unnecessary dependencies only after analyzing tests, platform targets/conditional compilation, generated files and declared profiles, and lock graph. Detect redundant/unreachable code and unused authority; distinguish source removal from link-time production elimination. `build --locked` and `--frozen` disallow graph mutation/download as specified. Formatter semantics preservation tested.
+
+## Package manager threat model
+
+Lockfile deterministic exact resolution, source/registry pinning, cryptographic content integrity, signed releases with validated trust roots and revocation/rotation policy, immutable versioning, provenance, offline cache verification, dependency confusion and namespace ownership controls, private registries and license reporting/SBOM. No arbitrary unrestricted install scripts. Package required capabilities as typed metadata; direct/transitive capability changes require explicit approved manifest changes, not installed dependencies assigning their own privileges. Audit vulnerabilities against pinned advisories with timestamp/version, report unknown/offline coverage. Registry publish requires explicit user authorization and signed release, no implicit publication from local builds.
+
+## Artifact contract (target)
+
+```
+build/
+├── application
+├── application.security.json
+├── application.verification.json
+├── application.sbom.json
+├── application.provenance.json
+├── application.schema.sql       # only if DB models present
+├── application.schema.json
+├── application.database.json
+└── migrations/
+```
+
+Security artifact lists actual supported authorities: ports/protocols/destinations, filesystem, environment, process, package effects, resource limits, runtime policy and platform TCB, limitations. Verification artifact lists exact proven vs checked vs assumed vs unsupported obligations/coverage, solver versions and independent certificate where supported. Embedded executable policy and artifact digests cryptographically bind exact executable identity; editable sidecar is explanatory, never authority source. A self-consistent hash isn't signature or independent authenticity proof; sign/release provenance needs separately trusted identity. Build reports must not mark unsupported checks "PASS"; no fake solver result. SBOM includes actual dependencies/toolchain/runtime and license where known. No embedded secret in source/metadata/binary, no overclaim without scan tests. Reproducibility test independently rebuild and compare bytes with pinned tools/settings; record platform and linker limitations. Deployment for Linux x86-64/ARM64 first, then macOS, Windows, wasm32; target-specific enforcement checked separately. Lambda/edge/container diagnostics distinguish platform host policy and unsupported scoped capabilities. No binary uses separate installed language runtime on supported target.
+
+## Performance methodology
+
+Hello World stripped Linux target 5–50 KB; CLI 50–500 KB; HTTP API 200 KB–1 MB; HTTPS+JSON 500 KB–3 MB are aspirations, not promises. Whole-program DCE/LTO/function linking, specialization, symbol strip, escape/stack allocation, constant folding/inlining, PGO and optional static linking evaluated with correctness preserved. Always report actual on-disk binary size/type/link dependencies and platform, not just code section. Benchmark comparable Rust, Go, Zig, C, similar native tools: compile/incremental time, size, cold startup, latency, memory CPU, allocations, throughput, exceptions, sandbox overhead and security profile. Publish sample sizes and hardware, commands, input, versions, repeat collection; no disabling baseline security to improve speed. Release stability, self-hosting, bootstrap reproducibility/diverse compilation and independent verification are future goals.

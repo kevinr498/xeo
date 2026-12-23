@@ -1,0 +1,37 @@
+# Threat model, trusted computing base and enforcement
+
+## Security statement
+
+Xeo's design is security-first, not yet security-certified. Its guarantee boundary must be documented per feature and platform. Source-level rejection of arbitrary system calls is necessary but not sufficient for native executable sandboxing. No production readiness implied by bootstrap binaries.
+
+## Assets and adversaries
+
+Protect tenant and application records, credentials and workload identity, local files, network boundaries, database grants, build provenance, native execution resources, frontend/server separation, and availability. Treat external network clients, users, compromised dependencies, malicious packages, forged inputs, untrusted data sources, system environmental choices, attacker-controlled manifest/config and shared resource state as threats within documented authority boundaries. Consider compromised app logic operating strictly within granted permissions: capability minimization alone cannot prove business-level authorization. Compiler bugs, optimizer unsoundness, runtime defects, third-party driver/TLS vulnerabilities and misconfigured OS policies remain credible. Host root, malicious kernel/hypervisor, hardware attacks, adversarial linker, and unvalidated side-channel defenses are outside the initial assurance claim, not impossible threats.
+
+| Threat | Intended controls | Required evidence |
+|---|---|---|
+| Undeclared binding/socket/network destination | Compile-time scope + runtime broker/resolution policy + OS egress/FD restrictions | Negative port, protocol, IPv4-mapped IPv6, hostname redirect/rebind/inheritance tests |
+| Filesystem traversal/symlink/escape | Directory FD rooted resolution, Landlock or platform sandbox, no ambient FD | Symlink and rename-race/parent FD regressions |
+| Secret disclosure | Information-flow types; sink authorization; separate server-only builds; redact logs and errors | Compile-fail and runtime telemetry/crash inspection |
+| Supply-chain privilege escalation | Signed immutable packages, locked hashes, no unrestricted install scripts, explicit dependency attenuation | Tampering, namespace spoofing, transitive effects tests |
+| Memory/ownership violation | Type/loan analysis and checked operations; minimal audited runtime; validated lowering | Compile-fail, fuzz, UB regression, differential tests |
+| Data races/excess concurrency | Ownership-aware transfer/synchronization, bounded structured lifetimes | Concurrent/cancel/timeout tests |
+| SQL injection/tenant leakage | Bound typed parameters, restricted db role and validated authorization context, RLS, tenancy-aware joins | Actual PostgreSQL role/connection/policy negative tests |
+| TLS downgrade/forgery | Required TLS, certificate+hostname verification, approved cryptography | Invalid CA/hostname/downgrade/revocation policy tests |
+| HTTP smuggling/traversal/abuse | Audited parsing, limits, bounded queues, auth, anti-CSRF/CORS policy and target validation | Differential framing, path, slow-client and limits tests |
+| Proof/manifest forgery | Content binding, independently checked proof where supported, refusal on unknown obligations | Modified executable/report, solver timeout/unknown tests |
+| Resource exhaustion | Request/depth/size, CPU, memory, pool, task and file descriptor limits | Stress/fault/saturation/cleanup tests |
+
+## Trusted computing base (TCB)
+
+A build's TCB includes parser, resolver, type/ownership/effect/flow checkers, verifier and trusted proof checker, typed IR/optimization validation, machine backend and linker, compiler Rust toolchain and dependencies, package resolver/integrity verifier, native runtime sandbox and adapters, OS kernel/filesystem/network services, cryptographic implementations, platform identity/credential systems, and PostgreSQL host+roles+constraints for database claims. A third-party solver is part of TCB unless its proof certificate is checked independently. Trust boundaries include OS process start and privilege/pre-exec bootstrap, C/ABI intrinsics, broker protocols, native TLS/connect adapters. Compile reports disclose target, exact versions/hashes, and which components are actually present. Minimize TCB; remove unused runtime features through real linking while preserving checks. When initial backend uses GNU as/ld, those and generated machine assembly are in bootstrap trust chain; no claim of verified backend.
+
+## OS enforcement strategy
+
+Linux first. Use `no_new_privs` and seccomp filter with architecture validation; deny arbitrary syscalls and fail if filter initialization fails. A minimal pure/bootstrap executable may support only an explicitly permitted write to standard output and termination, with no dynamic resource authority: inherited stdout is necessarily a selected capability to an existing stream, not arbitrary FD writing. If stdout is redirected to file/pipe/socket by caller, caller has supplied that endpoint; report as such and do not claim no external data leak whatsoever. Restrict any writes by FD, creation/open/dup/exec/network denied. Close inherited FDs or ensure mediated operations cannot reach them. Validate architecture and detect x32/syscall number variants; test seccomp failure; if no enforceable profile available, do not start a build that claims it. A kernel sandbox is not a mathematically proven compiler.
+
+General filesystem permissions later via Landlock/openat2-like safe resolution, privileges dropping, namespaces, restricted FD environment, and policy-compatible host integration. Seccomp filters syscall numbers and arguments but cannot reliably inspect pointed-to hostnames and mutable path buffers; use namespaces/firewall, broker and trusted FD passing with validated destination/path. Avoid TOCTOU. Resource ceilings via cgroups/rlimits as host support allows. Network namespace constraints plus host-managed policies for allowed egress, not merely wrapper calls. Linux ARM64 requires distinct ABI/test/support. macOS, Windows, wasm, container and serverless host integration require their own validated enforcement and documented limitations; fail closed when declared guarantee unsupported. Deployment may further narrow permissions but never widen compiled maximum.
+
+## Verification and tests
+
+Use compile-fail tests plus runtime negative harness; test denied direct paths through actual supported adapter and OS confinement without exposing arbitrary-syscall application syntax. Correlate machine code with executable policy, verify failure behavior, compare outputs under different grants. Negative coverage must not be replaced by mocked success. Benchmarks must retain security features. Publish threat assumptions, known unsupported protections and exact test results, and require independent security review before production.

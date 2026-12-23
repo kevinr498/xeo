@@ -1,0 +1,68 @@
+# User requirements traceability
+
+Source: Xeo project requirements, sections 1–60 (December 2026). This map is a concise checklist, not a replacement for the original brief. The detailed specifications define the long-term semantics; the implementation-status matrix records actual evidence. No item is marked complete solely because its specification exists.
+
+| Section | Required area | Acceptance predicate before production claim |
+|---:|---|---|
+|1|Identity|Independent named language and compiler + CLI, manifest/lockfile, license, reproducible source.|
+|2|Non-negotiables|Negative tests, sound static rules, runtime enforcement where needed, no unchecked escapes.|
+|3|Syntax|Defined grammar and robust diagnostics for supported constructs.|
+|4|Type system|Nominal, refinement and ADT types; all values statically typed; checked conversions/arithmetic.|
+|5|Memory|Specified ownership/borrowing/regions and cleanup; negative lifetime/concurrency tests.|
+|6|Typed exceptions|Effect signatures, exhaustive handling/propagation, finally and cancellation cleanup.|
+|7|Zero-trust|Protected resources denied with OS enforcement and no normal allow-all.|
+|8|Ports|Exact inbound/outbound protocol/address/port policy, dynamic validation, DNS/address bypass tests.|
+|9|Capability types|Unforgeable effects, attenuation, no ambient access or dependency escalation.|
+|10|OS enforcement|Target-specific runtime enforcement, fail closed, documented trusted base.|
+|11|Formal verification|VCs, actual solver/checker, sound arithmetic semantics; unknown/timeout never pass.|
+|12|Sensitive types|Secret/untrusted flow tracking, no unapproved disclosure, validated context-specific sinks.|
+|13|Concurrency|Structured tasks with cancellation, bounded resources and checked ownership.|
+|14|Native executables|Actual ELF/native target, measured binary size, no interpreter; optional static link, safe optimizations.|
+|15|Hygiene|Safe tidy/check/dry-run, locked/frozen builds, unused code excluded; no accidental edits.|
+|16|Packages|Deterministic signed dependencies, provenance, audit, scoped capabilities; no untrusted install scripts.|
+|17|Stdlib|Modular audited implementations, protected operations through capabilities.|
+|18|Cloud/targets|Proven architecture/OS guarantees; Lambda and fleet limits; target-specific diagnostics.|
+|19|Compiler|Lexing, parsing, resolver, typed IR, verification, native codegen and linking.|
+|20|CLI|Real, tested commands with human/machine diagnostics, reproducibility, cache and tools.|
+|21|Artifacts|Executable-bound security, verification, SBOM, provenance; truthful performed checks.|
+|22|Diagnostics|Stable IDs and source ranges with actionable explanation.|
+|23|Testing|Native positive and negative tests, fuzzing, security, concurrency, fault and proof tests.|
+|24|Repository|Maintainable Rust workspace, specifications, test, example and benchmark organization.|
+|25|Phased roadmap|Ordered evidence gates and eventual self-hosting; no feature claims ahead of proof.|
+|26|Performance|Reproducible comparison at equal guarantees; no unverifiable speed claims.|
+|27|Development rules|No fake/partial-as-complete assertions; feature matrix, incremental commits.|
+|28|Initial milestone|Compile and execute real Hello World from Xeo source with native binary; tests and size.|
+|29|HTTP server|Native standard library, protocol/TLS and platform scaling, bounded resources; real tests.|
+|30|Asset embedding|Compile-time hash/ETag/gzip/Brotli manifest, content lookup, correct cache and capability behavior.|
+|31|Single binary|Native complete frontend/backend assets without external runtime; explicit external services.|
+|32|Frontend|Wasm target, typed components and safe browser interop; no false JS-free promise.|
+|33|Typed APIs|Generated validation/client/schema/docs, explicit errors, no frontend secrets.|
+|34|SSR|Escaped typed native HTML, streaming, static optimization and selective hydration.|
+|35|Web security|Safe defaults and limits, auth/CSRF/CORS, smuggling/path traversal protections.|
+|36|Route analysis|Duplicate/ambiguous routes rejected, explicit public/protected policies, typed params/results/effects.|
+|37|Web benchmark|Equivalent protocol/security configurations, latency, memory and throughput.|
+|38|Web tooling|Templates, dev/watch/build/inspect, bundle/security reports, integrated API generation.|
+|39|Web roadmap|Early static server only after security baseline; progress to native full-stack.|
+|40|Native database|Compiler-integrated ORM, initial Postgres, no extra schema language/codegen or dynamic records.|
+|41|Models|Typed fields, constraints, references, views, indexes, extensions and concurrency fields.|
+|42|Schema generation|Deterministic DDL from actual types; explicit mapping; no inferred destruction.|
+|43|Migrations|Checksums, locks/drift/plans/risk, separate identity; approval for destructive ops.|
+|44|Typed queries|Static schema/type/relationship/projection/cardinality checking, selective retrieval.|
+|45|Typed SQL|Offline snapshot validation, bound parameters, validated dynamic identifiers, no arbitrary raw SQL.|
+|46|Relationships|Explicit loading/cascade, detect N+1, tenant/field isolation.|
+|47|Database capabilities|Precise read/write/DDL/identity/table/column scope backed by real roles/grants/RLS.|
+|48|Connections|TLS chain and hostname, SCRAM/channel binding, rotating secret providers, no production downgrades.|
+|49|Pooling|Bounded async leases, queue deadlines, cleanup, cancellation, reconnection and reuse validation.|
+|50|Tenant reuse|Trusted transactional context, RLS, clean/discard state, arbitrary GUC changes not an auth boundary.|
+|51|Serverless|Lazy zero-min warm reuse, deadlines, per-instance plus fleet diagnosis, optional external broker.|
+|52|Transactions|Owned connection, isolated scopes/savepoints, retry safety/outbox, ambiguous commit typed failure.|
+|53|DB verification|Explicit concurrency/isolation/external-writer assumptions; constraints—not purely in-memory proof.|
+|54|Multi-tenancy|Generated tenant-aware keys/indexes/RLS and authorization, narrow audited cross-tenant admin.|
+|55|DB optimization|Binary protocol, prepared/cache/stream/COPY/batch operations, explicit replica consistency.|
+|56|DB observability|Redacted metrics/audit/explain, authorize execution of EXPLAIN ANALYZE.|
+|57|Deployment|Version compatibility fingerprint/range, fail safe, executable-bound schema artifacts, no auto-DDL.|
+|58|DB tests|Real Postgres semantics, tenant cross-join/reuse, TLS and failure/cancellation/idempotency/concurrency.|
+|59|DB benchmarks|Comparable drivers/settings/security; latency, throughput, memory, cold/warm, size.|
+|60|DB roadmap|Foundation through production audit; established protocols/crypto, staged evidence.|
+
+The production goals are extensive. Prototype stages provide useful compiler evidence but must explicitly refuse unsupported features. Neither port declarations nor database manifests imply deployed firewall modifications, credentials or production service access.

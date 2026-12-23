@@ -1,0 +1,120 @@
+//! Concrete representation types. Width is semantic; all current native ABI
+//! integer slots are 64-bit, with canonical sign/zero extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Integer {
+    pub signed: bool,
+    pub bits: u8,
+}
+impl Integer {
+    pub const INT: Self = Self {
+        signed: true,
+        bits: 64,
+    };
+    pub fn from_name(name: &str) -> Option<Self> {
+        let (signed, bits) = match name {
+            "Int" | "Int64" => (true, 64),
+            "Int8" => (true, 8),
+            "Int16" => (true, 16),
+            "Int32" => (true, 32),
+            "UInt8" => (false, 8),
+            "UInt16" => (false, 16),
+            "UInt32" => (false, 32),
+            "UInt64" => (false, 64),
+            _ => return None,
+        };
+        Some(Self { signed, bits })
+    }
+    pub fn min(self) -> i128 {
+        if self.signed {
+            -(1i128 << (self.bits - 1))
+        } else {
+            0
+        }
+    }
+    pub fn max(self) -> i128 {
+        if self.signed {
+            (1i128 << (self.bits - 1)) - 1
+        } else {
+            (1i128 << self.bits) - 1
+        }
+    }
+    pub fn contains(self, value: i128) -> bool {
+        value >= self.min() && value <= self.max()
+    }
+}
+impl std::fmt::Display for Integer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if *self == Self::INT {
+            write!(f, "Int")
+        } else {
+            write!(f, "{}Int{}", if self.signed { "" } else { "U" }, self.bits)
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Primitive {
+    Integer(Integer),
+    Bool,
+    String,
+}
+impl Primitive {
+    pub fn from_name(name: &str) -> Option<Self> {
+        if let Some(i) = Integer::from_name(name) {
+            Some(Self::Integer(i))
+        } else {
+            match name {
+                "Bool" => Some(Self::Bool),
+                "String" => Some(Self::String),
+                _ => None,
+            }
+        }
+    }
+    pub fn comparable(self) -> bool {
+        matches!(self, Self::Integer(_) | Self::Bool)
+    }
+}
+impl std::fmt::Display for Primitive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(i) => write!(f, "{i}"),
+            Self::Bool => write!(f, "Bool"),
+            Self::String => write!(f, "String"),
+        }
+    }
+}
+/// The declaration name is unique in a closed source unit. No implicit
+/// construction or representation reinterpretation is permitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type {
+    Unit,
+    Primitive(Primitive),
+    Nominal { name: String, repr: Primitive },
+}
+impl Type {
+    pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
+    pub const BOOL: Self = Self::Primitive(Primitive::Bool);
+    pub const STRING: Self = Self::Primitive(Primitive::String);
+    pub fn integer(&self) -> Option<Integer> {
+        if let Self::Primitive(Primitive::Integer(i)) = self {
+            Some(*i)
+        } else {
+            None
+        }
+    }
+    pub fn comparable(&self) -> bool {
+        match self {
+            Self::Primitive(p) => p.comparable(),
+            Self::Nominal { repr, .. } => repr.comparable(),
+            Self::Unit => false,
+        }
+    }
+}
+impl std::fmt::Display for Type {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unit => write!(f, "Unit"),
+            Self::Primitive(p) => write!(f, "{p}"),
+            Self::Nominal { name, .. } => write!(f, "{name}"),
+        }
+    }
+}

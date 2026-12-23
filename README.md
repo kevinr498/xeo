@@ -1,1 +1,55 @@
-# xeo
+# Xeo
+**Secure by design. Correct by construction.**
+
+Xeo is an independent, experimental native programming language. **0.2.0 is an experimental console compiler**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths and nominal distinct types, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+
+## Run the first program
+
+Supported build and execution target: **Linux x86-64**. Install a Rust toolchain (tested with Rust 1.100.1), Cargo, GNU binutils (`as`, `ld`), and GNU coreutils (`sha256sum`). Python 3 is needed only for the independent acceptance harness. No external Cargo packages are required. Linux must allow no_new_privs and seccomp filter installation; startup refuses to continue if those guarantees cannot be established.
+
+```sh
+cargo build --release --offline --locked
+export PATH="$PWD/target/release:$PATH"
+xeo build examples/hello.xeo
+./examples/build/hello
+# Hello, Xeo!
+xeo run examples/control.xeo
+xeo run examples/nominal.xeo
+```
+
+The command line supports `xeo check file.xeo`, `xeo build file.xeo`, `xeo run file.xeo`, output `-o path`, and `xeoc file.xeo`. The CLI is a Rust program that invokes GNU assembler and linker at build time. Generated programs are standalone static native ELF executables; no Xeo interpreter, libc or external runtime is required when running them. macOS, Windows, ARM64 and Wasm targets are not implemented.
+
+```xeo
+import std.io
+fn main() {
+    io.println("Hello, Xeo!")
+}
+```
+
+## Evidence and security
+
+- Lexing, parsing, name resolution, concrete static types and resolved typed IR.
+- Bool, immutable UTF-8 String, typed calls, let/var, conditionals, loops and checked signed/unsigned integers (8, 16, 32, 64 bits); explicit checked conversions and nominal distinct types with explicit construction and unwrap.
+- Explicit std.io authorization for inherited stdout. No arbitrary FFI, general dynamic values or user pointers in this subset.
+- Linux no_new_privs + seccomp-BPF before user main; without std.io, only exit is allowed; with it, stdout fd1 write and exit. This is a very narrow profile, not the requested general port/path/destination/manifest enforcement. Host-selected stdout is trusted. Unsupported imports and detected xeo.toml manifests are rejected rather than ignored.
+- Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
+- Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
+
+## Verify locally
+
+```sh
+cargo test --offline --locked
+cargo build --release --offline --locked
+python3 validation/acceptance.py --compiler target/release/xeo --report validation/results/acceptance.json
+python3 validation/numeric_acceptance.py --compiler target/release/xeo --report validation/results/numeric.json
+```
+
+See [the current verified milestone report](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+
+### Next engineering gates
+
+Follow the [public roadmap](ROADMAP.md) for milestone gates and current status.
+
+Structs/enums/generics, ownership/regions, typed exceptions and effect inference, capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
+
+Apache-2.0 source license. No public release, published namespace registration, or trademark clearance is implied.

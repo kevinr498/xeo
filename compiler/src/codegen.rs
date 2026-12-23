@@ -1,0 +1,532 @@
+//! Experimental Linux x86_64 native backend. The input is typed IR, not source
+//! strings. GNU as encodes actual x86_64 instructions; GNU ld links an ELF with
+//! no dynamic loader or libc. The generated startup locks the process down before
+//! calling Xeo code.
+//
+// The sandbox is deliberately *only* a minimal console profile. Expanding the
+// syscall set is not a substitute for path/host-aware capability enforcement.
+use crate::{
+    ast::{Bin, Unary},
+    ir,
+    types::{Integer, Primitive, Type},
+};
+use std::fmt::Write;
+const ARGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+
+pub fn generate(program: &ir::Program) -> String {
+    let mut g = Generator {
+        out: String::new(),
+        strings: vec![],
+        label: 0,
+        depth: 0,
+        exit: String::new(),
+    };
+    g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
+    g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    g.out.push_str("  mov eax, 157\n  mov edi, 22\n  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    writeln!(
+        g.out,
+        "  call .Lfn{}\n  xor edi, edi\n  jmp .Lexit",
+        program.main
+    )
+    .unwrap();
+    g.out.push_str(".Lstartup_fail:\n  mov edi, 125\n  jmp .Lexit\n.Larithmetic_fail:\n  mov edi, 70\n  jmp .Lexit\n.Lio_fail:\n  mov edi, 74\n.Lexit:\n  mov eax, 60\n  syscall\n  ud2\n");
+    for (i, f) in program.functions.iter().enumerate() {
+        g.function(i, f)
+    }
+    if program.stdout {
+        g.out.push_str(IO_RUNTIME);
+    }
+    g.out
+        .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
+    // Linux struct sock_filter (u16 code, u8 jt, u8 jf, u32 k).
+    // Load seccomp_data.arch; AUDIT_ARCH_X86_64 or terminate.
+    // Then load seccomp_data.nr; exact equality excludes x32-tagged numbers.
+    let mut bpf: Vec<(u16, u8, u8, u32)> = vec![
+        (0x20, 0, 0, 4),
+        (0x15, 1, 0, 0xc000003e),
+        (0x06, 0, 0, 0x80000000),
+        (0x20, 0, 0, 0),
+    ];
+    if program.stdout {
+        bpf.extend([
+            (0x15, 8, 0, 60),
+            (0x15, 1, 0, 1),
+            (0x06, 0, 0, 0x80000000),
+            // args[0] begins at offset 16; high dword at byte 20 (little endian).
+            (0x20, 0, 0, 20),
+            (0x15, 1, 0, 0),
+            (0x06, 0, 0, 0x80000000),
+            (0x20, 0, 0, 16),
+            (0x15, 1, 0, 1),
+            (0x06, 0, 0, 0x80000000),
+            (0x06, 0, 0, 0x7fff0000),
+        ]);
+    } else {
+        bpf.extend([
+            (0x15, 1, 0, 60),
+            (0x06, 0, 0, 0x80000000),
+            (0x06, 0, 0, 0x7fff0000),
+        ])
+    }
+    for (code, jt, jf, k) in &bpf {
+        writeln!(g.out, "  .short {code}\n  .byte {jt}, {jf}\n  .long {k}").unwrap();
+    }
+    writeln!(
+        g.out,
+        ".balign 8\n.Lseccomp_program:\n  .short {}\n  .zero 6\n  .quad .Lseccomp_filter",
+        bpf.len()
+    )
+    .unwrap();
+    if program.stdout {
+        g.out.push_str(".Lnewline:\n  .byte 10\n.Ltrue:\n  .byte 116, 114, 117, 101, 10\n.Lfalse:\n  .byte 102, 97, 108, 115, 101, 10\n");
+    }
+    for (i, s) in g.strings.iter().enumerate() {
+        writeln!(
+            g.out,
+            ".balign 8\n.Lstr{i}:\n  .quad {}",
+            s.as_bytes().len()
+        )
+        .unwrap();
+        for chunk in s.as_bytes().chunks(32) {
+            let bytes = chunk
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(g.out, "  .byte {bytes}").unwrap();
+        }
+    }
+    g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    g.out
+}
+
+struct Generator {
+    out: String,
+    strings: Vec<String>,
+    label: usize,
+    depth: usize,
+    exit: String,
+}
+impl Generator {
+    fn emit(&mut self, s: &str) {
+        writeln!(self.out, "  {s}").unwrap();
+    }
+    fn label(&mut self) -> String {
+        let n = self.label;
+        self.label += 1;
+        format!(".Lbody{n}")
+    }
+    fn mark(&mut self, label: &str) {
+        writeln!(self.out, "{label}:").unwrap();
+    }
+    fn push(&mut self, reg: &str) {
+        self.emit(&format!("push {reg}"));
+        self.depth += 1;
+    }
+    fn pop(&mut self, reg: &str) {
+        self.emit(&format!("pop {reg}"));
+        self.depth -= 1;
+    }
+    fn call(&mut self, label: &str) {
+        // At each function body after the frame allocation rsp is 16-byte
+        // aligned. Intermediate values consume 8-byte stack slots.
+        let pad = self.depth % 2 == 1;
+        if pad {
+            self.emit("sub rsp, 8")
+        }
+        self.emit(&format!("call {label}"));
+        if pad {
+            self.emit("add rsp, 8")
+        }
+    }
+    fn function(&mut self, id: usize, f: &ir::Function) {
+        self.depth = 0;
+        self.exit = self.label();
+        self.mark(&format!(".Lfn{id}"));
+        self.emit("push rbp");
+        self.emit("mov rbp, rsp");
+        let frame = ((f.locals * 8 + 15) / 16) * 16;
+        if frame > 0 {
+            self.emit(&format!("sub rsp, {frame}"))
+        }
+        for (i, reg) in ARGS.iter().take(f.args.len()).enumerate() {
+            self.emit(&format!("mov QWORD PTR [rbp - {}], {reg}", 8 * (i + 1)));
+        }
+        self.stmts(&f.body);
+        // Falling through is statically permitted only for Unit.
+        if f.result == Type::Unit {
+            self.emit("xor eax, eax");
+        } else {
+            self.emit("ud2");
+        }
+        let end = self.exit.clone();
+        self.mark(&end);
+        self.emit("leave");
+        self.emit("ret");
+        assert_eq!(self.depth, 0, "internal unbalanced expression stack");
+    }
+    fn stmts(&mut self, stmts: &[ir::Stmt]) {
+        for s in stmts {
+            match s {
+                ir::Stmt::Store(slot, e) => {
+                    self.expr(e);
+                    self.emit(&format!("mov QWORD PTR [rbp - {}], rax", 8 * (slot + 1)))
+                }
+                ir::Stmt::Expr(e) => self.expr(e),
+                ir::Stmt::Return(e) => {
+                    if let Some(e) = e {
+                        self.expr(e)
+                    } else {
+                        self.emit("xor eax, eax")
+                    };
+                    self.emit(&format!("jmp {}", self.exit))
+                }
+                ir::Stmt::If(c, y, n) => {
+                    let otherwise = self.label();
+                    let end = self.label();
+                    self.expr(c);
+                    self.emit("test rax, rax");
+                    self.emit(&format!("jz {otherwise}"));
+                    self.stmts(y);
+                    self.emit(&format!("jmp {end}"));
+                    self.mark(&otherwise);
+                    self.stmts(n);
+                    self.mark(&end);
+                }
+                ir::Stmt::While(c, b) => {
+                    let start = self.label();
+                    let end = self.label();
+                    self.mark(&start);
+                    self.expr(c);
+                    self.emit("test rax, rax");
+                    self.emit(&format!("jz {end}"));
+                    self.stmts(b);
+                    self.emit(&format!("jmp {start}"));
+                    self.mark(&end);
+                }
+            }
+        }
+    }
+    /// RAX contains the canonical full-width result. Native overflow is
+    /// checked by the producer; enforce the declared width here.
+    fn check_range(&mut self, i: Integer) {
+        if i.bits == 64 {
+            return;
+        }
+        if i.signed {
+            self.emit(&format!("mov rdx, {}", i.min()));
+            self.emit("cmp rax, rdx");
+            self.emit("jl .Larithmetic_fail");
+            self.emit(&format!("mov rdx, {}", i.max()));
+            self.emit("cmp rax, rdx");
+            self.emit("jg .Larithmetic_fail");
+        } else {
+            self.emit(&format!("mov rdx, {}", i.max()));
+            self.emit("cmp rax, rdx");
+            self.emit("ja .Larithmetic_fail");
+        }
+    }
+    /// Convert the mathematical value, never truncate or reinterpret. The
+    /// unsigned->signed check treats a set high bit as a large unsigned value.
+    fn checked_conversion(&mut self, from: Integer, to: Integer) {
+        if from == to {
+            return;
+        }
+        match (from.signed, to.signed) {
+            (true, true) | (false, false) => {
+                if to.bits < from.bits {
+                    self.check_range(to);
+                }
+            }
+            (true, false) => {
+                self.emit("test rax, rax");
+                self.emit("js .Larithmetic_fail");
+                self.check_range(to);
+            }
+            (false, true) => {
+                self.emit(&format!("mov rdx, {}", to.max()));
+                self.emit("cmp rax, rdx");
+                self.emit("ja .Larithmetic_fail");
+            }
+        }
+    }
+    fn expr(&mut self, e: &ir::Expr) {
+        use ir::ExprKind as E;
+        match &e.kind {
+            E::Int(n) => self.emit(&format!("mov rax, {n:#x}")),
+            E::Bool(b) => self.emit(if *b { "mov eax, 1" } else { "xor eax, eax" }),
+            E::String(s) => {
+                let idx = if let Some(i) = self.strings.iter().position(|x| x == s) {
+                    i
+                } else {
+                    let i = self.strings.len();
+                    self.strings.push(s.clone());
+                    i
+                };
+                self.emit(&format!("lea rax, [rip + .Lstr{idx}]"));
+            }
+            E::Local(slot) => self.emit(&format!("mov rax, QWORD PTR [rbp - {}]", 8 * (slot + 1))),
+            E::Call(id, args) => {
+                // Evaluate arguments left-to-right. Stack temporary slots protect
+                // values from arbitrary nested calls and caller-saved registers.
+                for arg in args {
+                    self.expr(arg);
+                    self.push("rax")
+                }
+                for reg in ARGS.iter().take(args.len()).rev() {
+                    self.pop(reg)
+                }
+                self.call(&format!(".Lfn{id}"));
+            }
+            E::Print(arg) => {
+                self.expr(arg);
+                self.emit("mov rdi, rax");
+                let routine = match &arg.ty {
+                    Type::Primitive(Primitive::Integer(i)) if i.signed => ".Lprint_int",
+                    Type::Primitive(Primitive::Integer(_)) => ".Lprint_uint",
+                    Type::Primitive(Primitive::Bool) => ".Lprint_bool",
+                    Type::Primitive(Primitive::String) => ".Lprint_string",
+                    _ => unreachable!("type checker rejected nonprimitive print"),
+                };
+                self.call(routine);
+                self.emit("xor eax, eax");
+            }
+            E::Convert { from, to, value } => {
+                self.expr(value);
+                self.checked_conversion(*from, *to);
+            }
+            E::NominalWrap(value) | E::NominalUnwrap(value) => {
+                // Checked constructor/unwrap; native representation stays canonical.
+                self.expr(value);
+            }
+            E::Unary(op, v) => {
+                self.expr(v);
+                match op {
+                    Unary::Neg => {
+                        self.emit("neg rax");
+                        self.emit("jo .Larithmetic_fail");
+                        self.check_range(v.ty.integer().expect("typed signed negation"));
+                    }
+                    Unary::Not => self.emit("xor rax, 1"),
+                }
+            }
+            E::Binary(Bin::And, a, b) => {
+                let end = self.label();
+                self.expr(a);
+                self.emit("test rax, rax");
+                self.emit(&format!("jz {end}"));
+                self.expr(b);
+                self.mark(&end);
+            }
+            E::Binary(Bin::Or, a, b) => {
+                let end = self.label();
+                self.expr(a);
+                self.emit("test rax, rax");
+                self.emit(&format!("jnz {end}"));
+                self.expr(b);
+                self.mark(&end);
+            }
+            E::Binary(op, a, b) => {
+                self.expr(a);
+                self.push("rax");
+                self.expr(b);
+                self.pop("rcx");
+                let integer = a.ty.integer();
+                match op {
+                    Bin::Add | Bin::Sub | Bin::Mul => {
+                        let i = integer.expect("typed primitive arithmetic");
+                        match op {
+                            Bin::Add => {
+                                self.emit("add rax, rcx");
+                                self.emit(if i.signed {
+                                    "jo .Larithmetic_fail"
+                                } else {
+                                    "jc .Larithmetic_fail"
+                                });
+                            }
+                            Bin::Sub => {
+                                self.emit("sub rcx, rax");
+                                self.emit(if i.signed {
+                                    "jo .Larithmetic_fail"
+                                } else {
+                                    "jc .Larithmetic_fail"
+                                });
+                                self.emit("mov rax, rcx");
+                            }
+                            Bin::Mul => {
+                                if i.signed {
+                                    self.emit("imul rax, rcx");
+                                    self.emit("jo .Larithmetic_fail");
+                                } else {
+                                    // Full unsigned product RDX:RAX: disallow a nonzero upper limb.
+                                    self.emit("mul rcx");
+                                    self.emit("test rdx, rdx");
+                                    self.emit("jnz .Larithmetic_fail");
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.check_range(i);
+                    }
+                    Bin::Div | Bin::Rem => {
+                        let i = integer.expect("typed primitive division");
+                        self.emit("test rax, rax");
+                        self.emit("jz .Larithmetic_fail");
+                        self.emit("mov rsi, rax");
+                        self.emit("mov rax, rcx");
+                        if i.signed {
+                            // Trap MIN/-1 at every width, including checked remainder.
+                            let safe = self.label();
+                            self.emit("cmp rsi, -1");
+                            self.emit(&format!("jne {safe}"));
+                            self.emit(&format!("mov rdx, {}", i.min()));
+                            self.emit("cmp rax, rdx");
+                            self.emit("je .Larithmetic_fail");
+                            self.mark(&safe);
+                            self.emit("cqo");
+                            self.emit("idiv rsi");
+                        } else {
+                            self.emit("xor edx, edx");
+                            self.emit("div rsi");
+                        }
+                        if *op == Bin::Rem {
+                            self.emit("mov rax, rdx")
+                        }
+                        self.check_range(i);
+                    }
+                    Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge => {
+                        self.emit("cmp rcx, rax");
+                        let signed = integer.map(|i| i.signed).unwrap_or(true);
+                        let cond = match op {
+                            Bin::Eq => "sete",
+                            Bin::Ne => "setne",
+                            Bin::Lt => {
+                                if signed {
+                                    "setl"
+                                } else {
+                                    "setb"
+                                }
+                            }
+                            Bin::Le => {
+                                if signed {
+                                    "setle"
+                                } else {
+                                    "setbe"
+                                }
+                            }
+                            Bin::Gt => {
+                                if signed {
+                                    "setg"
+                                } else {
+                                    "seta"
+                                }
+                            }
+                            Bin::Ge => {
+                                if signed {
+                                    "setge"
+                                } else {
+                                    "setae"
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.emit(&format!("{cond} al"));
+                        self.emit("movzx eax, al");
+                    }
+                    Bin::And | Bin::Or => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+// Trusted, small native console routines. Every output uses write(1,...),
+// handles partial writes/EINTR and treats other errors as fatal (74).
+// String representation is read-only [u64 byte_len][UTF-8 bytes].
+const IO_RUNTIME: &str = r#"
+.Lwrite_stdout:
+  test rdx, rdx
+  jz .Lwrite_done
+.Lwrite_again:
+  mov eax, 1
+  mov edi, 1
+  syscall
+  cmp rax, -4
+  je .Lwrite_again
+  test rax, rax
+  jle .Lio_fail
+  cmp rax, rdx
+  ja .Lio_fail
+  add rsi, rax
+  sub rdx, rax
+  jnz .Lwrite_again
+.Lwrite_done:
+  ret
+
+.Lprint_string:
+  push rbp
+  mov rbp, rsp
+  mov rdx, QWORD PTR [rdi]
+  lea rsi, [rdi + 8]
+  call .Lwrite_stdout
+  lea rsi, [rip + .Lnewline]
+  mov edx, 1
+  call .Lwrite_stdout
+  leave
+  ret
+
+.Lprint_bool:
+  test rdi, rdi
+  jz .Lprint_false
+  lea rsi, [rip + .Ltrue]
+  mov edx, 5
+  jmp .Lwrite_stdout
+.Lprint_false:
+  lea rsi, [rip + .Lfalse]
+  mov edx, 6
+  jmp .Lwrite_stdout
+
+.Lprint_int:
+  push rbp
+  mov rbp, rsp
+  sub rsp, 32
+  mov rax, rdi
+  xor r8d, r8d
+  test rax, rax
+  jns .Lprint_digits
+  mov r8d, 1
+  neg rax
+  # For INT_MIN, neg leaves the bit pattern 2^63, interpreted as
+  # unsigned magnitude by DIV below. This is intentional runtime behavior.
+.Lprint_digits:
+  lea rsi, [rbp - 1]
+  mov BYTE PTR [rsi], 10
+  mov r9d, 10
+.Ldigit:
+  xor edx, edx
+  div r9
+  add dl, 48
+  dec rsi
+  mov BYTE PTR [rsi], dl
+  test rax, rax
+  jnz .Ldigit
+  test r8d, r8d
+  jz .Ldigits_done
+  dec rsi
+  mov BYTE PTR [rsi], 45
+.Ldigits_done:
+  mov rdx, rbp
+  sub rdx, rsi
+  call .Lwrite_stdout
+  leave
+  ret
+
+.Lprint_uint:
+  push rbp
+  mov rbp, rsp
+  sub rsp, 32
+  mov rax, rdi
+  xor r8d, r8d
+  jmp .Lprint_digits
+"#;
