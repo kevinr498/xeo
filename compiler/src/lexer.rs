@@ -11,6 +11,8 @@ pub enum TokenKind {
     Type,
     Distinct,
     Struct,
+    Enum,
+    Match,
     Fn,
     Let,
     Var,
@@ -29,6 +31,7 @@ pub enum TokenKind {
     Dot,
     Semi,
     Arrow,
+    FatArrow,
     Plus,
     Minus,
     Star,
@@ -84,6 +87,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 "type" => Type,
                 "distinct" => Distinct,
                 "struct" => Struct,
+                "enum" => Enum,
+                "match" => Match,
                 "fn" => Fn,
                 "let" => Let,
                 "var" => Var,
@@ -158,6 +163,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             let next = b.get(i).copied();
             let two = match (ch, next) {
                 ('-', Some(b'>')) => Some(Arrow),
+                ('=', Some(b'>')) => Some(FatArrow),
                 ('=', Some(b'=')) => Some(EqEq),
                 ('!', Some(b'=')) => Some(Ne),
                 ('<', Some(b'=')) => Some(Le),

@@ -207,3 +207,147 @@ fn aggregate_frame_budget_counts_locals_and_temporaries() {
     assert_eq!(main.scratch, 2048);
     assert_eq!(check(&source(257)).unwrap_err().code, "TYPE-007");
 }
+
+#[test]
+fn tagged_enums_and_matches_are_statically_checked() {
+    for s in [
+        "enum S{A B(x:Int)} fn main(){let s=S.B(x:4) match s{B(n)=>{let x=n} A=>{}}}",
+        "enum S{A() B(x:UInt8,y:Bool)} fn f(x:S)->UInt8{match x{S.A()=>{return 0} S.B(a,_)=>{return a}}} fn main(){let a=f(S.B(y:true,x:255))}",
+        "struct Box{v:Value} enum Value{None Some(x:Int)} fn main(){let b=Box(v:Value.Some(x:0)) match b.v{Some(n)=>{} None=>{}}}",
+        "enum Outer{Empty Full(inner:Inner)} enum Inner{A(x:Bool) B} fn main(){let v=Outer.Full(inner:Inner.B()) match v{Empty=>{} Full(inner)=>{match inner{A(v)=>{} B=>{}}}}}",
+        "enum S{A B(x:Int,y:Int)} fn main(){match S.B(x:1,y:2){A=>{} B(_,_)=>{}}}",
+        "enum R{Missing Found(p:P)} struct P{x:Int} fn f(r:R)->P{match r{Missing=>{return P(x:0)} Found(p)=>{return p}}} fn main(){let p=f(R.Found(p:P(x:3)))}",
+    ]{check(s).unwrap_or_else(|e|panic!("{s}: {}",e.render("test",s)));}
+    for (code, s) in [
+        ("TYPE-014", "enum E{} fn main(){}"),
+        ("TYPE-014", "enum E{A A} fn main(){}"),
+        ("TYPE-014", "enum E{_} fn main(){}"),
+        ("TYPE-011", "enum E{A(x:Int,x:String)} fn main(){}"),
+        ("TYPE-011", "enum E{A(x:Unit)} fn main(){}"),
+        (
+            "TYPE-011",
+            "enum E{A(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int,g:Int,h:Int)} fn main(){}",
+        ),
+        ("TYPE-011", "enum E{A(v:E)} fn main(){}"),
+        ("TYPE-011", "enum E{A B(v:P)} struct P{x:E} fn main(){}"),
+        ("TYPE-011", "enum E{A(x:F)} enum F{B(x:E)} fn main(){}"),
+        ("TYPE-001", "enum E{A(x:Missing)} fn main(){}"),
+        ("TYPE-014", "enum E{A} fn main(){let e=E.B()}"),
+        ("TYPE-014", "enum E{A} fn main(){let e=E()}"),
+        ("TYPE-014", "enum E{A} fn main(){let e=E.A(1)}"),
+        ("TYPE-014", "enum E{A} fn main(){let e=E.A(x:1)}"),
+        ("TYPE-014", "enum E{A(x:Int)} fn main(){let e=E.A()}"),
+        ("TYPE-014", "enum E{A(x:Int)} fn main(){let e=E.A(1)}"),
+        (
+            "TYPE-014",
+            "enum E{A(x:Int,y:Int)} fn main(){let e=E.A(x:1)}",
+        ),
+        ("TYPE-014", "enum E{A(x:Int)} fn main(){let e=E.A(x:1,x:2)}"),
+        ("TYPE-014", "enum E{A(x:Int)} fn main(){let e=E.A(y:1)}"),
+        ("TYPE-004", "enum E{A(x:Int)} fn main(){let e=E.A(x:false)}"),
+        ("TYPE-002", "enum E{A(x:UInt8)} fn main(){let e=E.A(x:256)}"),
+        ("TYPE-004", "enum E{A} enum F{A} fn main(){let e:E=F.A()}"),
+        (
+            "TYPE-004",
+            "enum E{A} enum F{A} fn f(e:E){} fn main(){f(F.A())}",
+        ),
+        ("TYPE-015", "fn main(){match 1 {A=>{}}}"),
+        ("TYPE-015", "enum E{A B} fn main(){match E.A(){A=>{}}}"),
+        (
+            "TYPE-015",
+            "enum E{A B} fn main(){match E.A(){A=>{} A=>{} B=>{}}}",
+        ),
+        (
+            "TYPE-015",
+            "enum E{A B} fn main(){match E.A(){A=>{} C=>{}}}",
+        ),
+        (
+            "TYPE-015",
+            "enum E{A} enum F{A} fn main(){match E.A(){F.A=>{}}}",
+        ),
+        ("TYPE-015", "enum E{A} fn main(){match E.A(){_=>{}}}"),
+        ("TYPE-015", "enum E{A} fn main(){match E.A(){A(x)=>{}}}"),
+        (
+            "TYPE-015",
+            "enum E{A(x:Int)} fn main(){match E.A(x:1){A=>{}}}",
+        ),
+        (
+            "NAME-003",
+            "enum E{A(x:Int,y:Int)} fn main(){match E.A(x:1,y:2){A(n,n)=>{}}}",
+        ),
+        (
+            "NAME-004",
+            "enum E{A(x:Int)} fn main(){match E.A(x:1){A(n)=>{}} let y=n}",
+        ),
+        (
+            "NAME-004",
+            "enum E{A(x:Int) B} fn main(){match E.B(){A(n)=>{} B=>{let y=n}}}",
+        ),
+        (
+            "TYPE-005",
+            "enum E{A(x:Int)} fn main(){match E.A(x:1){A(n)=>{n=2}}}",
+        ),
+        (
+            "TYPE-006",
+            "enum E{A B} fn f(e:E)->Int{match e{A=>{return 1} B=>{}}} fn main(){}",
+        ),
+        (
+            "FLOW-001",
+            "enum E{A B} fn f(e:E)->Int{match e{A=>{return 1} B=>{return 2}} let x=1} fn main(){}",
+        ),
+        (
+            "TYPE-013",
+            "enum E{A(x:Int)} fn main(){let e=E.A(x:1) let x=e.x}",
+        ),
+        ("TYPE-009", "enum E{A} fn main(){let eq=E.A()==E.A()}"),
+        (
+            "TYPE-003",
+            "import std.io enum E{A} fn main(){io.println(E.A())}",
+        ),
+        ("TYPE-010", "enum E{A} fn main(){let x=Int(E.A())}"),
+        ("TYPE-010", "enum E{A} fn main(){let x=unwrap(E.A())}"),
+        ("NAME-006", "enum E{A} enum E{B} fn main(){}"),
+        ("NAME-006", "struct E{x:Int} enum E{A} fn main(){}"),
+        ("NAME-006", "type E=distinct Int enum E{A} fn main(){}"),
+        ("NAME-006", "enum E{A} fn E(){} fn main(){}"),
+        ("NAME-006", "enum io{println(x:Int)} fn main(){}"),
+        (
+            "TYPE-003",
+            "enum E{A} fn f(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int)->E{return E.A()} fn main(){}",
+        ),
+        ("PAR-001", "enum E{A} fn main(){let e=match E.A(){A=>{}}}"),
+        (
+            "PAR-001",
+            "enum E{A(x:Int)} fn main(){match E.A(x:1){A(n(m))=>{}}}",
+        ),
+    ] {
+        match check(s) {
+            Ok(_) => panic!("unexpected acceptance: {s}"),
+            Err(e) => assert_eq!(e.code, code, "{s}\n{}", e.render("test", s)),
+        }
+    }
+}
+#[test]
+fn enum_variant_and_mixed_aggregate_limits() {
+    let variants = (0..65)
+        .map(|n| format!("V{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        check(&format!("enum E{{{variants}}} fn main(){{}}"))
+            .unwrap_err()
+            .code,
+        "TYPE-014"
+    );
+    let mut source = "enum E{A}\n".to_owned();
+    for n in 0..64 {
+        let child = if n == 0 {
+            "E".into()
+        } else {
+            format!("S{:02}", n - 1)
+        };
+        source.push_str(&format!("struct S{n:02}{{value:{child}}}\n"));
+    }
+    source.push_str("fn main(){}");
+    assert_eq!(check(&source).unwrap_err().code, "TYPE-011");
+}

@@ -482,3 +482,134 @@ fn max_valid_aggregate_frame_runs() {
     assert!(result.status.success(), "{:?}", result.status);
     assert_eq!(result.stdout, b"1\n8\n");
 }
+
+#[test]
+fn tagged_enum_values_roundtrip_native_abi_and_match_copies() {
+    let s = r#"import std.io
+        type Id=distinct UInt64
+        struct Customer{id:Id name:String}
+        enum Lookup{ Missing Found(customer:Customer,cents:UInt64) Failed(reason:String) }
+        struct Envelope{result:Lookup seq:UInt8}
+        enum Packet{Empty Wrapped(env:Envelope)}
+        fn find(n:Int)->Lookup{
+            io.println(n)
+            if n==0{return Lookup.Missing()}
+            if n==1{return Lookup.Found(cents:18446744073709551615,customer:Customer(name:"Ada",id:Id(42)))}
+            return Lookup.Failed(reason:"retry")
+        }
+        fn label(r:Lookup)->String{
+            match r{
+                Missing=>{return "missing"}
+                Found(c,_)=>{return c.name}
+                Failed(reason)=>{return reason}
+            }
+        }
+        fn customer(r:Lookup)->Customer{
+            match r{
+                Found(c,_)=>{return c}
+                Missing=>{return Customer(id:Id(0),name:"none")}
+                Failed(_)=>{return Customer(id:Id(0),name:"error")}
+            }
+        }
+        fn rec(n:Int)->Lookup{
+            if n==0{return Lookup.Found(customer:Customer(id:Id(1),name:"base"),cents:0)}
+            let previous=rec(n-1)
+            match previous{
+                Missing=>{return Lookup.Missing()}
+                Found(c,amount)=>{return Lookup.Found(customer:c,cents:amount+1)}
+                Failed(reason)=>{return Lookup.Failed(reason:reason)}
+            }
+        }
+        fn main(){
+            io.println(label(find(0)))
+            io.println(label(find(1)))
+            io.println(label(find(2)))
+            io.println(unwrap(customer(find(1)).id))
+            var r=find(1)
+            let snapshot=r
+            match r{
+                Lookup.Missing()=>{io.println("unexpected")}
+                Lookup.Found(c,amount)=>{r=Lookup.Missing() io.println(c.name) io.println(amount)}
+                Lookup.Failed(_)=>{io.println("unexpected")}
+            }
+            io.println(label(r))
+            io.println(label(snapshot))
+            let packet=Packet.Wrapped(env:Envelope(seq:255,result:rec(6)))
+            match packet{
+                Empty=>{io.println("unexpected")}
+                Wrapped(env)=>{
+                    io.println(env.seq)
+                    match env.result{
+                        Lookup.Missing=>{io.println("unexpected")}
+                        Lookup.Found(c,amount)=>{io.println(c.name) io.println(amount)}
+                        Lookup.Failed(reason)=>{io.println(reason)}
+                    }
+                }
+            }
+        }
+    "#;
+    let result = run(s);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(String::from_utf8(result.stdout).unwrap(),"0\nmissing\n1\nAda\n2\nretry\n1\n42\n1\nAda\n18446744073709551615\nmissing\nAda\n255\nbase\n6\n");
+}
+#[test]
+fn match_evaluates_once_and_payload_constructor_order() {
+    let s = r#"import std.io enum E{A B C(a:Int,b:Int)}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn make()->E{io.println("once") return E.C(b:mark(2),a:mark(1))}
+        fn main(){
+            match make(){A=>{io.println("A")} B=>{io.println("B")} C(a,b)=>{io.println(a) io.println(b)}}
+            io.println("after")
+        }"#;
+    let result = run(s);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(result.stdout, b"once\n2\n1\n1\n2\nafter\n");
+}
+#[test]
+fn internal_corrupted_tag_traps_before_any_payload_access() {
+    // Trusted test-only assembly mutation, never language source or public API.
+    let src = r#"import std.io enum V{Small Large(n:Int)} fn main(){match V.Small(){Small=>{io.println("wrong")} Large(n)=>{io.println(n)}}}"#;
+    let asm = assembly(src).unwrap().1;
+    let needle = "  cmp QWORD PTR [rax], 0";
+    assert_eq!(asm.matches(needle).count(), 1);
+    let corrupted = asm.replace(
+        needle,
+        "  mov QWORD PTR [rax], 99\n  cmp QWORD PTR [rax], 0",
+    );
+    let result = run_asm(&corrupted);
+    assert_eq!(result.status.signal(), Some(4));
+    assert!(result.stdout.is_empty());
+}
+#[test]
+fn inactive_enum_storage_is_initialized_even_over_dirty_stack() {
+    // Trusted test-only harness pre-dirties the actual aggregate scratch
+    // payload slots, then verifies constructor zeros before tag dispatch.
+    let src = r#"import std.io enum V{Small Large(n:Int,s:String)} fn main(){match V.Small(){Small=>{io.println("ok")} Large(_,_)=>{}}}"#;
+    let (ir, asm) = assembly(src).unwrap();
+    let f = &ir.functions[ir.main];
+    assert_eq!((f.locals, f.scratch), (0, 3));
+    let first = "  mov QWORD PTR [rbp - 24], 0";
+    assert!(asm.contains(first));
+    let dirty=asm.replacen(first,"  mov QWORD PTR [rbp - 16], 77\n  mov QWORD PTR [rbp - 8], 88\n  mov QWORD PTR [rbp - 24], 0",1);
+    let needle = "  cmp QWORD PTR [rax], 0";
+    assert_eq!(dirty.matches(needle).count(), 1);
+    let checked=dirty.replace(needle,"  cmp QWORD PTR [rax + 8], 0\n  jne .Larithmetic_fail\n  cmp QWORD PTR [rax + 16], 0\n  jne .Larithmetic_fail\n  cmp QWORD PTR [rax], 0");
+    let result = run_asm(&checked);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(result.stdout, b"ok\n");
+}
+#[test]
+fn sixty_four_variants_and_maximum_payload_are_native() {
+    let mut source = "import std.io enum E{".to_owned();
+    for n in 0..63 {
+        source.push_str(&format!("V{n} "))
+    }
+    source.push_str("V63(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int,g:Int)} fn main(){match E.V63(g:7,f:6,e:5,d:4,c:3,b:2,a:1){");
+    for n in 0..63 {
+        source.push_str(&format!("V{n}=>{{io.println(false)}} "))
+    }
+    source.push_str("V63(a,b,c,d,e,f,g)=>{io.println(a+b+c+d+e+f+g)}}}");
+    let result = run(&source);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(result.stdout, b"28\n");
+}

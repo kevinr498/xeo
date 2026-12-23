@@ -1,6 +1,6 @@
 # Xeo 0.1 bootstrap language reference (implemented subset)
 
-This historical 0.1 baseline is derived from that release’s Rust lexer/parser, semantic lowering, native backend and CLI source. For later integer widths, checked conversions and nominal types, see [numeric-nominal.md](numeric-nominal.md); for typed value structures, see [structs.md](structs.md). The [roadmap](roadmap.md) separates implemented features from tests and full target semantics. This is an experimental single-source, native Linux x86-64 console subset, not the full target language; not a production security audit or formal proof.
+This historical 0.1 baseline is derived from that release’s Rust lexer/parser, semantic lowering, native backend and CLI source. For later integer widths, checked conversions and nominal types, see [numeric-nominal.md](numeric-nominal.md); for typed value structures, see [structs.md](structs.md); for algebraic enums and exhaustive match, see [enums-match.md](enums-match.md). The [roadmap](roadmap.md) separates implemented features from tests and full target semantics. This is an experimental single-source, native Linux x86-64 console subset, not the full target language; not a production security audit or formal proof.
 
 ## Source format and accepted grammar
 

@@ -294,6 +294,49 @@ impl Generator {
                     self.emit(&format!("jmp {start}"));
                     self.mark(&end);
                 }
+                ir::Stmt::Match(value, arms) => {
+                    // One evaluation, a tag-only dispatch, no payload access
+                    // until the corresponding tag has been checked.
+                    self.expr(value);
+                    let end = self.label();
+                    let labels = arms.iter().map(|_| self.label()).collect::<Vec<_>>();
+                    for (arm, label) in arms.iter().zip(&labels) {
+                        self.emit(&format!("cmp QWORD PTR [rax], {}", arm.tag));
+                        self.emit(&format!("je {label}"));
+                    }
+                    // An invalid tag is not expressible in safe source; fail
+                    // closed if an internal representation is corrupted.
+                    self.emit("ud2");
+                    for (arm, label) in arms.iter().zip(&labels) {
+                        self.mark(label);
+                        for bind in &arm.binds {
+                            if bind.ty.aggregate() {
+                                self.emit(&format!("lea rdx, [rax + {}]", 8 * bind.offset));
+                                self.copy_to_frame(
+                                    "rdx",
+                                    bind.slot,
+                                    bind.ty.words(),
+                                    0,
+                                    bind.ty.words(),
+                                );
+                            } else {
+                                self.emit(&format!(
+                                    "mov r10, QWORD PTR [rax + {}]",
+                                    8 * bind.offset
+                                ));
+                                self.emit(&format!(
+                                    "mov QWORD PTR {}, r10",
+                                    Self::frame_mem(bind.slot, 1, 0)
+                                ));
+                            }
+                        }
+                        // All payload copies occur before user code may rebind
+                        // the original matched variable.
+                        self.stmts(&arm.body);
+                        self.emit(&format!("jmp {end}"));
+                    }
+                    self.mark(&end);
+                }
             }
         }
     }
@@ -371,6 +414,35 @@ impl Generator {
             E::Construct(fields) => {
                 let words = e.ty.words();
                 let slot = self.scratch(words);
+                for (offset, value) in fields {
+                    self.expr(value);
+                    if value.ty.aggregate() {
+                        self.copy_to_frame("rax", slot, words, *offset, value.ty.words())
+                    } else {
+                        self.emit(&format!(
+                            "mov QWORD PTR {}, rax",
+                            Self::frame_mem(slot, words, *offset)
+                        ))
+                    }
+                }
+                self.emit(&format!("lea rax, {}", Self::frame_mem(slot, words, 0)));
+            }
+            E::EnumConstruct { tag, fields } => {
+                let words = e.ty.words();
+                let slot = self.scratch(words);
+                // Always initialize the entire fixed-size value, not just the
+                // active variant payload. Inactive words are inert zero bits;
+                // source-level code cannot read them.
+                for i in 0..words {
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, 0",
+                        Self::frame_mem(slot, words, i)
+                    ))
+                }
+                self.emit(&format!(
+                    "mov QWORD PTR {}, {tag}",
+                    Self::frame_mem(slot, words, 0)
+                ));
                 for (offset, value) in fields {
                     self.expr(value);
                     if value.ty.aggregate() {

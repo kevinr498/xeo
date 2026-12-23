@@ -7,7 +7,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.1: Native console bootstrap | **Complete (experimental)** | Independent Rust compiler, native static Linux x86-64 ELF, typed basic language, tested deny-by-default console sandbox |
 | 0.2: Numeric and nominal types | **Complete (experimental)** | Checked widths and conversions, distinct identity and rejection tests, differential arithmetic |
 | 0.3: Typed value structs | **Complete (experimental)** | Finite named fields, typed nested reads, native value copies and aggregate returns |
-| Core types and ownership | Planned | Enums, generics, Optional/Result, borrowing, lifetime and cleanup tests |
+| 0.4: Tagged enums and exhaustive match | **Complete (experimental)** | Unit / typed payload variants, exhaustive one-time dispatch, layout validation and native copy ABI |
+| Core types and ownership | Planned | Generics, Optional/Result, borrowing, lifetime and cleanup tests |
 | Typed exceptions and effects | Planned | try/catch/finally, static throws tracking and deterministic cleanup |
 | Capability security | Planned | Manifest enforcement, explicit networking/filesystem scopes, package capability attenuation; fail-closed OS enforcement |
 | Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |

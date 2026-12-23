@@ -34,6 +34,10 @@ pub enum ExprKind {
     Local(usize),
     Call(usize, Vec<Expr>),
     Construct(Vec<(usize, Expr)>),
+    EnumConstruct {
+        tag: usize,
+        fields: Vec<(usize, Expr)>,
+    },
     Field(Box<Expr>, usize),
     Print(Box<Expr>),
     Convert {
@@ -53,6 +57,20 @@ pub enum Stmt {
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+    Match(Expr, Vec<MatchArm>),
+}
+
+#[derive(Debug, Clone)]
+pub struct PayloadBind {
+    pub slot: usize,
+    pub offset: usize,
+    pub ty: Type,
+}
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub tag: usize,
+    pub binds: Vec<PayloadBind>,
+    pub body: Vec<Stmt>,
 }
 
 /// Number of caller-frame temporary qwords needed by immutable aggregate
@@ -64,7 +82,7 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
                 e.ty.aggregate().then(|| e.ty.words()).unwrap_or(0)
                     + args.iter().map(expr).sum::<usize>()
             }
-            ExprKind::Construct(fields) => {
+            ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => {
                 e.ty.words() + fields.iter().map(|(_, v)| expr(v)).sum::<usize>()
             }
             ExprKind::Field(v, _)
@@ -83,6 +101,9 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
             Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),
             Stmt::While(c, b) => expr(c) + scratch_words(b),
+            Stmt::Match(v, arms) => {
+                expr(v) + arms.iter().map(|a| scratch_words(&a.body)).sum::<usize>()
+            }
         })
         .sum()
 }

@@ -1,6 +1,6 @@
 # Grammar and syntax
 
-Status: draft for target language. The grammar below is a **design direction**, not a claim that all productions are implemented. The [0.1 bootstrap reference](bootstrap.md), [0.2 numeric/nominal grammar delta](numeric-nominal.md), [0.3 struct grammar delta](structs.md), and feature matrix identify the accepted subset. Bootstrap whitespace is not layout-sensitive; the target line-termination design below is explicitly prospective. Unknown syntax must be rejected at a precise span. File encoding UTF-8, normalized line breaks; invalid UTF-8 is an error. Identifiers in the bootstrap may be ASCII only; Unicode identifiers are a future decision, including confusable handling.
+Status: draft for target language. The grammar below is a **design direction**, not a claim that all productions are implemented. The [0.1 bootstrap reference](bootstrap.md), [0.2 numeric/nominal grammar delta](numeric-nominal.md), [0.3 struct grammar delta](structs.md), [0.4 enum/match grammar delta](enums-match.md), and feature matrix identify the accepted subset. Bootstrap whitespace is not layout-sensitive; the target line-termination design below is explicitly prospective. Unknown syntax must be rejected at a precise span. File encoding UTF-8, normalized line breaks; invalid UTF-8 is an error. Identifiers in the bootstrap may be ASCII only; Unicode identifiers are a future decision, including confusable handling.
 
 ## Lexical rules
 

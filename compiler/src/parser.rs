@@ -89,6 +89,7 @@ impl Parser {
         let mut functions = Vec::new();
         let mut distinct = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         while !self.at(&T::Eof) {
             if self.eat(&T::Type) {
                 let start = self.tokens[self.i - 1].span.start;
@@ -131,6 +132,49 @@ impl Parser {
                     span: start..end,
                 });
                 self.eat(&T::Semi);
+            } else if self.eat(&T::Enum) {
+                let start = self.tokens[self.i - 1].span.start;
+                let (name, _) = self.name()?;
+                self.expect(&T::LBrace, "'{'")?;
+                let mut variants = Vec::new();
+                while !self.at(&T::RBrace) {
+                    let (name, span) = self.name()?;
+                    let mut fields = Vec::new();
+                    let mut end = span.end;
+                    if self.eat(&T::LParen) {
+                        if !self.at(&T::RParen) {
+                            loop {
+                                let (field, field_span) = self.name()?;
+                                self.expect(&T::Colon, "':'")?;
+                                let ty = self.ty()?;
+                                let end = ty.span.end;
+                                fields.push(FieldDecl {
+                                    name: field,
+                                    ty,
+                                    span: field_span.start..end,
+                                });
+                                if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                                    break;
+                                }
+                            }
+                        }
+                        end = self.expect(&T::RParen, "')'")?.span.end;
+                    }
+                    variants.push(VariantDecl {
+                        name,
+                        fields,
+                        span: span.start..end,
+                    });
+                    self.eat(&T::Comma);
+                    self.eat(&T::Semi);
+                }
+                let end = self.expect(&T::RBrace, "'}'")?.span.end;
+                enums.push(EnumDecl {
+                    name,
+                    variants,
+                    span: start..end,
+                });
+                self.eat(&T::Semi);
             } else {
                 functions.push(self.function()?);
             }
@@ -139,6 +183,7 @@ impl Parser {
             stdout,
             distinct,
             structs,
+            enums,
             functions,
         })
     }
@@ -260,6 +305,45 @@ impl Parser {
             let condition = self.expression(0)?;
             let body = self.block()?;
             StmtKind::While { condition, body }
+        } else if self.eat(&T::Match) {
+            let value = self.expression(0)?;
+            self.expect(&T::LBrace, "'{'")?;
+            let mut arms = Vec::new();
+            while !self.at(&T::RBrace) {
+                let (first, span) = self.name()?;
+                let (qualifier, variant) = if self.eat(&T::Dot) {
+                    let (v, _) = self.name()?;
+                    (Some(first), v)
+                } else {
+                    (None, first)
+                };
+                let mut bindings = Vec::new();
+                if self.eat(&T::LParen) {
+                    if !self.at(&T::RParen) {
+                        loop {
+                            bindings.push(self.name()?);
+                            if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&T::RParen, "')'")?;
+                }
+                self.expect(&T::FatArrow, "'=>'")?;
+                let body = self.block()?;
+                let end = self.tokens[self.i - 1].span.end;
+                arms.push(MatchArm {
+                    qualifier,
+                    variant,
+                    bindings,
+                    body,
+                    span: span.start..end,
+                });
+                self.eat(&T::Comma);
+                self.eat(&T::Semi);
+            }
+            self.expect(&T::RBrace, "'}'")?;
+            StmtKind::Match { value, arms }
         } else {
             let expr = self.expression(0)?;
             let compound = match self.cur().kind {

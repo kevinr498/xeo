@@ -1,6 +1,6 @@
 # Phase 0.2 — checked integer widths and distinct nominal types
 
-Implemented and tested in Xeo 0.2.0, an experimental single-file Linux x86-64 native console language. For the later finite struct extension and aggregate native calling convention, see [structs.md](structs.md). The [0.1 bootstrap reference](bootstrap.md) documents the prior baseline. This document specifies the changes; unmentioned baseline grammar, CLI capabilities, and fail-closed seccomp profile remain unchanged. No formal proof, full ownership model or production readiness is implied.
+Implemented and tested in Xeo 0.2.0, an experimental single-file Linux x86-64 native console language. For the later finite struct extension and aggregate native calling convention, see [structs.md](structs.md); for algebraic enums and exhaustive match, see [enums-match.md](enums-match.md). The [0.1 bootstrap reference](bootstrap.md) documents the prior baseline. This document specifies the changes; unmentioned baseline grammar, CLI capabilities, and fail-closed seccomp profile remain unchanged. No formal proof, full ownership model or production readiness is implied.
 
 ## Implemented grammar delta
 

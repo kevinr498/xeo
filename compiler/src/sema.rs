@@ -13,6 +13,27 @@ struct Layout {
     words: usize,
     depth: usize,
     fields: Vec<FieldLayout>,
+    // None for structs; Some for an enum with declaration-order tags.
+    variants: Option<Vec<VariantLayout>>,
+}
+#[derive(Debug, Clone)]
+struct VariantLayout {
+    name: String,
+    tag: usize,
+    fields: Vec<FieldLayout>,
+}
+#[derive(Clone, Copy)]
+enum Decl<'a> {
+    Struct(&'a ast::StructDecl),
+    Enum(&'a ast::EnumDecl),
+}
+impl Decl<'_> {
+    fn span(self) -> ast::Span {
+        match self {
+            Self::Struct(d) => d.span.clone(),
+            Self::Enum(d) => d.span.clone(),
+        }
+    }
 }
 #[derive(Debug, Clone)]
 struct FieldLayout {
@@ -51,25 +72,33 @@ fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Re
         });
     }
     if let Some(layout) = layouts.get(&ty.name) {
-        return Ok(Type::Struct {
-            name: ty.name.clone(),
-            words: layout.words,
+        return Ok(if layout.variants.is_some() {
+            Type::Enum {
+                name: ty.name.clone(),
+                words: layout.words,
+            }
+        } else {
+            Type::Struct {
+                name: ty.name.clone(),
+                words: layout.words,
+            }
         });
     }
     Err(Diagnostic::new(
         "TYPE-001",
         format!(
-            "unknown or unsupported type '{}' (use a primitive, distinct type, or struct)",
+            "unknown or unsupported type '{}' (use a primitive, distinct type, struct, or enum)",
             ty.name
         ),
         ty.span.clone(),
     ))
 }
-/// Build finite declaration-ordered flattened layouts; no pointer
-/// indirection, recursive value representation, Unit fields or padding.
+/// Build finite declaration-ordered flattened layouts. The single
+/// dependency graph includes struct fields AND every enum variant payload,
+/// regardless of whether a variant is constructed in reachable code.
 fn resolve_layout(
     name: &str,
-    decls: &BTreeMap<String, &ast::StructDecl>,
+    decls: &BTreeMap<String, Decl<'_>>,
     nominals: &Nominals,
     layouts: &mut Layouts,
     visiting: &mut BTreeSet<String>,
@@ -78,30 +107,104 @@ fn resolve_layout(
     if layouts.contains_key(name) {
         return Ok(());
     }
-    let d = decls.get(name).expect("known declaration");
+    let d = *decls.get(name).expect("known declaration");
     if depth > 64 || !visiting.insert(name.to_owned()) {
         return Err(Diagnostic::new(
             "TYPE-011",
-            format!("cyclic or too deeply nested struct layout '{name}' (maximum nesting 64)"),
-            d.span.clone(),
+            format!("cyclic or too deeply nested aggregate layout '{name}' (maximum nesting 64)"),
+            d.span(),
         ));
     }
-    if d.fields.is_empty() {
-        return Err(Diagnostic::new(
-            "TYPE-011",
-            "struct must contain at least one field",
-            d.span.clone(),
-        ));
-    }
+    let layout = match d {
+        Decl::Struct(d) => {
+            if d.fields.is_empty() {
+                return Err(Diagnostic::new(
+                    "TYPE-011",
+                    "struct must contain at least one field",
+                    d.span.clone(),
+                ));
+            }
+            let (words, layout_depth, fields) = resolve_fields(
+                name, &d.fields, 0, decls, nominals, layouts, visiting, depth,
+            )?;
+            Layout {
+                words,
+                depth: layout_depth,
+                fields,
+                variants: None,
+            }
+        }
+        Decl::Enum(d) => {
+            if d.variants.is_empty() || d.variants.len() > 64 {
+                return Err(Diagnostic::new(
+                    "TYPE-014",
+                    "enum requires one to 64 variants",
+                    d.span.clone(),
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            let mut variants = Vec::new();
+            let mut words = 1usize;
+            let mut max_depth = 1usize;
+            for (tag, variant) in d.variants.iter().enumerate() {
+                if variant.name == "_" || !seen.insert(variant.name.clone()) {
+                    return Err(Diagnostic::new(
+                        "TYPE-014",
+                        format!("duplicate or reserved variant '{name}.{}'", variant.name),
+                        variant.span.clone(),
+                    ));
+                }
+                let (w, d, fields) = resolve_fields(
+                    &format!("{name}.{}", variant.name),
+                    &variant.fields,
+                    1,
+                    decls,
+                    nominals,
+                    layouts,
+                    visiting,
+                    depth,
+                )?;
+                words = words.max(w);
+                max_depth = max_depth.max(d);
+                variants.push(VariantLayout {
+                    name: variant.name.clone(),
+                    tag,
+                    fields,
+                });
+            }
+            Layout {
+                words,
+                depth: max_depth,
+                fields: vec![],
+                variants: Some(variants),
+            }
+        }
+    };
+    visiting.remove(name);
+    layouts.insert(name.to_owned(), layout);
+    Ok(())
+}
+/// 'start' is zero for a struct and one for an enum payload (the tag is
+/// word zero). Payload offsets are relative to the whole tagged value.
+fn resolve_fields(
+    name: &str,
+    source: &[ast::FieldDecl],
+    start: usize,
+    decls: &BTreeMap<String, Decl<'_>>,
+    nominals: &Nominals,
+    layouts: &mut Layouts,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<(usize, usize, Vec<FieldLayout>)> {
     let mut names = BTreeSet::new();
-    let mut words = 0usize;
+    let mut words = start;
     let mut fields = Vec::new();
     let mut layout_depth = 1usize;
-    for field in &d.fields {
+    for field in source {
         if !names.insert(field.name.clone()) {
             return Err(Diagnostic::new(
                 "TYPE-011",
-                format!("duplicate field '{}' in struct '{name}'", field.name),
+                format!("duplicate field '{}' in aggregate '{name}'", field.name),
                 field.span.clone(),
             ));
         }
@@ -114,15 +217,12 @@ fn resolve_layout(
                 visiting,
                 depth + 1,
             )?;
-            let child_depth = layouts
-                .get(&field.ty.name)
-                .expect("resolved child layout")
-                .depth;
-            layout_depth = layout_depth.max(child_depth + 1);
+            let child = layouts.get(&field.ty.name).expect("resolved child").depth;
+            layout_depth = layout_depth.max(child + 1);
             if layout_depth > 64 {
                 return Err(Diagnostic::new(
                     "TYPE-011",
-                    "struct nesting exceeds 64 declarations",
+                    "aggregate nesting exceeds 64 declarations",
                     field.span.clone(),
                 ));
             }
@@ -131,7 +231,7 @@ fn resolve_layout(
         if ty == Type::Unit {
             return Err(Diagnostic::new(
                 "TYPE-011",
-                "struct fields cannot have Unit type",
+                "aggregate fields cannot have Unit type (unit variants have no fields)",
                 field.span.clone(),
             ));
         }
@@ -140,7 +240,9 @@ fn resolve_layout(
         if words > 8 {
             return Err(Diagnostic::new(
                 "TYPE-011",
-                format!("struct '{name}' exceeds eight flattened 64-bit slots"),
+                format!(
+                    "aggregate '{name}' exceeds eight flattened 64-bit slots including enum tag"
+                ),
                 field.span.clone(),
             ));
         }
@@ -150,16 +252,7 @@ fn resolve_layout(
             offset,
         });
     }
-    visiting.remove(name);
-    layouts.insert(
-        name.to_owned(),
-        Layout {
-            words,
-            depth: layout_depth,
-            fields,
-        },
-    );
-    Ok(())
+    Ok((words, layout_depth, fields))
 }
 pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     let mut nominals = Nominals::new();
@@ -187,11 +280,25 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         if builtin(&d.name)
             || d.name == "main"
             || nominals.contains_key(&d.name)
-            || decls.insert(d.name.clone(), d).is_some()
+            || decls.insert(d.name.clone(), Decl::Struct(d)).is_some()
         {
             return Err(Diagnostic::new(
                 "NAME-006",
                 format!("duplicate or reserved struct name '{}'", d.name),
+                d.span.clone(),
+            ));
+        }
+    }
+    for d in &p.enums {
+        // The console qualifier is reserved for std.io, never shadowed by a variant.
+        if builtin(&d.name)
+            || matches!(d.name.as_str(), "main" | "io")
+            || nominals.contains_key(&d.name)
+            || decls.insert(d.name.clone(), Decl::Enum(d)).is_some()
+        {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("duplicate or reserved enum name '{}'", d.name),
                 d.span.clone(),
             ));
         }
@@ -240,7 +347,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         }
         let ret = resolve_type(&f.result, &nominals, &layouts)?;
         if ret.aggregate() && args.len() > 5 {
-            return Err(Diagnostic::new("TYPE-003","struct-returning functions support at most five explicit parameters (hidden result register)",f.span.clone()));
+            return Err(Diagnostic::new("TYPE-003","aggregate-returning functions support at most five explicit parameters (hidden result register)",f.span.clone()));
         }
         let signature = Signature { index, args, ret };
         if signatures.insert(f.name.clone(), signature).is_some() {
@@ -497,6 +604,95 @@ impl Checker<'_> {
                 let (b, _) = self.block(body, true)?;
                 (I::While(c, b), false)
             }
+            S::Match { value, arms } => {
+                let v = self.expr(value)?;
+                let Type::Enum { name, .. } = &v.ty else {
+                    return Err(Diagnostic::new(
+                        "TYPE-015",
+                        format!("match requires an enum, received {}", v.ty),
+                        value.span.clone(),
+                    ));
+                };
+                let variants = self
+                    .layouts
+                    .get(name)
+                    .and_then(|l| l.variants.clone())
+                    .expect("resolved enum");
+                let mut seen = BTreeSet::new();
+                let mut bodies = Vec::new();
+                let mut terminal = true;
+                for arm in arms {
+                    if let Some(qualifier) = &arm.qualifier {
+                        if qualifier != name {
+                            return Err(Diagnostic::new(
+                                "TYPE-015",
+                                format!(
+                                    "foreign enum pattern '{qualifier}.{}' while matching {name}",
+                                    arm.variant
+                                ),
+                                arm.span.clone(),
+                            ));
+                        }
+                    }
+                    let variant=variants.iter().find(|t|t.name==arm.variant).ok_or_else(||Diagnostic::new("TYPE-015",format!("unknown variant '{name}.{}'; match requires explicit exhaustive variants",arm.variant),arm.span.clone()))?;
+                    if !seen.insert(variant.tag) {
+                        return Err(Diagnostic::new(
+                            "TYPE-015",
+                            format!("duplicate match arm '{name}.{}'", arm.variant),
+                            arm.span.clone(),
+                        ));
+                    }
+                    if arm.bindings.len() != variant.fields.len() {
+                        return Err(Diagnostic::new(
+                            "TYPE-015",
+                            format!(
+                                "pattern '{name}.{}' requires {} payload bindings, got {}",
+                                arm.variant,
+                                variant.fields.len(),
+                                arm.bindings.len()
+                            ),
+                            arm.span.clone(),
+                        ));
+                    }
+                    self.scopes.push(HashMap::new());
+                    let mut binds = Vec::new();
+                    for ((binding, span), field) in arm.bindings.iter().zip(&variant.fields) {
+                        if binding == "_" {
+                            continue;
+                        }
+                        let slot = self.declare(binding, field.ty.clone(), false, span)?;
+                        binds.push(ir::PayloadBind {
+                            slot,
+                            offset: field.offset,
+                            ty: field.ty.clone(),
+                        });
+                    }
+                    let (body, returns) = self.block(&arm.body, false)?;
+                    self.scopes.pop();
+                    terminal &= returns;
+                    bodies.push(ir::MatchArm {
+                        tag: variant.tag,
+                        binds,
+                        body,
+                    });
+                }
+                let missing = variants
+                    .iter()
+                    .filter(|t| !seen.contains(&t.tag))
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    return Err(Diagnostic::new(
+                        "TYPE-015",
+                        format!(
+                            "non-exhaustive match on {name}: missing {}",
+                            missing.join(", ")
+                        ),
+                        s.span.clone(),
+                    ));
+                }
+                (I::Match(v, bodies), terminal)
+            }
         })
     }
     fn int_literal(&self, value: i128, ty: Integer, span: &ast::Span) -> Result<ir::Expr> {
@@ -599,70 +795,61 @@ impl Checker<'_> {
                 (ty, I::Binary(op.clone(), Box::new(lhs), Box::new(rhs)))
             }
             A::Construct(name, fields) => {
-                if name.contains('.') {
-                    return Err(Diagnostic::new(
-                        "SEC-003",
-                        format!("unknown or unsupported external operation '{name}'"),
-                        expr.span.clone(),
-                    ));
-                }
-                let layout = self.layouts.get(name).ok_or_else(|| {
-                    Diagnostic::new(
-                        "TYPE-012",
-                        format!("'{name}' is not a struct constructor"),
-                        expr.span.clone(),
+                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)? {
+                    let fields = self.initialize_fields(
+                        name,
+                        &variant.fields,
+                        fields,
+                        &expr.span,
+                        "TYPE-014",
+                    )?;
+                    (
+                        Type::Enum {
+                            name: enum_name.into(),
+                            words: layout.words,
+                        },
+                        I::EnumConstruct {
+                            tag: variant.tag,
+                            fields,
+                        },
                     )
-                })?;
-                let mut seen = BTreeSet::new();
-                let mut ir_fields = Vec::new();
-                // Keep source order for evaluation; resolved offsets are in
-                // declaration order regardless of constructor field ordering.
-                for field in fields {
-                    if !seen.insert(field.name.clone()) {
+                } else {
+                    if name.contains('.') {
                         return Err(Diagnostic::new(
-                            "TYPE-012",
-                            format!("duplicate initialization of '{name}.{}'", field.name),
-                            field.span.clone(),
+                            "SEC-003",
+                            format!("unknown or unsupported external operation '{name}'"),
+                            expr.span.clone(),
                         ));
                     }
-                    let slot = layout
-                        .fields
-                        .iter()
-                        .find(|f| f.name == field.name)
-                        .ok_or_else(|| {
-                            Diagnostic::new(
-                                "TYPE-012",
-                                format!("unknown field '{name}.{}'", field.name),
-                                field.span.clone(),
-                            )
-                        })?;
-                    let value = self.expr_expected(&field.value, Some(&slot.ty))?;
-                    self.same(&slot.ty, &value.ty, &field.value.span)?;
-                    ir_fields.push((slot.offset, value));
-                }
-                let missing = layout
-                    .fields
-                    .iter()
-                    .filter(|f| !seen.contains(&f.name))
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>();
-                if !missing.is_empty() {
-                    return Err(Diagnostic::new(
+                    let layout = self.layouts.get(name).ok_or_else(|| {
+                        Diagnostic::new(
+                            "TYPE-012",
+                            format!("'{name}' is not a struct constructor"),
+                            expr.span.clone(),
+                        )
+                    })?;
+                    if layout.variants.is_some() {
+                        return Err(Diagnostic::new(
+                            "TYPE-014",
+                            format!("enum '{name}' requires qualified variant constructor"),
+                            expr.span.clone(),
+                        ));
+                    }
+                    let fields = self.initialize_fields(
+                        name,
+                        &layout.fields,
+                        fields,
+                        &expr.span,
                         "TYPE-012",
-                        format!(
-                            "missing fields in '{name}' constructor: {}",
-                            missing.join(", ")
-                        ),
-                        expr.span.clone(),
-                    ));
+                    )?;
+                    (
+                        Type::Struct {
+                            name: name.clone(),
+                            words: layout.words,
+                        },
+                        I::Construct(fields),
+                    )
                 }
-                (
-                    Type::Struct {
-                        name: name.clone(),
-                        words: layout.words,
-                    },
-                    I::Construct(ir_fields),
-                )
             }
             A::Field(base, field, span) => {
                 let v = self.expr(base)?;
@@ -688,12 +875,34 @@ impl Checker<'_> {
                 (field.ty.clone(), I::Field(Box::new(v), field.offset))
             }
             A::Call(name, args) => {
-                if self.layouts.contains_key(name) {
-                    return Err(Diagnostic::new(
-                        "TYPE-012",
-                        format!("struct '{name}' requires named field initialization"),
-                        expr.span.clone(),
-                    ));
+                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)? {
+                    if !variant.fields.is_empty() || !args.is_empty() {
+                        return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));
+                    }
+                    return Ok(ir::Expr {
+                        ty: Type::Enum {
+                            name: enum_name.into(),
+                            words: layout.words,
+                        },
+                        kind: I::EnumConstruct {
+                            tag: variant.tag,
+                            fields: vec![],
+                        },
+                    });
+                }
+                if let Some(layout) = self.layouts.get(name) {
+                    let (code, msg) = if layout.variants.is_some() {
+                        (
+                            "TYPE-014",
+                            format!("enum '{name}' requires qualified variant constructor"),
+                        )
+                    } else {
+                        (
+                            "TYPE-012",
+                            format!("struct '{name}' requires named field initialization"),
+                        )
+                    };
+                    return Err(Diagnostic::new(code, msg, expr.span.clone()));
                 }
                 if name == "io.println" {
                     if !self.stdout {
@@ -706,7 +915,7 @@ impl Checker<'_> {
                     let arg = self.one_arg(name, args, &expr.span)?;
                     let arg = self.expr(arg)?;
                     if !matches!(arg.ty, Type::Primitive(_)) {
-                        return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole struct, or a distinct value; select a scalar field or explicitly unwrap a distinct value",expr.span.clone()));
+                        return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
                     }
                     (Type::Unit, I::Print(Box::new(arg)))
                 } else if name == "unwrap" {
@@ -792,6 +1001,79 @@ impl Checker<'_> {
             }
         };
         Ok(ir::Expr { ty, kind })
+    }
+    fn enum_variant<'b>(
+        &'b self,
+        full: &'b str,
+        span: &ast::Span,
+    ) -> Result<Option<(&'b str, &'b Layout, &'b VariantLayout)>> {
+        let Some((name, variant)) = full.split_once('.') else {
+            return Ok(None);
+        };
+        let Some(layout) = self.layouts.get(name) else {
+            return Ok(None);
+        };
+        let Some(variants) = layout.variants.as_ref() else {
+            return Ok(None);
+        };
+        let v = variants.iter().find(|v| v.name == variant).ok_or_else(|| {
+            Diagnostic::new(
+                "TYPE-014",
+                format!("unknown variant '{full}'"),
+                span.clone(),
+            )
+        })?;
+        Ok(Some((name, layout, v)))
+    }
+    /// Preserve source evaluation order; offsets follow declaration order.
+    fn initialize_fields(
+        &self,
+        name: &str,
+        layout: &[FieldLayout],
+        fields: &[ast::FieldInit],
+        span: &ast::Span,
+        code: &'static str,
+    ) -> Result<Vec<(usize, ir::Expr)>> {
+        let mut seen = BTreeSet::new();
+        let mut ir_fields = Vec::new();
+        for field in fields {
+            if !seen.insert(field.name.clone()) {
+                return Err(Diagnostic::new(
+                    code,
+                    format!("duplicate initialization of '{name}.{}'", field.name),
+                    field.span.clone(),
+                ));
+            }
+            let slot = layout
+                .iter()
+                .find(|f| f.name == field.name)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        code,
+                        format!("unknown field '{name}.{}'", field.name),
+                        field.span.clone(),
+                    )
+                })?;
+            let value = self.expr_expected(&field.value, Some(&slot.ty))?;
+            self.same(&slot.ty, &value.ty, &field.value.span)?;
+            ir_fields.push((slot.offset, value));
+        }
+        let missing = layout
+            .iter()
+            .filter(|f| !seen.contains(&f.name))
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(Diagnostic::new(
+                code,
+                format!(
+                    "missing fields in '{name}' constructor: {}",
+                    missing.join(", ")
+                ),
+                span.clone(),
+            ));
+        }
+        Ok(ir_fields)
     }
     fn one_arg<'a>(
         &self,

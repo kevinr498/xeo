@@ -1,6 +1,6 @@
 # Phase 0.3 — statically typed structures
 
-Implemented and tested in Xeo 0.3.0, the experimental single-file Linux x86-64 compiler. This increment builds on the [0.1 native console baseline](bootstrap.md) and [0.2 checked numeric/nominal types](numeric-nominal.md). It adds a finite, value-only aggregate subset. Unmentioned baseline grammar, CLI and fail-closed seccomp profile remain unchanged. No full ownership/borrow model, heap safety proof, formal verification or production ABI claim.
+Implemented and tested in Xeo 0.3.0, the experimental single-file Linux x86-64 compiler. The later [0.4 enum and match extension](enums-match.md) expands this finite aggregate subset. This increment builds on the [0.1 native console baseline](bootstrap.md) and [0.2 checked numeric/nominal types](numeric-nominal.md). It adds a finite, value-only aggregate subset. Unmentioned baseline grammar, CLI and fail-closed seccomp profile remain unchanged. No full ownership/borrow model, heap safety proof, formal verification or production ABI claim.
 
 ## Implemented declaration, construction and access grammar
 

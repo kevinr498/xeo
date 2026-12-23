@@ -30,6 +30,26 @@ pub struct FieldInit {
     pub value: Expr,
     pub span: Span,
 }
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct VariantDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub qualifier: Option<String>,
+    pub variant: String,
+    pub bindings: Vec<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bin {
     Add,
@@ -97,6 +117,10 @@ pub enum StmtKind {
         condition: Expr,
         body: Vec<Stmt>,
     },
+    Match {
+        value: Expr,
+        arms: Vec<MatchArm>,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct Param {
@@ -117,5 +141,6 @@ pub struct Program {
     pub stdout: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub functions: Vec<Function>,
 }

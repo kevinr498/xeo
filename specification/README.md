@@ -1,8 +1,8 @@
-# Xeo language specification — draft 0.3
+# Xeo language specification — draft 0.4
 
 **Secure by design. Correct by construction.**
 
-Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
+Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3 and [enums-match.md](enums-match.md) for 0.4. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
 
 Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project declaration: `xeo.toml`; locked package graph: `xeo.lock`. Compiler initially written in Rust, independently parses Xeo, checks its own types and emits a typed IR and native machine instructions. Assembly used as a machine-code backend is not source-to-source translation into another general-purpose language. Proposed licence: Apache-2.0. Eventual self-hosting is a separate milestone.
 
@@ -11,6 +11,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.1 bootstrap baseline](bootstrap.md)
 - [Implemented 0.2 checked integer widths and distinct nominal types](numeric-nominal.md)
 - [Implemented 0.3 finite typed value structures](structs.md)
+- [Implemented 0.4 algebraic enums and exhaustive match statements](enums-match.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)
