@@ -120,3 +120,90 @@ fn nominal_types_and_widths_are_static() {
         match check(s){Ok(_)=>panic!("unexpected acceptance: {s}"),Err(e)=>assert_eq!(e.code,code,"{s}\n{}",e.render("test",s))}
     }
 }
+
+#[test]
+fn structs_are_checked_as_finite_nominal_values() {
+    for s in [
+        "struct P{x:Int y:Bool} fn main(){let p=P(y:true,x:1) let x=p.x}",
+        "struct Outer{a:Inner,b:UInt8} struct Inner{x:String} fn main(){var o=Outer(a:Inner(x:\"a\"),b:255) let a=o.a o=Outer(a:Inner(x:\"z\"),b:0) let x=a.x}",
+        "fn make()->P{return P(x:1)} struct P{x:UInt8} fn main(){let x=make().x}",
+        "type Id=distinct Int struct P{id:Id} fn accept(x:P)->P{return x} fn main(){let v=accept(P(id:Id(1))) let id=unwrap(v.id)}",
+        "struct Full{a:Int,b:Int,c:Int,d:Int,e:Int,f:Int,g:Int,h:Int} fn main(){let v=Full(a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8)}",
+        "struct P{x:Int} fn f(a:P,b:P,c:P,d:P,e:P)->P{return a} fn main(){let p=P(x:1) let q=f(p,p,p,p,p)}"
+    ] {check(s).unwrap_or_else(|e|panic!("{s}: {}",e.render("test",s)));}
+    for (code,s) in [
+        ("TYPE-012","struct P{x:Int y:Int} fn main(){let p=P(x:1)}"),
+        ("TYPE-012","struct P{x:Int} fn main(){let p=P(x:1,x:2)}"),
+        ("TYPE-012","struct P{x:Int} fn main(){let p=P(y:1)}"),
+        ("TYPE-004","struct P{x:Int} fn main(){let p=P(x:true)}"),
+        ("TYPE-002","struct P{x:UInt8} fn main(){let p=P(x:256)}"),
+        ("TYPE-004","type Id=distinct Int struct P{x:Id} fn main(){let p=P(x:1)}"),
+        ("TYPE-012","struct P{x:Int} fn main(){let p=P(1)}"),
+        ("TYPE-012","struct P{x:Int} fn main(){let p=P()}"),
+        ("TYPE-012","fn f(x:Int){} fn main(){f(x:1)}"),
+        ("TYPE-013","struct P{x:Int} fn main(){let p=P(x:1) let x=p.y}"),
+        ("TYPE-013","fn main(){let x=1 let a=x.field}"),
+        ("TYPE-004","struct A{x:Int} struct B{x:Int} fn f(a:A){} fn main(){f(B(x:1))}"),
+        ("TYPE-004","struct A{x:Int} struct B{x:Int} fn main(){var a=A(x:1) a=B(x:1)}"),
+        ("TYPE-004","struct A{x:Int} struct B{x:Int} fn f()->A{return B(x:1)} fn main(){}"),
+        ("TYPE-009","struct P{x:Int} fn main(){let eq=P(x:1)==P(x:1)}"),
+        ("TYPE-003","import std.io struct P{x:Int} fn main(){io.println(P(x:1))}"),
+        ("TYPE-010","struct P{x:Int} fn main(){let n=Int(P(x:1))}"),
+        ("TYPE-010","struct P{x:Int} fn main(){let n=unwrap(P(x:1))}"),
+        ("TYPE-011","struct P{} fn main(){}"),
+        ("TYPE-011","struct P{x:Unit} fn main(){}"),
+        ("TYPE-011","struct P{x:Int x:Int} fn main(){}"),
+        ("TYPE-011","struct P{x:P} fn main(){}"),
+        ("TYPE-011","struct A{x:B} struct B{x:A} fn main(){}"),
+        ("TYPE-011","struct P{a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int i:Int} fn main(){}"),
+        ("TYPE-011","struct P{a:Int b:Int c:Int d:Int e:Int} struct Big{x:P y:P} fn main(){}"),
+        ("TYPE-001","struct P{x:Missing} fn main(){}"),
+        ("NAME-006","struct P{x:Int} struct P{y:Int} fn main(){}"),
+        ("NAME-006","struct Int{x:Int} fn main(){}"),
+        ("NAME-006","type P=distinct Int struct P{x:Int} fn main(){}"),
+        ("NAME-006","struct P{x:Int} fn P(){} fn main(){}"),
+        ("PAR-003","struct P{x:Int} fn main(){var p=P(x:1) p.x=2}"),
+        ("TYPE-005","struct P{x:Int} fn main(){let p=P(x:1) p=P(x:2)}"),
+        ("TYPE-003","struct P{x:Int} fn f(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int)->P{return P(x:1)} fn main(){}"),
+        ("LEX-001","struct P{x:&Int} fn main(){}"),
+    ] {
+        match check(s){Ok(_)=>panic!("unexpected acceptance: {s}"),Err(e)=>assert_eq!(e.code,code,"{s}\n{}",e.render("test",s))}
+    }
+}
+
+#[test]
+fn aggregate_nesting_budget_is_order_independent() {
+    for reverse in [false, true] {
+        let mut source = String::from("fn main(){}\n");
+        // Sorted declaration names may resolve leaf-first or root-first.
+        let name = |n: usize| {
+            if reverse {
+                format!("A{:03}", 64 - n)
+            } else {
+                format!("A{n:03}")
+            }
+        };
+        source.push_str(&format!("struct {}{{v:Int}}\n", name(0)));
+        for i in 1..65 {
+            source.push_str(&format!("struct {}{{v:{}}}\n", name(i), name(i - 1)))
+        }
+        assert_eq!(check(&source).unwrap_err().code, "TYPE-011");
+    }
+}
+#[test]
+fn aggregate_frame_budget_counts_locals_and_temporaries() {
+    let prefix="struct Full{a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int} fn make()->Full{return Full(a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8)} fn main(){";
+    let source = |count: usize| {
+        let mut s = prefix.to_owned();
+        for i in 0..count {
+            s.push_str(&format!("let v{i}=make()\n"))
+        }
+        s.push('}');
+        s
+    };
+    let ok = check(&source(256)).unwrap();
+    let main = &ok.functions[ok.main];
+    assert_eq!(main.locals, 2048);
+    assert_eq!(main.scratch, 2048);
+    assert_eq!(check(&source(257)).unwrap_err().code, "TYPE-007");
+}

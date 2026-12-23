@@ -89,6 +89,7 @@ pub enum Type {
     Unit,
     Primitive(Primitive),
     Nominal { name: String, repr: Primitive },
+    Struct { name: String, words: usize },
 }
 impl Type {
     pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
@@ -101,11 +102,21 @@ impl Type {
             None
         }
     }
+    pub fn words(&self) -> usize {
+        match self {
+            Self::Unit => 0,
+            Self::Struct { words, .. } => *words,
+            _ => 1,
+        }
+    }
+    pub fn aggregate(&self) -> bool {
+        matches!(self, Self::Struct { .. })
+    }
     pub fn comparable(&self) -> bool {
         match self {
             Self::Primitive(p) => p.comparable(),
             Self::Nominal { repr, .. } => repr.comparable(),
-            Self::Unit => false,
+            Self::Unit | Self::Struct { .. } => false,
         }
     }
 }
@@ -114,7 +125,7 @@ impl std::fmt::Display for Type {
         match self {
             Self::Unit => write!(f, "Unit"),
             Self::Primitive(p) => write!(f, "{p}"),
-            Self::Nominal { name, .. } => write!(f, "{name}"),
+            Self::Nominal { name, .. } | Self::Struct { name, .. } => write!(f, "{name}"),
         }
     }
 }

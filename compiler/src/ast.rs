@@ -12,6 +12,24 @@ pub struct DistinctDecl {
     pub base: TypeRef,
     pub span: Span,
 }
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct FieldInit {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bin {
     Add,
@@ -45,6 +63,8 @@ pub enum ExprKind {
     String(String),
     Name(String),
     Call(String, Vec<Expr>),
+    Construct(String, Vec<FieldInit>),
+    Field(Box<Expr>, String, Span),
     Binary(Bin, Box<Expr>, Box<Expr>),
     Unary(Unary, Box<Expr>),
 }
@@ -96,5 +116,6 @@ pub struct Function {
 pub struct Program {
     pub stdout: bool,
     pub distinct: Vec<DistinctDecl>,
+    pub structs: Vec<StructDecl>,
     pub functions: Vec<Function>,
 }

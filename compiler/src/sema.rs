@@ -4,9 +4,23 @@ use crate::{
     ir,
     types::{Integer, Primitive, Type},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Nominals = BTreeMap<String, Primitive>;
+type Layouts = BTreeMap<String, Layout>;
+#[derive(Debug, Clone)]
+struct Layout {
+    words: usize,
+    depth: usize,
+    fields: Vec<FieldLayout>,
+}
+#[derive(Debug, Clone)]
+struct FieldLayout {
+    name: String,
+    ty: Type,
+    offset: usize,
+}
+
 #[derive(Clone)]
 struct Signature {
     index: usize,
@@ -23,7 +37,7 @@ struct Local {
 fn builtin(name: &str) -> bool {
     Primitive::from_name(name).is_some() || matches!(name, "Unit" | "unwrap" | "any" | "Any")
 }
-fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals) -> Result<Type> {
+fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
     if ty.name == "Unit" {
         return Ok(Type::Unit);
     }
@@ -36,14 +50,116 @@ fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals) -> Result<Type> {
             repr: *repr,
         });
     }
+    if let Some(layout) = layouts.get(&ty.name) {
+        return Ok(Type::Struct {
+            name: ty.name.clone(),
+            words: layout.words,
+        });
+    }
     Err(Diagnostic::new(
         "TYPE-001",
         format!(
-            "unknown or unsupported type '{}' (use a primitive or a declared distinct type)",
+            "unknown or unsupported type '{}' (use a primitive, distinct type, or struct)",
             ty.name
         ),
         ty.span.clone(),
     ))
+}
+/// Build finite declaration-ordered flattened layouts; no pointer
+/// indirection, recursive value representation, Unit fields or padding.
+fn resolve_layout(
+    name: &str,
+    decls: &BTreeMap<String, &ast::StructDecl>,
+    nominals: &Nominals,
+    layouts: &mut Layouts,
+    visiting: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<()> {
+    if layouts.contains_key(name) {
+        return Ok(());
+    }
+    let d = decls.get(name).expect("known declaration");
+    if depth > 64 || !visiting.insert(name.to_owned()) {
+        return Err(Diagnostic::new(
+            "TYPE-011",
+            format!("cyclic or too deeply nested struct layout '{name}' (maximum nesting 64)"),
+            d.span.clone(),
+        ));
+    }
+    if d.fields.is_empty() {
+        return Err(Diagnostic::new(
+            "TYPE-011",
+            "struct must contain at least one field",
+            d.span.clone(),
+        ));
+    }
+    let mut names = BTreeSet::new();
+    let mut words = 0usize;
+    let mut fields = Vec::new();
+    let mut layout_depth = 1usize;
+    for field in &d.fields {
+        if !names.insert(field.name.clone()) {
+            return Err(Diagnostic::new(
+                "TYPE-011",
+                format!("duplicate field '{}' in struct '{name}'", field.name),
+                field.span.clone(),
+            ));
+        }
+        if decls.contains_key(&field.ty.name) {
+            resolve_layout(
+                &field.ty.name,
+                decls,
+                nominals,
+                layouts,
+                visiting,
+                depth + 1,
+            )?;
+            let child_depth = layouts
+                .get(&field.ty.name)
+                .expect("resolved child layout")
+                .depth;
+            layout_depth = layout_depth.max(child_depth + 1);
+            if layout_depth > 64 {
+                return Err(Diagnostic::new(
+                    "TYPE-011",
+                    "struct nesting exceeds 64 declarations",
+                    field.span.clone(),
+                ));
+            }
+        }
+        let ty = resolve_type(&field.ty, nominals, layouts)?;
+        if ty == Type::Unit {
+            return Err(Diagnostic::new(
+                "TYPE-011",
+                "struct fields cannot have Unit type",
+                field.span.clone(),
+            ));
+        }
+        let offset = words;
+        words += ty.words();
+        if words > 8 {
+            return Err(Diagnostic::new(
+                "TYPE-011",
+                format!("struct '{name}' exceeds eight flattened 64-bit slots"),
+                field.span.clone(),
+            ));
+        }
+        fields.push(FieldLayout {
+            name: field.name.clone(),
+            ty,
+            offset,
+        });
+    }
+    visiting.remove(name);
+    layouts.insert(
+        name.to_owned(),
+        Layout {
+            words,
+            depth: layout_depth,
+            fields,
+        },
+    );
+    Ok(())
 }
 pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     let mut nominals = Nominals::new();
@@ -66,6 +182,31 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             ));
         }
     }
+    let mut decls = BTreeMap::new();
+    for d in &p.structs {
+        if builtin(&d.name)
+            || d.name == "main"
+            || nominals.contains_key(&d.name)
+            || decls.insert(d.name.clone(), d).is_some()
+        {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("duplicate or reserved struct name '{}'", d.name),
+                d.span.clone(),
+            ));
+        }
+    }
+    let mut layouts = Layouts::new();
+    for name in decls.keys() {
+        resolve_layout(
+            name,
+            &decls,
+            &nominals,
+            &mut layouts,
+            &mut BTreeSet::new(),
+            1,
+        )?;
+    }
     let mut signatures = BTreeMap::new();
     for (index, f) in p.functions.iter().enumerate() {
         if f.args.len() > 6 {
@@ -75,7 +216,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                 f.span.clone(),
             ));
         }
-        if builtin(&f.name) || nominals.contains_key(&f.name) {
+        if builtin(&f.name) || nominals.contains_key(&f.name) || layouts.contains_key(&f.name) {
             return Err(Diagnostic::new(
                 "NAME-006",
                 format!(
@@ -88,7 +229,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         let args: Vec<_> = f
             .args
             .iter()
-            .map(|x| resolve_type(&x.ty, &nominals))
+            .map(|x| resolve_type(&x.ty, &nominals, &layouts))
             .collect::<Result<_>>()?;
         if args.contains(&Type::Unit) {
             return Err(Diagnostic::new(
@@ -97,11 +238,11 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                 f.span.clone(),
             ));
         }
-        let signature = Signature {
-            index,
-            args,
-            ret: resolve_type(&f.result, &nominals)?,
-        };
+        let ret = resolve_type(&f.result, &nominals, &layouts)?;
+        if ret.aggregate() && args.len() > 5 {
+            return Err(Diagnostic::new("TYPE-003","struct-returning functions support at most five explicit parameters (hidden result register)",f.span.clone()));
+        }
+        let signature = Signature { index, args, ret };
         if signatures.insert(f.name.clone(), signature).is_some() {
             return Err(Diagnostic::new(
                 "NAME-002",
@@ -131,6 +272,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         let mut checker = Checker {
             signatures: &signatures,
             nominals: &nominals,
+            layouts: &layouts,
             stdout: p.stdout,
             scopes: vec![HashMap::new()],
             slots: 0,
@@ -150,11 +292,16 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                 f.span.clone(),
             ));
         }
+        let scratch = ir::scratch_words(&body);
+        if checker.slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
+            return Err(Diagnostic::new("TYPE-007","function frame exceeds 4096 qwords including aggregate temporaries and hidden return pointer",f.span.clone()));
+        }
         functions.push(ir::Function {
             name: f.name.clone(),
             args: sig.args.clone(),
             result: sig.ret.clone(),
             locals: checker.slots,
+            scratch,
             body,
         });
     }
@@ -167,6 +314,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
 struct Checker<'a> {
     signatures: &'a BTreeMap<String, Signature>,
     nominals: &'a Nominals,
+    layouts: &'a Layouts,
     stdout: bool,
     scopes: Vec<HashMap<String, Local>>,
     slots: usize,
@@ -189,15 +337,15 @@ impl Checker<'_> {
                 span.clone(),
             ));
         }
-        if self.slots >= 4096 {
+        if self.slots + ty.words() > 4096 {
             return Err(Diagnostic::new(
                 "TYPE-007",
-                "too many local slots in one function (limit 4096)",
+                "too many local qwords in one function (limit 4096)",
                 span.clone(),
             ));
         }
         let slot = self.slots;
-        self.slots += 1;
+        self.slots += ty.words();
         scope.insert(name.to_owned(), Local { slot, ty, mutable });
         Ok(slot)
     }
@@ -272,7 +420,7 @@ impl Checker<'_> {
             } => {
                 let annotation = annotation
                     .as_ref()
-                    .map(|t| resolve_type(t, self.nominals))
+                    .map(|t| resolve_type(t, self.nominals, self.layouts))
                     .transpose()?;
                 let value = self.expr_expected(init, annotation.as_ref())?;
                 if let Some(ty) = &annotation {
@@ -450,7 +598,103 @@ impl Checker<'_> {
                 };
                 (ty, I::Binary(op.clone(), Box::new(lhs), Box::new(rhs)))
             }
+            A::Construct(name, fields) => {
+                if name.contains('.') {
+                    return Err(Diagnostic::new(
+                        "SEC-003",
+                        format!("unknown or unsupported external operation '{name}'"),
+                        expr.span.clone(),
+                    ));
+                }
+                let layout = self.layouts.get(name).ok_or_else(|| {
+                    Diagnostic::new(
+                        "TYPE-012",
+                        format!("'{name}' is not a struct constructor"),
+                        expr.span.clone(),
+                    )
+                })?;
+                let mut seen = BTreeSet::new();
+                let mut ir_fields = Vec::new();
+                // Keep source order for evaluation; resolved offsets are in
+                // declaration order regardless of constructor field ordering.
+                for field in fields {
+                    if !seen.insert(field.name.clone()) {
+                        return Err(Diagnostic::new(
+                            "TYPE-012",
+                            format!("duplicate initialization of '{name}.{}'", field.name),
+                            field.span.clone(),
+                        ));
+                    }
+                    let slot = layout
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field.name)
+                        .ok_or_else(|| {
+                            Diagnostic::new(
+                                "TYPE-012",
+                                format!("unknown field '{name}.{}'", field.name),
+                                field.span.clone(),
+                            )
+                        })?;
+                    let value = self.expr_expected(&field.value, Some(&slot.ty))?;
+                    self.same(&slot.ty, &value.ty, &field.value.span)?;
+                    ir_fields.push((slot.offset, value));
+                }
+                let missing = layout
+                    .fields
+                    .iter()
+                    .filter(|f| !seen.contains(&f.name))
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    return Err(Diagnostic::new(
+                        "TYPE-012",
+                        format!(
+                            "missing fields in '{name}' constructor: {}",
+                            missing.join(", ")
+                        ),
+                        expr.span.clone(),
+                    ));
+                }
+                (
+                    Type::Struct {
+                        name: name.clone(),
+                        words: layout.words,
+                    },
+                    I::Construct(ir_fields),
+                )
+            }
+            A::Field(base, field, span) => {
+                let v = self.expr(base)?;
+                let Type::Struct { name, .. } = &v.ty else {
+                    return Err(Diagnostic::new(
+                        "TYPE-013",
+                        format!("field access requires a struct, received {}", v.ty),
+                        span.clone(),
+                    ));
+                };
+                let layout = self.layouts.get(name).expect("resolved layout");
+                let field = layout
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            "TYPE-013",
+                            format!("unknown field '{name}.{field}'"),
+                            span.clone(),
+                        )
+                    })?;
+                (field.ty.clone(), I::Field(Box::new(v), field.offset))
+            }
             A::Call(name, args) => {
+                if self.layouts.contains_key(name) {
+                    return Err(Diagnostic::new(
+                        "TYPE-012",
+                        format!("struct '{name}' requires named field initialization"),
+                        expr.span.clone(),
+                    ));
+                }
                 if name == "io.println" {
                     if !self.stdout {
                         return Err(Diagnostic::new(
@@ -462,7 +706,7 @@ impl Checker<'_> {
                     let arg = self.one_arg(name, args, &expr.span)?;
                     let arg = self.expr(arg)?;
                     if !matches!(arg.ty, Type::Primitive(_)) {
-                        return Err(Diagnostic::new("TYPE-003","cannot print Unit or a distinct value; explicitly unwrap a distinct value",expr.span.clone()));
+                        return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole struct, or a distinct value; select a scalar field or explicitly unwrap a distinct value",expr.span.clone()));
                     }
                     (Type::Unit, I::Print(Box::new(arg)))
                 } else if name == "unwrap" {

@@ -1,5 +1,7 @@
 # Ownership and memory safety
 
+The implemented 0.3 [struct subset](structs.md) has finite copy-value semantics only. It does not implement the ownership or borrow checking described below.
+
 Target: statically checked affine ownership inspired by Rust, infer lifetimes/regions conservatively to approach Go's ergonomics. A resource has one exclusive owner or explicitly synchronized/shared ownership; copies exist only for types shown to be copyable. Borrow creates a tracked loan on a live place, not an independent owner. Immutable loans prohibit mutation; exclusive mutable loan prohibits overlapping aliases. Move consumes the source and transfers destructor responsibility. Reinitialization after move must be explicit, with no live loans. Destruction occurs exactly once on each valid control-flow path unless resource is explicitly transferred or a fatal process abort makes normal cleanup impossible.
 
 Judgments track path-sensitive initialization and loans. Let `live(p)`, `moved(p)`, and `loan(p, region, kind)`; overlap holds for prefix paths and uncertain alias/index displacement. When overlap cannot be disproved, reject exclusive mutation/borrow. Region inference computes constraints from lexical scope, dataflow, return values, closure captures and task lifetimes; borrowed return values cannot outlive owner. No use-after-move, use-after-free, double free, dangling reference, unchecked pointer offset, uninitialized load, or unchecked bounds access. No ordinary application `unsafe` escape hatch.

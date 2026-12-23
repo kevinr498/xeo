@@ -1,0 +1,22 @@
+import std.io
+
+type CustomerId = distinct UInt64
+struct Address {
+    city: String
+    postalCode: UInt32
+}
+struct Customer {
+    id: CustomerId
+    name: String
+    address: Address
+}
+fn findCustomer(id: CustomerId) -> Customer {
+    return Customer(name: "Ada", id: id, address: Address(city: "Exampleville", postalCode: 12345))
+}
+fn main() {
+    let customer = findCustomer(CustomerId(42))
+    io.println(unwrap(customer.id))
+    io.println(customer.name)
+    io.println(customer.address.city)
+    io.println(customer.address.postalCode)
+}

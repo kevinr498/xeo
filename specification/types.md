@@ -1,6 +1,6 @@
 # Static types and validation
 
-The [0.2 numeric and nominal reference](numeric-nominal.md) specifies implemented integer widths, explicit conversions and primitive-backed distinct types. Most additional types below remain target features, including UUID, Decimal, refinement types, generic ADTs and Secret.
+The [0.2 numeric and nominal reference](numeric-nominal.md) specifies implemented integer widths, explicit conversions and primitive-backed distinct types. The [0.3 finite structs reference](structs.md) specifies named field initialization, static identity and by-value copies for bounded nonrecursive aggregates. Most additional types below remain target features, including UUID, Decimal, refinement types, generic ADTs and Secret.
 
 ## Target typing rules
 

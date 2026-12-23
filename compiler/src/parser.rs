@@ -88,6 +88,7 @@ impl Parser {
         }
         let mut functions = Vec::new();
         let mut distinct = Vec::new();
+        let mut structs = Vec::new();
         while !self.at(&T::Eof) {
             if self.eat(&T::Type) {
                 let start = self.tokens[self.i - 1].span.start;
@@ -105,6 +106,31 @@ impl Parser {
                     span: start..end,
                 });
                 self.eat(&T::Semi);
+            } else if self.eat(&T::Struct) {
+                let start = self.tokens[self.i - 1].span.start;
+                let (name, _) = self.name()?;
+                self.expect(&T::LBrace, "'{'")?;
+                let mut fields = Vec::new();
+                while !self.at(&T::RBrace) {
+                    let (name, span) = self.name()?;
+                    self.expect(&T::Colon, "':'")?;
+                    let ty = self.ty()?;
+                    let end = ty.span.end;
+                    fields.push(FieldDecl {
+                        name,
+                        ty,
+                        span: span.start..end,
+                    });
+                    self.eat(&T::Comma);
+                    self.eat(&T::Semi);
+                }
+                let end = self.expect(&T::RBrace, "'}'")?.span.end;
+                structs.push(StructDecl {
+                    name,
+                    fields,
+                    span: start..end,
+                });
+                self.eat(&T::Semi);
             } else {
                 functions.push(self.function()?);
             }
@@ -112,6 +138,7 @@ impl Parser {
         Ok(Program {
             stdout,
             distinct,
+            structs,
             functions,
         })
     }
@@ -335,12 +362,31 @@ impl Parser {
                         pending.push((v, depth + 1));
                     }
                 }
+                ExprKind::Construct(_, fields) => {
+                    for field in fields {
+                        pending.push((&field.value, depth + 1));
+                    }
+                }
+                ExprKind::Field(base, _, _) => pending.push((base, depth + 1)),
                 _ => {}
             }
         }
         Ok(())
     }
     fn prefix(&mut self) -> Result<Expr> {
+        let mut expr = self.primary()?;
+        while self.eat(&T::Dot) {
+            let (name, field_span) = self.name()?;
+            let span = expr.span.start..field_span.end;
+            expr = Expr {
+                kind: ExprKind::Field(Box::new(expr), name, field_span),
+                span,
+            };
+            self.validate_expr_depth(&expr)?;
+        }
+        Ok(expr)
+    }
+    fn primary(&mut self) -> Result<Expr> {
         let token = self.bump();
         let start = token.span.start;
         let end = token.span.end;
@@ -394,27 +440,63 @@ impl Parser {
                 return Ok(expr);
             }
             T::Ident(mut n) => {
-                if self.eat(&T::Dot) {
+                // Preserve existing qualified external-call parsing, including
+                // rejection of unknown external calls. A bare dot is a field.
+                let qualified_call =
+                    matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Dot))
+                        && matches!(
+                            self.tokens.get(self.i + 1).map(|t| &t.kind),
+                            Some(T::Ident(_))
+                        )
+                        && matches!(
+                            self.tokens.get(self.i + 2).map(|t| &t.kind),
+                            Some(T::LParen)
+                        );
+                if qualified_call {
+                    self.bump();
                     let (part, _) = self.name()?;
                     n.push('.');
-                    n.push_str(&part)
+                    n.push_str(&part);
                 }
                 if self.eat(&T::LParen) {
-                    let mut args = Vec::new();
-                    if !self.at(&T::RParen) {
+                    let named =
+                        matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Ident(_)))
+                            && matches!(
+                                self.tokens.get(self.i + 1).map(|t| &t.kind),
+                                Some(T::Colon)
+                            );
+                    let kind = if named {
+                        let mut fields = Vec::new();
                         loop {
-                            args.push(self.expression(0)?);
-                            if !self.eat(&T::Comma) {
-                                break;
-                            }
-                            if self.at(&T::RParen) {
+                            let (name, field_span) = self.name()?;
+                            self.expect(&T::Colon, "':'")?;
+                            let value = self.expression(0)?;
+                            let end = value.span.end;
+                            fields.push(FieldInit {
+                                name,
+                                value,
+                                span: field_span.start..end,
+                            });
+                            if !self.eat(&T::Comma) || self.at(&T::RParen) {
                                 break;
                             }
                         }
-                    }
+                        ExprKind::Construct(n, fields)
+                    } else {
+                        let mut args = Vec::new();
+                        if !self.at(&T::RParen) {
+                            loop {
+                                args.push(self.expression(0)?);
+                                if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                                    break;
+                                }
+                            }
+                        }
+                        ExprKind::Call(n, args)
+                    };
                     let e = self.expect(&T::RParen, "')'")?.span.end;
                     let result = Expr {
-                        kind: ExprKind::Call(n, args),
+                        kind,
                         span: start..e,
                     };
                     self.validate_expr_depth(&result)?;

@@ -395,3 +395,90 @@ fn nominal_values_survive_native_abi_and_contextual_literals() {
     assert!(result.status.success(), "{:?}", result.status);
     assert_eq!(String::from_utf8(result.stdout).unwrap(),"18446744073709551615\ntrue\ntrue\nlabel\ntrue\n255\n11\n255\n-128\n9223372036854775808\n-32768\n4294967295\n18446744073709551615\n");
 }
+
+#[test]
+fn aggregate_native_abi_copies_nested_and_returned_values() {
+    let s = r#"import std.io
+        type Id=distinct UInt64
+        struct Label{value:String}
+        struct Address{city:Label zip:UInt32}
+        struct Customer{id:Id active:Bool address:Address}
+        struct Pair{a:Int b:Int}
+        struct Full{ a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int }
+        fn customer(id:Id)->Customer{
+            return Customer(address:Address(zip:12345,city:Label(value:"Virginia")),active:true,id:id)
+        }
+        fn address(c:Customer)->Address{return c.address}
+        fn pair(a:Int,b:Int)->Pair{return Pair(b:b,a:a)}
+        fn rec(n:Int)->Pair{
+            if n==0{return Pair(a:0,b:1)}
+            let previous=rec(n-1)
+            return Pair(a:previous.a+1,b:previous.b*2)
+        }
+        fn change(p:Pair)->Pair{
+            var local=p
+            local=Pair(a:99,b:100)
+            return local
+        }
+        fn five(a:Pair,b:Int,c:Pair,d:UInt64,e:Pair)->Pair{
+            io.println(b) io.println(d)
+            return Pair(a:a.a+c.a+e.a,b:a.b+c.b+e.b)
+        }
+        fn six(a:Pair,b:Pair,c:Pair,d:Pair,e:Pair,f:Pair)->Int{
+            return a.a+2*b.a+3*c.a+4*d.a+5*e.a+6*f.a
+        }
+        fn full()->Full{return Full(h:8,g:7,f:6,e:5,d:4,c:3,b:2,a:1)}
+        fn main(){
+            let c=customer(Id(18446744073709551615))
+            io.println(unwrap(c.id)) io.println(c.active)
+            io.println(customer(Id(1)).address.city.value)
+            io.println(address(c).zip)
+            let p=pair(1,2)
+            let other=change(p)
+            io.println(p.a) io.println(other.a)
+            var a=p
+            let snapshot=a
+            a=a
+            a=change(a)
+            io.println(snapshot.b) io.println(a.b)
+            let r=rec(6)
+            io.println(r.a) io.println(r.b)
+            let merged=five(pair(1,2),5,pair(3,4),18446744073709551615,pair(5,6))
+            io.println(merged.a) io.println(merged.b)
+            io.println(six(pair(1,0),pair(2,0),pair(3,0),pair(4,0),pair(5,0),pair(6,0)))
+            io.println(full().h)
+            var state=Pair(a:0,b:1)
+            var i=0
+            while i<4{state=Pair(a:state.a+1,b:state.b*2) i+=1}
+            io.println(state.a) io.println(state.b)
+        }
+    "#;
+    let result = run(s);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(String::from_utf8(result.stdout).unwrap(),"18446744073709551615\ntrue\nVirginia\n12345\n1\n99\n2\n100\n6\n64\n5\n18446744073709551615\n9\n12\n91\n8\n4\n16\n");
+}
+#[test]
+fn constructor_and_argument_order_preserve_side_effect_order() {
+    let s = r#"import std.io struct T{a:Int b:Int c:Int}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn make(n:Int)->T{return T(c:mark(n+3),a:mark(n+1),b:mark(n+2))}
+        fn combine(x:T,y:T,z:T)->T{return T(a:x.a,b:y.b,c:z.c)}
+        fn main(){let t=combine(make(0),make(10),make(20)) io.println(t.a) io.println(t.b) io.println(t.c)}"#;
+    let result = run(s);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "3\n1\n2\n13\n11\n12\n23\n21\n22\n1\n12\n23\n"
+    );
+}
+#[test]
+fn max_valid_aggregate_frame_runs() {
+    let mut source=String::from("import std.io struct Full{a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int} fn make()->Full{return Full(a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8)} fn main(){");
+    for i in 0..256 {
+        source.push_str(&format!("let v{i}=make()\n"))
+    }
+    source.push_str("io.println(v0.a) io.println(v255.h)}");
+    let result = run(&source);
+    assert!(result.status.success(), "{:?}", result.status);
+    assert_eq!(result.stdout, b"1\n8\n");
+}

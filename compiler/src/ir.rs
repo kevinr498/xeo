@@ -16,7 +16,9 @@ pub struct Function {
     pub name: String,
     pub args: Vec<Type>,
     pub result: Type,
+    // Total qword count, not variable count.
     pub locals: usize,
+    pub scratch: usize,
     pub body: Vec<Stmt>,
 }
 #[derive(Debug, Clone)]
@@ -31,6 +33,8 @@ pub enum ExprKind {
     String(String),
     Local(usize),
     Call(usize, Vec<Expr>),
+    Construct(Vec<(usize, Expr)>),
+    Field(Box<Expr>, usize),
     Print(Box<Expr>),
     Convert {
         from: Integer,
@@ -49,4 +53,36 @@ pub enum Stmt {
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+}
+
+/// Number of caller-frame temporary qwords needed by immutable aggregate
+/// expressions. Values originating from locals/fields need no scratch area.
+pub fn scratch_words(body: &[Stmt]) -> usize {
+    fn expr(e: &Expr) -> usize {
+        match &e.kind {
+            ExprKind::Call(_, args) => {
+                e.ty.aggregate().then(|| e.ty.words()).unwrap_or(0)
+                    + args.iter().map(expr).sum::<usize>()
+            }
+            ExprKind::Construct(fields) => {
+                e.ty.words() + fields.iter().map(|(_, v)| expr(v)).sum::<usize>()
+            }
+            ExprKind::Field(v, _)
+            | ExprKind::Print(v)
+            | ExprKind::NominalWrap(v)
+            | ExprKind::NominalUnwrap(v)
+            | ExprKind::Convert { value: v, .. }
+            | ExprKind::Unary(_, v) => expr(v),
+            ExprKind::Binary(_, a, b) => expr(a) + expr(b),
+            _ => 0,
+        }
+    }
+    body.iter()
+        .map(|s| match s {
+            Stmt::Store(_, e) | Stmt::Expr(e) => expr(e),
+            Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
+            Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),
+            Stmt::While(c, b) => expr(c) + scratch_words(b),
+        })
+        .sum()
 }

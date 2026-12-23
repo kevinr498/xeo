@@ -20,6 +20,9 @@ pub fn generate(program: &ir::Program) -> String {
         label: 0,
         depth: 0,
         exit: String::new(),
+        scratch_next: 0,
+        scratch_end: 0,
+        hidden_return: None,
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
@@ -107,6 +110,9 @@ struct Generator {
     label: usize,
     depth: usize,
     exit: String,
+    scratch_next: usize,
+    scratch_end: usize,
+    hidden_return: Option<usize>,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -140,43 +146,126 @@ impl Generator {
             self.emit("add rsp, 8")
         }
     }
+    /// Local logical slots count down from RBP, while each aggregate's
+    /// actual contiguous memory layout counts up from its lowest address.
+    fn frame_mem(slot: usize, words: usize, offset: usize) -> String {
+        assert!(offset < words);
+        format!("[rbp - {}]", 8 * (slot + words - offset))
+    }
+    fn copy_to_frame(&mut self, src: &str, slot: usize, words: usize, offset: usize, count: usize) {
+        assert!(offset + count <= words);
+        // All user aggregate values are at disjoint stack locations, except
+        // self-rebinding which can copy exactly the same region. No references
+        // or overlapping subobject assignments are expressible.
+        for i in 0..count {
+            self.emit(&format!("mov r10, QWORD PTR [{src} + {}]", 8 * i));
+            self.emit(&format!(
+                "mov QWORD PTR {}, r10",
+                Self::frame_mem(slot, words, offset + i)
+            ));
+        }
+    }
+    fn scratch(&mut self, words: usize) -> usize {
+        let slot = self.scratch_next;
+        self.scratch_next += words;
+        assert!(
+            self.scratch_next <= self.scratch_end,
+            "aggregate frame plan underestimated scratch"
+        );
+        slot
+    }
     fn function(&mut self, id: usize, f: &ir::Function) {
         self.depth = 0;
         self.exit = self.label();
+        self.hidden_return = if f.result.aggregate() {
+            Some(f.locals)
+        } else {
+            None
+        };
+        self.scratch_next = f.locals + usize::from(self.hidden_return.is_some());
+        self.scratch_end = self.scratch_next + f.scratch;
         self.mark(&format!(".Lfn{id}"));
         self.emit("push rbp");
         self.emit("mov rbp, rsp");
-        let frame = ((f.locals * 8 + 15) / 16) * 16;
+        let frame = ((self.scratch_end * 8 + 15) / 16) * 16;
         if frame > 0 {
             self.emit(&format!("sub rsp, {frame}"))
         }
-        for (i, reg) in ARGS.iter().take(f.args.len()).enumerate() {
-            self.emit(&format!("mov QWORD PTR [rbp - {}], {reg}", 8 * (i + 1)));
+        if let Some(slot) = self.hidden_return {
+            // Hidden return pointer is a compiler-generated caller destination.
+            self.emit(&format!(
+                "mov QWORD PTR {}, rdi",
+                Self::frame_mem(slot, 1, 0)
+            ));
+        }
+        let mut slot = 0;
+        for (ty, reg) in f
+            .args
+            .iter()
+            .zip(ARGS.iter().skip(usize::from(self.hidden_return.is_some())))
+        {
+            if ty.aggregate() {
+                // Copy into the callee's own frame before executing its body.
+                // r10 is scratch; all incoming parameter registers survive.
+                self.copy_to_frame(reg, slot, ty.words(), 0, ty.words());
+            } else {
+                self.emit(&format!(
+                    "mov QWORD PTR {}, {reg}",
+                    Self::frame_mem(slot, 1, 0)
+                ))
+            }
+            slot += ty.words();
         }
         self.stmts(&f.body);
-        // Falling through is statically permitted only for Unit.
         if f.result == Type::Unit {
-            self.emit("xor eax, eax");
+            self.emit("xor eax, eax")
         } else {
-            self.emit("ud2");
+            self.emit("ud2")
         }
         let end = self.exit.clone();
         self.mark(&end);
         self.emit("leave");
         self.emit("ret");
         assert_eq!(self.depth, 0, "internal unbalanced expression stack");
+        assert_eq!(
+            self.scratch_next, self.scratch_end,
+            "aggregate frame plan must match emitted temps"
+        );
     }
     fn stmts(&mut self, stmts: &[ir::Stmt]) {
         for s in stmts {
             match s {
                 ir::Stmt::Store(slot, e) => {
                     self.expr(e);
-                    self.emit(&format!("mov QWORD PTR [rbp - {}], rax", 8 * (slot + 1)))
+                    if e.ty.aggregate() {
+                        self.copy_to_frame("rax", *slot, e.ty.words(), 0, e.ty.words())
+                    } else {
+                        self.emit(&format!(
+                            "mov QWORD PTR {}, rax",
+                            Self::frame_mem(*slot, 1, 0)
+                        ))
+                    }
                 }
                 ir::Stmt::Expr(e) => self.expr(e),
                 ir::Stmt::Return(e) => {
                     if let Some(e) = e {
-                        self.expr(e)
+                        self.expr(e);
+                        if e.ty.aggregate() {
+                            let slot = self
+                                .hidden_return
+                                .expect("aggregate return must have caller destination");
+                            self.emit(&format!(
+                                "mov rdx, QWORD PTR {}",
+                                Self::frame_mem(slot, 1, 0)
+                            ));
+                            // Copy the whole initialized result to caller memory
+                            // before leave. Never return a pointer into this frame.
+                            for i in 0..e.ty.words() {
+                                self.emit(&format!("mov r10, QWORD PTR [rax + {}]", 8 * i));
+                                self.emit(&format!("mov QWORD PTR [rdx + {}], r10", 8 * i));
+                            }
+                            self.emit("xor eax, eax");
+                        }
                     } else {
                         self.emit("xor eax, eax")
                     };
@@ -266,18 +355,77 @@ impl Generator {
                 };
                 self.emit(&format!("lea rax, [rip + .Lstr{idx}]"));
             }
-            E::Local(slot) => self.emit(&format!("mov rax, QWORD PTR [rbp - {}]", 8 * (slot + 1))),
+            E::Local(slot) => {
+                if e.ty.aggregate() {
+                    self.emit(&format!(
+                        "lea rax, {}",
+                        Self::frame_mem(*slot, e.ty.words(), 0)
+                    ))
+                } else {
+                    self.emit(&format!(
+                        "mov rax, QWORD PTR {}",
+                        Self::frame_mem(*slot, 1, 0)
+                    ))
+                }
+            }
+            E::Construct(fields) => {
+                let words = e.ty.words();
+                let slot = self.scratch(words);
+                for (offset, value) in fields {
+                    self.expr(value);
+                    if value.ty.aggregate() {
+                        self.copy_to_frame("rax", slot, words, *offset, value.ty.words())
+                    } else {
+                        self.emit(&format!(
+                            "mov QWORD PTR {}, rax",
+                            Self::frame_mem(slot, words, *offset)
+                        ))
+                    }
+                }
+                self.emit(&format!("lea rax, {}", Self::frame_mem(slot, words, 0)));
+            }
+            E::Field(base, offset) => {
+                self.expr(base);
+                if e.ty.aggregate() {
+                    self.emit(&format!("lea rax, [rax + {}]", 8 * offset))
+                } else {
+                    self.emit(&format!("mov rax, QWORD PTR [rax + {}]", 8 * offset))
+                }
+            }
             E::Call(id, args) => {
-                // Evaluate arguments left-to-right. Stack temporary slots protect
-                // values from arbitrary nested calls and caller-saved registers.
+                // A result frame is allocated by the caller and lives for
+                // the caller's activation. Aggregate args are immutable
+                // pointers to caller-owned values; callee immediately copies.
+                let result = if e.ty.aggregate() {
+                    Some(self.scratch(e.ty.words()))
+                } else {
+                    None
+                };
                 for arg in args {
                     self.expr(arg);
                     self.push("rax")
                 }
-                for reg in ARGS.iter().take(args.len()).rev() {
+                for reg in ARGS
+                    .iter()
+                    .skip(usize::from(result.is_some()))
+                    .take(args.len())
+                    .rev()
+                {
                     self.pop(reg)
                 }
+                if let Some(slot) = result {
+                    self.emit(&format!(
+                        "lea rdi, {}",
+                        Self::frame_mem(slot, e.ty.words(), 0)
+                    ))
+                }
                 self.call(&format!(".Lfn{id}"));
+                if let Some(slot) = result {
+                    self.emit(&format!(
+                        "lea rax, {}",
+                        Self::frame_mem(slot, e.ty.words(), 0)
+                    ))
+                }
             }
             E::Print(arg) => {
                 self.expr(arg);
