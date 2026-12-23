@@ -1,19 +1,20 @@
 # Roadmap and feature status
 
-## Current status (0.4 experimental bootstrap)
+## Current status (0.5 experimental bootstrap)
 
-This table records the implemented Rust source subset as described in [bootstrap.md](bootstrap.md) (0.1) and [numeric-nominal.md](numeric-nominal.md) (0.2) and [structs.md](structs.md) (0.3) and [enums-match.md](enums-match.md) (0.4), versus long-term scope. The compiler increments passed actual native numeric, finite aggregate, enum/match and integrity-trap tests; independent release acceptance and exact measurements are recorded separately. **Targeted** is not implemented or tested. **Implemented** indicates actual feature logic. **Tested** requires reproducible successful and negative test evidence; **formally verified** requires exact proof report meeting assumptions; **experimental** is usable subset without production assurance. Planned features remain explicit. Unsupported constructs must fail at compiler diagnostics and unsupported security targets must fail before application code.
+This table records the implemented Rust source subset as described in [bootstrap.md](bootstrap.md) (0.1) and [numeric-nominal.md](numeric-nominal.md) (0.2) and [structs.md](structs.md) (0.3) and [enums-match.md](enums-match.md) (0.4) and [optional-result.md](optional-result.md) (0.5), versus long-term scope. The compiler increments passed actual native numeric, finite aggregate, enum/match, built-in generic tagged values and integrity-trap tests; independent release acceptance and exact measurements are recorded separately. **Targeted** is not implemented or tested. **Implemented** indicates actual feature logic. **Tested** requires reproducible successful and negative test evidence; **formally verified** requires exact proof report meeting assumptions; **experimental** is usable subset without production assurance. Planned features remain explicit. Unsupported constructs must fail at compiler diagnostics and unsupported security targets must fail before application code.
 
 | Area | Bootstrap scope | Full target status |
 |---|---|---|
 | Native compilation | Implemented (experimental): Linux x86-64 ELF from independently parsed Xeo; no interpreter | ARM64 / macOS / Windows / WASM planned |
 | Lexer/parser/AST/type checker/IR | Implemented: primitive subset, lexical scopes and typed functions | Full grammar/resolution/generics planned |
-| Int, Bool, String, Unit | Implemented: static scalar/immutable strings, checked signed/unsigned arithmetic for 8/16/32/64-bit integer widths | Decimal, optional, generic ADT, collections planned |
+| Int, Bool, String, Unit | Implemented: static scalar/immutable strings, checked signed/unsigned arithmetic for 8/16/32/64-bit integer widths | Decimal, user-defined generic ADT, collections planned |
 | Algebraic enums and exhaustive match | Implemented/tested: finite unit and named-payload variants, explicit qualified constructors, exhaustive match statements and immutable arm-local binding | Match expressions, recursive heap sums, nested/guard patterns and generic ADTs planned |
+| Optional and Result | Implemented/tested: closed finite built-in type instances, explicit typed constructors and exhaustive matching | User-defined generics, generic inference, must-use tracking and propagation planned |
 | Typed structs | Implemented/tested: finite nonrecursive struct layouts, exact named fields, whole-value copy/return/arg and field reads | Field mutation, methods, generic/heap/borrowed aggregates planned |
 | Distinct nominal types and numeric conversion | Implemented/tested: primitive-backed declaration, exact identity, explicit constructor/unwrap, checked integer conversions | UUID, module identity, refinements, generic/aggregate nominal representations planned |
 | Control flow/function calls | Implemented: let/var, assignment, return/if/else/while, strict typing and exhaustive enum match statements | Rich patterns, match expressions and closures planned |
-| Memory safety | Implemented limited scalar and finite struct/enum copy-value subset: no user-visible unsafe pointers or dynamic allocation | Ownership/loans/heap/region/generic safety planned; no proof claim |
+| Memory safety | Implemented limited scalar and finite struct/enum/Optional/Result copy-value subset: no user-visible unsafe pointers or dynamic allocation | Ownership/loans/heap/region/generic safety planned; no proof claim |
 | Exceptions | Implemented checked terminal arithmetic/conversion traps only | Typed try/catch/finally, tracked effects planned |
 | I/O and capabilities | Implemented explicit std.io narrow stdout and no arbitrary effects | Manifest, network/destination/FS/env/package attenuation planned |
 | OS enforcement | Implemented experimental Linux x86-64 minimal seccomp deny-by-default, fail-closed startup | Linux general scoped resource policy and all other platform backends planned |

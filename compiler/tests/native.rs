@@ -613,3 +613,75 @@ fn sixty_four_variants_and_maximum_payload_are_native() {
     assert!(result.status.success(), "{:?}", result.status);
     assert_eq!(result.stdout, b"28\n");
 }
+
+#[test]
+fn closed_generic_values_copy_match_and_return_natively() {
+    let source = r#"import std.io
+        type CustomerId=distinct UInt64
+        type InvoiceId=distinct UInt64
+        struct Customer{id:CustomerId name:String}
+        struct Envelope{result:Result<Optional<Customer>,InvoiceId> seq:UInt8}
+        fn choose(n:Int)->Result<Optional<Customer>,InvoiceId>{
+            if n==0{return Result<Optional<Customer>,InvoiceId>.Ok(value:Optional<Customer>.None())}
+            if n==1{return Result<Optional<Customer>,InvoiceId>.Err(error:InvoiceId(18446744073709551615))}
+            return Result<Optional<Customer>,InvoiceId>.Ok(value:Optional<Customer>.Some(value:Customer(name:"Ada",id:CustomerId(42))))
+        }
+        fn recurse(n:Int)->Envelope{if n==0{return Envelope(result:choose(2),seq:255)} return recurse(n-1)}
+        fn show(x:Result<Optional<Customer>,InvoiceId>){
+            match x{
+                Ok(optional)=>{match optional{
+                    None=>{io.println("missing")}
+                    Some(customer)=>{io.println(unwrap(customer.id)) io.println(customer.name)}
+                }}
+                Err(error)=>{io.println(unwrap(error))}
+            }
+        }
+        fn left(a:Optional<Int64>,b:Optional<Int>,c:Result<Bool,Int>)->Optional<Int>{match c{Ok(v)=>{if v{return a}else{return b}} Err(_)=>{return Optional<Int>.None()}}}
+        fn mark()->Int{io.println("evaluate once") return 1}
+        fn main(){
+            var x=choose(0)
+            let copy=x
+            x=choose(1)
+            show(copy)
+            show(x)
+            let envelope=recurse(6)
+            io.println(envelope.seq)
+            show(envelope.result)
+            let answer=left(Optional<Int>.Some(value:7),Optional<Int64>.Some(value:8),Result<Bool,Int>.Ok(value:true))
+            match answer{Optional<Int64>.Some(v)=>{io.println(v)} None=>{io.println(false)}}
+            match choose(mark()){Err(id)=>{io.println(unwrap(id))} Ok(_)=>{io.println(false)}}
+            io.println(1<2 && 2>=1)
+        }"#;
+    let out = run(source);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout,b"missing\n18446744073709551615\n255\n42\nAda\n7\nevaluate once\n18446744073709551615\ntrue\n");
+}
+
+#[test]
+fn generic_optional_inactive_payload_and_bad_tag_are_hardened() {
+    // Test-only assembly inspection of the same tagged representation used
+    // by ordinary enums. Neither mutation can be expressed in safe source.
+    let source = r#"import std.io fn main(){match Optional<Int>.None(){None=>{io.println("ok")} Some(v)=>{io.println(v)}}}"#;
+    let (ir, asm) = assembly(source).unwrap();
+    assert_eq!(ir.functions[ir.main].scratch, 2);
+    let first = "  mov QWORD PTR [rbp - 16], 0";
+    assert!(asm.contains(first));
+    let dirty = asm.replacen(
+        first,
+        "  mov QWORD PTR [rbp - 8], 99\n  mov QWORD PTR [rbp - 16], 0",
+        1,
+    );
+    let cmp = "  cmp QWORD PTR [rax], 0";
+    assert_eq!(dirty.matches(cmp).count(), 1);
+    let check = dirty.replace(
+        cmp,
+        "  cmp QWORD PTR [rax + 8], 0\n  jne .Larithmetic_fail\n  cmp QWORD PTR [rax], 0",
+    );
+    let out = run_asm(&check);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"ok\n");
+    let corrupted = asm.replace(cmp, "  mov QWORD PTR [rax], 2\n  cmp QWORD PTR [rax], 0");
+    let out = run_asm(&corrupted);
+    assert_eq!(out.status.signal(), Some(4));
+    assert!(out.stdout.is_empty());
+}

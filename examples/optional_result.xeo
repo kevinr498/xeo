@@ -1,0 +1,32 @@
+import std.io
+
+type CustomerId = distinct UInt64
+
+struct Customer {
+    id: CustomerId
+    name: String
+}
+
+fn lookup(id: CustomerId) -> Result<Optional<Customer>, String> {
+    if unwrap(id) == 42 {
+        return Result<Optional<Customer>, String>.Ok(
+            value: Optional<Customer>.Some(value: Customer(id: id, name: "Ada"))
+        )
+    }
+    return Result<Optional<Customer>, String>.Ok(value: Optional<Customer>.None())
+}
+
+fn main() {
+    match lookup(CustomerId(42)) {
+        Ok(customer) => {
+            match customer {
+                Some(c) => {
+                    io.println(unwrap(c.id))
+                    io.println(c.name)
+                }
+                None => { io.println("Not found") }
+            }
+        }
+        Err(message) => { io.println(message) }
+    }
+}

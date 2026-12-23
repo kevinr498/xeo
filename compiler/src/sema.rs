@@ -56,7 +56,11 @@ struct Local {
 }
 
 fn builtin(name: &str) -> bool {
-    Primitive::from_name(name).is_some() || matches!(name, "Unit" | "unwrap" | "any" | "Any")
+    Primitive::from_name(name).is_some()
+        || matches!(
+            name,
+            "Unit" | "unwrap" | "any" | "Any" | "Optional" | "Result"
+        )
 }
 fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
     if ty.name == "Unit" {
@@ -303,6 +307,50 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             ));
         }
     }
+    // Each explicit specialization is a compiler-owned finite enum. Its
+    // canonical key contains delimiters impossible in user declaration names.
+    // Include every specialization in the same dependency graph, so recursion
+    // via Optional/Result fields cannot bypass finite-layout checks.
+    let generic_decls: Vec<_> = p
+        .generic_instances
+        .iter()
+        .map(|instance| {
+            let variant = |name: &str, payload: Option<(&str, &ast::TypeRef)>| ast::VariantDecl {
+                name: name.into(),
+                fields: payload
+                    .into_iter()
+                    .map(|(name, ty)| ast::FieldDecl {
+                        name: name.into(),
+                        ty: ty.clone(),
+                        span: ty.span.clone(),
+                    })
+                    .collect(),
+                span: instance.span.clone(),
+            };
+            let variants = match instance.base.as_str() {
+                "Optional" => vec![
+                    variant("None", None),
+                    variant("Some", Some(("value", &instance.args[0]))),
+                ],
+                "Result" => vec![
+                    variant("Ok", Some(("value", &instance.args[0]))),
+                    variant("Err", Some(("error", &instance.args[1]))),
+                ],
+                _ => unreachable!("parser restricts compiler-owned generic type names"),
+            };
+            ast::EnumDecl {
+                name: instance.name.clone(),
+                variants,
+                span: instance.span.clone(),
+            }
+        })
+        .collect();
+    for d in &generic_decls {
+        assert!(
+            decls.insert(d.name.clone(), Decl::Enum(d)).is_none(),
+            "canonical specialization key collision"
+        );
+    }
     let mut layouts = Layouts::new();
     for name in decls.keys() {
         resolve_layout(
@@ -429,6 +477,13 @@ struct Checker<'a> {
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
+        if matches!(name, "Optional" | "Result") {
+            return Err(Diagnostic::new(
+                "NAME-006",
+                format!("'{name}' is a reserved generic type name"),
+                span.clone(),
+            ));
+        }
         let scope = self.scopes.last_mut().unwrap();
         if scope.contains_key(name) {
             return Err(Diagnostic::new(

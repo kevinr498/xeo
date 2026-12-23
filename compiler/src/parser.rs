@@ -3,11 +3,13 @@ use crate::{
     diag::{Diagnostic, Result},
     lexer::{Token, TokenKind as T},
 };
+use std::collections::BTreeMap;
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     Parser {
         tokens,
         i: 0,
         depth: 0,
+        generic_instances: BTreeMap::new(),
     }
     .program()
 }
@@ -15,6 +17,7 @@ struct Parser {
     tokens: Vec<Token>,
     i: usize,
     depth: usize,
+    generic_instances: BTreeMap<String, GenericInstance>,
 }
 impl Parser {
     fn cur(&self) -> &Token {
@@ -61,7 +64,66 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<TypeRef> {
         let (name, span) = self.name()?;
-        Ok(TypeRef { name, span })
+        self.type_after_name(name, span)
+    }
+    fn type_after_name(&mut self, name: String, span: Span) -> Result<TypeRef> {
+        let arity = match name.as_str() {
+            "Optional" => 1,
+            "Result" => 2,
+            _ => {
+                // Canonicalize the sole primitive alias in specialization keys.
+                return Ok(TypeRef {
+                    name: if name == "Int64" { "Int".into() } else { name },
+                    span,
+                });
+            }
+        };
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err(self.err("PAR-002", "generic syntax nested too deeply (limit 128)"));
+        }
+        self.expect(&T::Lt, "'<' and explicit type arguments")?;
+        let mut args = Vec::with_capacity(arity);
+        for i in 0..arity {
+            if i != 0 {
+                self.expect(&T::Comma, "',' separating type arguments")?;
+            }
+            args.push(self.ty()?);
+        }
+        // A type close immediately followed by assignment may have been lexed
+        // as >=. Split only in type context; ordinary comparisons stay intact.
+        let end = if self.at(&T::Ge) {
+            let end = self.cur().span.start + 1;
+            self.tokens[self.i].kind = T::Eq;
+            self.tokens[self.i].span.start = end;
+            end
+        } else {
+            self.expect(&T::Gt, "'>' after exact type argument count")?
+                .span
+                .end
+        };
+        self.depth -= 1;
+        let key = format!(
+            "{}<{}>",
+            name,
+            args.iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let range = span.start..end;
+        self.generic_instances
+            .entry(key.clone())
+            .or_insert_with(|| GenericInstance {
+                name: key.clone(),
+                base: name,
+                args,
+                span: range.clone(),
+            });
+        Ok(TypeRef {
+            name: key,
+            span: range,
+        })
     }
     fn program(&mut self) -> Result<Program> {
         let mut stdout = false;
@@ -184,6 +246,9 @@ impl Parser {
             distinct,
             structs,
             enums,
+            generic_instances: std::mem::take(&mut self.generic_instances)
+                .into_values()
+                .collect(),
             functions,
         })
     }
@@ -310,7 +375,17 @@ impl Parser {
             self.expect(&T::LBrace, "'{'")?;
             let mut arms = Vec::new();
             while !self.at(&T::RBrace) {
-                let (first, span) = self.name()?;
+                let (mut first, span) = self.name()?;
+                let generic = matches!(first.as_str(), "Optional" | "Result");
+                if generic {
+                    first = self.type_after_name(first, span.clone())?.name;
+                    if !self.at(&T::Dot) {
+                        return Err(self.err(
+                            "PAR-001",
+                            "generic match qualifier requires a variant after '.'",
+                        ));
+                    }
+                }
                 let (qualifier, variant) = if self.eat(&T::Dot) {
                     let (v, _) = self.name()?;
                     (Some(first), v)
@@ -524,6 +599,10 @@ impl Parser {
                 return Ok(expr);
             }
             T::Ident(mut n) => {
+                let generic = matches!(n.as_str(), "Optional" | "Result");
+                if generic {
+                    n = self.type_after_name(n, token.span.clone())?.name;
+                }
                 // Preserve existing qualified external-call parsing, including
                 // rejection of unknown external calls. A bare dot is a field.
                 let qualified_call =
@@ -536,6 +615,12 @@ impl Parser {
                             self.tokens.get(self.i + 2).map(|t| &t.kind),
                             Some(T::LParen)
                         );
+                if generic && !qualified_call {
+                    return Err(self.err(
+                        "PAR-001",
+                        "generic value requires an explicit qualified variant constructor",
+                    ));
+                }
                 if qualified_call {
                     self.bump();
                     let (part, _) = self.name()?;

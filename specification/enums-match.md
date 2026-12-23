@@ -1,6 +1,6 @@
 # Phase 0.4 — algebraic enum values and exhaustive matching
 
-Implemented in Xeo 0.4.0, the experimental single-file Linux x86-64 compiler. This increment extends the [0.1 native console baseline](bootstrap.md), [0.2 checked numeric/nominal types](numeric-nominal.md), and [0.3 finite typed value structures](structs.md). It is a deliberately limited, nonrecursive, statically checked sum-type increment, not the full pattern-matching, ownership or formal-verification design. Unmentioned baseline grammar, CLI and fail-closed seccomp profile remain unchanged. No implicit untyped dynamic value, exposed union pointer, arbitrary tag conversion or general memory safety proof.
+Implemented in Xeo 0.4.0, the experimental single-file Linux x86-64 compiler. The later [0.5 Optional/Result built-ins](optional-result.md) reuse this finite sum representation. This increment extends the [0.1 native console baseline](bootstrap.md), [0.2 checked numeric/nominal types](numeric-nominal.md), and [0.3 finite typed value structures](structs.md). It is a deliberately limited, nonrecursive, statically checked sum-type increment, not the full pattern-matching, ownership or formal-verification design. Unmentioned baseline grammar, CLI and fail-closed seccomp profile remain unchanged. No implicit untyped dynamic value, exposed union pointer, arbitrary tag conversion or general memory safety proof.
 
 ## Implemented grammar and nominal identity
 

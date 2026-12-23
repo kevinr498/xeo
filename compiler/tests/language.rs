@@ -351,3 +351,97 @@ fn enum_variant_and_mixed_aggregate_limits() {
     source.push_str("fn main(){}");
     assert_eq!(check(&source).unwrap_err().code, "TYPE-011");
 }
+
+#[test]
+fn closed_optional_result_specializations_are_static() {
+    for src in [
+        "fn main(){let x:Optional<Int>=Optional<Int64>.Some(value:7) match x{Optional<Int64>.Some(v)=>{let n:Int=v} None=>{}}}",
+        "type Id=distinct UInt64 fn f(x:Optional<Id>)->Result<Id,String>{match x{Some(v)=>{return Result<Id,String>.Ok(value:v)} None=>{return Result<Id,String>.Err(error:\"missing\")}}} fn main(){let x=f(Optional<Id>.None()) match x{Ok(id)=>{let n=unwrap(id)} Err(e)=>{let s:String=e}}}",
+        "struct Row{data:Result<Optional<Int>,Bool>} fn main(){let r=Row(data:Result<Optional<Int64>,Bool>.Ok(value:Optional<Int>.Some(value:1))) match r.data{Ok(o)=>{match o{Some(v)=>{} None=>{}}} Err(e)=>{}}}",
+        "enum E{Wrapped(data:Optional<UInt8>)} fn main(){let v=E.Wrapped(data:Optional<UInt8>.Some(value:255)) match v{Wrapped(x)=>{match x{Some(n)=>{let b:UInt8=n} None=>{}}}}}",
+        "fn main(){let x=1<2 let y=2>=1 let z=Optional<Optional<Int>>.None()}",
+        "fn f(a:Optional<Int>,b:Result<Int,Bool>,c:Optional<Bool>,d:Bool,e:Int)->Result<Optional<Int>,Bool>{return Result<Optional<Int>,Bool>.Ok(value:a)} fn main(){}",
+        "fn main(){let x:Optional<Int> = Optional < Int > . Some ( value: 4 ) match x { Optional < Int64 > . None=>{} Some(_)=>{} }}",
+    ] {
+        check(src).unwrap_or_else(|e| panic!("{src}: {}",e.render("test",src)));
+    }
+    for src in [
+        "fn main(){let x:Optional=1}",
+        "fn main(){let x:Optional<> = 1}",
+        "fn main(){let x:Optional<Int,Bool> = 1}",
+        "fn main(){let x:Result<Int> = 1}",
+        "fn main(){let x:Result<Int,Bool,String> = 1}",
+        "fn main(){let x:List<Int> = 1}",
+        "fn main(){let x:Optional<Any> = Optional<Any>.None()}",
+        "fn main(){let x:Result<Int,Missing> = Result<Int,Missing>.Ok(value:1)}",
+        "fn main(){let x=Optional<Unit>.None()}",
+        "fn main(){let x=Result<Unit,Bool>.Err(error:false)}",
+        "fn main(){let x=Result<Int,Unit>.Ok(value:1)}",
+        "struct A{child:Optional<A>} fn main(){}",
+        "enum A{V(data:Result<Int,A>)} fn main(){}",
+        "struct A{b:Optional<B>} enum B{X(v:Result<Bool,A>)} fn main(){}",
+        "type Optional=distinct Int fn main(){}",
+        "struct Result{v:Int} fn main(){}",
+        "enum Optional{Some} fn main(){}",
+        "fn Optional(){} fn main(){}",
+        "fn main(){let Optional=1}",
+        "fn f(Result:Int){} fn main(){}",
+        "fn main(){let x=Optional<Int>.Some(1)}",
+        "fn main(){let x=Optional<Int>.Some()}",
+        "fn main(){let x=Optional<Int>.Some(value:true)}",
+        "fn main(){let x=Optional<UInt8>.Some(value:256)}",
+        "fn main(){let x=Optional<Int>.Some(value:1,value:2)}",
+        "fn main(){let x=Optional<Int>.Some(wrong:1)}",
+        "fn main(){let x=Optional<Int>.None(value:1)}",
+        "fn main(){let x=Optional<Int>.Err()}",
+        "fn main(){let x=Result<Int,Bool>.Err(value:false)}",
+        "fn main(){let x=Result<Int,Bool>.Err(error:1)}",
+        "fn main(){let x=Result<Int,Bool>.Ok(error:1)}",
+        "fn main(){let x=Result<Int,Bool>.None()}",
+        "fn main(){let x:Optional<Int> = Optional<Bool>.None()}",
+        "fn main(){let x:Result<Int,Bool> = Result<Bool,Int>.Ok(value:true)}",
+        "type A=distinct Int type B=distinct Int fn main(){let x:Optional<A> = Optional<B>.None()}",
+        "type A=distinct Int fn main(){let x=Optional<A>.Some(value:1)}",
+        "fn f(v:Optional<Int>){} fn main(){f(Optional<Bool>.None())}",
+        "fn f()->Optional<Int>{return Optional<Bool>.None()} fn main(){}",
+        "fn main(){var x=Optional<Int>.None() x=Optional<Bool>.None()}",
+        "fn main(){let x=Optional<Int>.Some(value:1) let v=x.value}",
+        "fn main(){let x=unwrap(Optional<Int>.Some(value:1))}",
+        "fn main(){let x=Optional<Int>.None()==Optional<Int>.None()}",
+        "fn main(){let x=Optional<Int>.None() match x{Some(v)=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} None=>{} Some(v)=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} Optional<Bool>.Some(v)=>{}}}",
+        "fn main(){let x=Result<Int,Bool>.Ok(value:1) match x{Ok(v)=>{} Result<Bool,Int>.Err(e)=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} Some()=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None(v)=>{} Some(v)=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} Some(v)=>{}} let y=v}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} Some(v)=>{v=2}}}",
+        "fn main(){let x=Result<Int,Bool>.Ok(value:1) match x{Ok(v)=>{let b:Bool=v} Err(e)=>{}}}",
+        "fn main(){let x=Result<Int,Bool>.Ok(value:1) match x{Err(e)=>{let n:Int=e} Ok(v)=>{}}}",
+        "fn main(){let x=Optional<Int>.None() match x{None=>{} _=>{}}}",
+        "fn f<T>(v:T)->T{return v} fn main(){}",
+        "struct Box<T>{v:T} fn main(){}",
+        "fn main(){let x=Optional<Int>}",
+        "fn main(){let x=Optional.Some(value:1)}",
+        "fn main(){let x=Result.Ok(value:1)}",
+    ] {
+        assert!(check(src).is_err(),"unexpected acceptance: {src}");
+    }
+}
+#[test]
+fn generic_layout_limits_are_not_bypassed_by_absent_payload() {
+    let eight = format!("{}Int{}", "Optional<".repeat(7), ">".repeat(7));
+    let nine = format!("{}Int{}", "Optional<".repeat(8), ">".repeat(8));
+    let valid = format!("fn main(){{let x={eight}.None()}}");
+    assert!(check(&valid).is_ok());
+    let invalid = format!("fn main(){{let x={nine}.None()}}");
+    assert_eq!(check(&invalid).unwrap_err().code, "TYPE-011");
+    let invalid = format!("fn main(){{let x=Result<Int,{eight}>.Ok(value:1)}}");
+    assert_eq!(check(&invalid).unwrap_err().code, "TYPE-011");
+    let deeply_nested = format!(
+        "fn main(){{let x={}Int{}.None()}}",
+        "Optional<".repeat(180),
+        ">".repeat(180)
+    );
+    assert_eq!(check(&deeply_nested).unwrap_err().code, "PAR-002");
+}

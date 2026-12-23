@@ -6,6 +6,14 @@ pub struct TypeRef {
     pub name: String,
     pub span: Span,
 }
+/// Explicit specialization of a compiler-owned generic value type.
+#[derive(Debug, Clone)]
+pub struct GenericInstance {
+    pub name: String,
+    pub base: String,
+    pub args: Vec<TypeRef>,
+    pub span: Span,
+}
 #[derive(Debug, Clone)]
 pub struct DistinctDecl {
     pub name: String,
@@ -142,5 +150,6 @@ pub struct Program {
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub generic_instances: Vec<GenericInstance>,
     pub functions: Vec<Function>,
 }
