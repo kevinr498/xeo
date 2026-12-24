@@ -116,6 +116,24 @@ def main():
     refused(lambda:g.exact_json('{"x":1.5}'))
     bad=copy.deepcopy(t["gate_armed"]);bad["nftables"][-3]["set"]["elem"][0]["elem"]["timeout"]=16
     refused(lambda:g.validate_gate(bad,t["rules_before"]))
+    # Diagnostic-only unknown format: captured exact rows are retained,
+    # but the actual gate validator must still refuse them.
+    unrecognized=copy.deepcopy(t["gate_armed"])
+    del unrecognized["nftables"][-3]["set"]["elem"][0]["elem"]["timeout"]
+    refused(lambda:g.validate_gate(unrecognized,t["rules_before"]))
+    raw=g.diagnostic_gate_rows(unrecognized)
+    assert len(json.loads(raw))==4
+    marker=g.ARM_DIAGNOSTIC+raw
+    assert g.relay_arm_diagnostic(marker+"\nTraceback: original validation failure")==raw
+    assert g.relay_arm_diagnostic(marker+"\n"+marker) is None
+    assert g.relay_arm_diagnostic(g.ARM_DIAGNOSTIC+'[{"table":{"name":"host"}}]') is None
+    assert g.relay_arm_diagnostic(g.ARM_DIAGNOSTIC+"x"*4097) is None
+    diagnostic,_=lease.failed_guest_diagnostics(marker)
+    assert diagnostic["synthetic_lease_arm_failure_rows"]==json.loads(raw)
+    diagnostic,_=lease.failed_guest_diagnostics(marker+"\n"+marker)
+    assert "synthetic_lease_arm_failure_rows" not in diagnostic
+    diagnostic,_=lease.failed_guest_diagnostics(g.ARM_DIAGNOSTIC+'[{"table":{"name":"host"}}]')
+    assert "synthetic_lease_arm_failure_rows" not in diagnostic
     # The original assembly scripts are literally unchanged copies.
     for path in ("init.sh","guest-apply.sh"):
         assert (lease.SCRIPTS/path).read_bytes()==(old.SCRIPTS/path).read_bytes()

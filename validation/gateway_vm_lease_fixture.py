@@ -185,13 +185,22 @@ def validate_traffic(t,installed,apply_receipt,verify_receipt,ns,configured):
 
 def failed_guest_diagnostics(text):
     summary,rows=BASE_DIAGNOSTICS(text)
-    for line in text.replace("\r","").splitlines():
-        if line.startswith("XEO_VM_LEASE_GATE_DIAGNOSTIC ") and len(line)<=4200:
-            try:
-                value=strict_json(line.split(" ",1)[1])
-                if isinstance(value,list) and len(value)<=4:
-                    summary["synthetic_lease_gate_rows"]=value
-            except (ValueError,RuntimeError,TypeError):pass
+    for marker,key in (("XEO_VM_LEASE_GATE_DIAGNOSTIC ","synthetic_lease_gate_rows"),
+                       ("XEO_VM_LEASE_ARM_DIAGNOSTIC ","synthetic_lease_arm_failure_rows")):
+        matched=[line[len(marker):] for line in text.replace("\r","").splitlines()
+                 if line.startswith(marker) and len(line)<=len(marker)+4096]
+        if len(matched)!=1:continue
+        try:
+            value=strict_json(matched[0])
+            require(isinstance(value,list) and len(value)<=4,"bad synthetic diagnostic inventory")
+            for row in value:
+                require(isinstance(row,dict) and len(row)==1,"bad synthetic diagnostic row")
+                kind,v=next(iter(row.items()))
+                require(kind in ("table","set","chain","rule") and isinstance(v,dict)
+                        and v.get("family")=="inet" and (v.get("name") if kind=="table" else v.get("table"))==GATE,
+                        "foreign synthetic diagnostic row")
+            summary[key]=value
+        except (ValueError,RuntimeError,TypeError):pass
     return summary,rows
 
 def main():

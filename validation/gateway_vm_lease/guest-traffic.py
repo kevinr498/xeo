@@ -215,6 +215,33 @@ def validate_gate(actual,base):
             and 0<=elem["expires"]<=TTL,"unexpected lease element lifetime or key")
     return elem["expires"]
 
+def diagnostic_gate_rows(value):
+    # Fixed synthetic guest-only rows, from the already-read composite.
+    # Never inspect host state or execute another kernel operation.
+    rows=[]
+    for row in value.get("nftables",[]):
+        if not isinstance(row,dict) or len(row)!=1:continue
+        kind,v=next(iter(row.items()))
+        if (kind in ("table","set","chain","rule") and isinstance(v,dict)
+                and v.get("family")=="inet" and (v.get("name") if kind=="table" else v.get("table"))==GATE):
+            rows.append(row)
+    raw=canon(rows)
+    require(len(rows)<=4 and len(raw)<=4096,"synthetic lease diagnostic exceeds bound")
+    return raw
+
+ARM_DIAGNOSTIC="XEO_VM_LEASE_ARM_DIAGNOSTIC "
+def relay_arm_diagnostic(stderr):
+    # Preserve the exact bounded JSON rather than losing it in the generic
+    # traceback sanitizer. Only this known synthetic marker is relayed.
+    matches=[line[len(ARM_DIAGNOSTIC):] for line in stderr.splitlines()
+             if line.startswith(ARM_DIAGNOSTIC) and len(line)<=len(ARM_DIAGNOSTIC)+4096]
+    if len(matches)!=1:return None
+    try:
+        rows=exact_json(matches[0])
+        raw=diagnostic_gate_rows({"nftables":rows})
+        return raw if raw==matches[0] else None
+    except (RuntimeError,ValueError,TypeError,AttributeError):return None
+
 def gate_structure(value):
     # Exact object identities and full shape apart from the timed element.
     return canon({"nftables":[{"set":{k:v for k,v in row["set"].items() if k!="elem"}}
@@ -276,8 +303,16 @@ def supervisor(expected,outer):
         admit();fixed_nft(None,ARM_BATCH,True);admit()
         fixed_nft(None,ARM_BATCH)
         actual=read_rules(None)
-        expires=validate_gate(actual,base)
-        require(expires is not None and expires>0,"actual lease arm not confirmed")
+        try:
+            expires=validate_gate(actual,base)
+            require(expires is not None and expires>0,"actual lease arm not confirmed")
+        except Exception:
+            # This is the genuine armed readback already obtained above,
+            # before any subsequent cleanup or expiration. Do not retry,
+            # change rules, expose authorization, or continue validation.
+            try:print(ARM_DIAGNOSTIC+diagnostic_gate_rows(actual),file=sys.stderr,flush=True)
+            except Exception:pass
+            raise
         print(json.dumps({"armed":True,"observed_ms":millis()},separators=(",",":")),flush=True)
         # No packet path refresh, no timer renewal, no delete or disable
         # action in this process. Parent deliberately SIGKILLs it.
@@ -568,6 +603,9 @@ def run():
                 try:
                     _,err=old.stop(proc)
                     if err:
+                        if proc is lease:
+                            raw=relay_arm_diagnostic(err)
+                            if raw is not None:r["arm_failure_gate_rows"]=exact_json(raw)
                         r["supervisor_or_worker_diagnostic"]=old.safe_diagnostic(err)
                 except Exception:passed=False
         if udp is not None:
@@ -598,11 +636,11 @@ def run():
         for key in ("error","shutdown_error"):
             if isinstance(summary[key],str):summary[key]=old.safe_diagnostic(summary[key])
         print("XEO_VM_TRAFFIC_FAILURE_SUMMARY "+json.dumps(summary,sort_keys=True),file=sys.stderr,flush=True)
+        if "arm_failure_gate_rows" in r:
+            print(ARM_DIAGNOSTIC+canon(r["arm_failure_gate_rows"]),file=sys.stderr,flush=True)
         if "gate_empty" in r:
-            rows=[row for row in r["gate_empty"].get("nftables",[]) if any(
-                isinstance(v,dict) and (v.get("name")==GATE or v.get("table")==GATE) for v in row.values())]
-            diagnostic=canon(rows)
-            if len(rows)<=4 and len(diagnostic)<=4096:print("XEO_VM_LEASE_GATE_DIAGNOSTIC "+diagnostic,file=sys.stderr,flush=True)
+            try:print("XEO_VM_LEASE_GATE_DIAGNOSTIC "+diagnostic_gate_rows(r["gate_empty"]),file=sys.stderr,flush=True)
+            except Exception:pass
     print(json.dumps(r,sort_keys=True))
     return 0 if r["status"]=="passed" else 1
 if __name__=="__main__":
