@@ -47,6 +47,27 @@ WAN_GATE, WAN_PEER = "198.51.100.1", "198.51.100.10"
 DNS_PEER, DENIED_PEER = "192.0.2.53", "203.0.113.10"
 IP6_PEER, IP6_LAN = "fd00:30::2", "fd00:20::2"
 SPOOF_LAN, SPOOF_WAN = "10.99.0.2", "10.20.0.99"
+# Shared inventories let the offline guard exercise every nonce the actual
+# isolated fixture produces, including those derived from IPv6 case labels.
+READY_TARGETS = (
+    ("tcp-allowed","wan","tcp",WAN_PEER,443),
+    ("udp-allowed","wan","udp",DNS_PEER,53),
+    ("tcp-port-denied","wan","tcp",WAN_PEER,444),
+    ("udp-port-denied","wan","udp",DNS_PEER,54),
+    ("peer-denied","wan","tcp",DENIED_PEER,443),
+    ("unsolicited-denied","lan","tcp",LAN_PEER,5555),
+    ("ipv-six-denied","wan","tcp",IP6_PEER,443),
+)
+POSITIVE_TARGETS = (("tcp",WAN_PEER,443),("udp",DNS_PEER,53))
+DENIED_TARGETS = (
+    ("tcp-port","lan","tcp",WAN_PEER,444,LAN_PEER,"lan0","wan0"),
+    ("udp-port","lan","udp",DNS_PEER,54,LAN_PEER,"lan0","wan0"),
+    ("peer","lan","tcp",DENIED_PEER,443,LAN_PEER,"lan0","wan0"),
+    ("unsolicited","wan","tcp",LAN_PEER,5555,WAN_PEER,"wan0","lan0"),
+    ("spoof-lan","lan","tcp",WAN_PEER,443,SPOOF_LAN,"lan0","wan0"),
+    ("spoof-wan","wan","tcp",LAN_PEER,5555,SPOOF_WAN,"wan0","lan0"),
+    ("ipv-six","lan","tcp",IP6_PEER,443,IP6_LAN,"lan0","wan0"),
+)
 
 def require(cond, msg):
     if not cond:
@@ -369,7 +390,12 @@ def stop(proc):
         proc.kill()
         return proc.communicate(timeout=3)
 
+def fixture_nonce(nonce):
+    require(re.fullmatch(r"[a-z-]{1,40}",nonce), "invalid fixture nonce")
+    return nonce
+
 def client(ns,proto,host,port,nonce,source=None):
+    fixture_nonce(nonce)
     args=[PYTHON,str(HERE),"--client",ns.token,ns.host_net,ns.outer,ns.pid_token,proto,host,str(port),nonce,source or "-"]
     return json.loads(ns.run(args,timeout=4))
 
@@ -559,17 +585,10 @@ def isolated(a):
             # responds locally before the forwarded attempt. Route checks and
             # packet captures distinguish firewall denial from unreachable targets.
             base["phase"]="local-listener-controls"
-            targets=[
-                ("tcp-allowed",w,"tcp",WAN_PEER,443),
-                ("udp-allowed",w,"udp",DNS_PEER,53),
-                ("tcp-port-denied",w,"tcp",WAN_PEER,444),
-                ("udp-port-denied",w,"udp",DNS_PEER,54),
-                ("peer-denied",w,"tcp",DENIED_PEER,443),
-                ("unsolicited-denied",l,"tcp",LAN_PEER,5555),
-                ("ipv6-denied",w,"tcp",IP6_PEER,443),
-            ]
+            endpoints={"lan":l,"wan":w}
             base["listener_controls"]={}
-            for name,ns,proto,host,port in targets:
+            for name,endpoint,proto,host,port in READY_TARGETS:
+                ns=endpoints[endpoint]
                 p=server(ns,proto,host,port);servers[name]=p
                 control=client(ns,proto,host,port,"ready-"+name)
                 require(control["status"]=="echo" and control["nonce"]=="ready-"+name,"listener control did not respond")
@@ -598,29 +617,22 @@ def isolated(a):
             base["routes"]=routes
             base["phase"]="positive-nat-and-conntrack-tuples"
             positive={}
-            for proto,host,port in [("tcp",WAN_PEER,443),("udp",DNS_PEER,53)]:
+            for proto,host,port in POSITIVE_TARGETS:
                 r=client(l,proto,host,port,"forward-"+proto,LAN_PEER)
                 require(r["status"]=="echo" and r["nonce"]=="forward-"+proto and r["peer"]==WAN_GATE,
                         "forwarding/NAT peer or return nonce mismatch")
                 positive[proto]=r
             base["checks"]["actual_snat_and_return_nonce"]=positive
             entries=g.run(tool_cmd(tools,"conntrack","-L","-o","extended"))
-            for proto,host,port in [("tcp",WAN_PEER,443),("udp",DNS_PEER,53)]:
+            for proto,host,port in POSITIVE_TARGETS:
                 require(any(proto in line and f"src={LAN_PEER} dst={host}" in line and f"dport={port}" in line
                             and f"src={host} dst={WAN_GATE}" in line and f"sport={port}" in line
                             for line in entries.splitlines()),"conntrack original/reply NAT tuple not observed")
             base["conntrack_before_denials"]=entries
             base["phase"]="denied-packet-captures"
             denied={}
-            for name,ns,proto,host,port,source,ingress,egress in [
-                ("tcp-port",l,"tcp",WAN_PEER,444,LAN_PEER,"lan0","wan0"),
-                ("udp-port",l,"udp",DNS_PEER,54,LAN_PEER,"lan0","wan0"),
-                ("peer",l,"tcp",DENIED_PEER,443,LAN_PEER,"lan0","wan0"),
-                ("unsolicited",w,"tcp",LAN_PEER,5555,WAN_PEER,"wan0","lan0"),
-                ("spoof-lan",l,"tcp",WAN_PEER,443,SPOOF_LAN,"lan0","wan0"),
-                ("spoof-wan",w,"tcp",LAN_PEER,5555,SPOOF_WAN,"wan0","lan0"),
-                ("ipv6",l,"tcp",IP6_PEER,443,IP6_LAN,"lan0","wan0"),
-            ]:
+            for name,endpoint,proto,host,port,source,ingress,egress in DENIED_TARGETS:
+                ns=endpoints[endpoint]
                 denied[name]=assert_denied(ns,g,tools,proto,host,port,source,ingress,egress,"deny-"+name)
             base["checks"]["actual_denied_flow_captures"]=denied
             base["phase"]="final-observation-and-readback"
@@ -693,7 +705,7 @@ def serve_or_client(mode,args):
                     continue
             return 0
         nonce,source=extra
-        require(re.fullmatch(r"[a-z-]{1,40}",nonce),"invalid fixture nonce")
+        fixture_nonce(nonce)
         if source!="-":
             require(source in (LAN_PEER,WAN_PEER,SPOOF_LAN,SPOOF_WAN,IP6_LAN),"unexpected fixture source")
             s.bind((source,0))

@@ -226,3 +226,15 @@ routing table, records inherited settings, disables both forwarding controls
 before attaching links, and verifies zero plus unchanged sibling, outer and
 host forwarding readbacks. This is test initialization, not permission to
 disable forwarding on an existing or attached gateway.
+
+Hosted CI run 51602023173 (job 159492870382) on the isolated fixture
+confirmed real kernel syntax, atomic refusal of conflicting and duplicate
+table transactions, initial disconnected forwarding disable, installed-rule
+verification, strict TCP tracking and reverse-path-filter controls. The host
+forwarding and global conntrack readbacks were unchanged. The fixture then
+stopped during its local listener controls because an IPv6 synthetic nonce
+contained a numeral disallowed by its closed nonce grammar. These are
+partial observed kernel checks, not a passing full traffic test, confirmed
+NAT forwarding, general deployment readiness or an enforced conntrack limit.
+The corrected fixture keeps its existing nonce grammar and uses shared
+fixed test inventories checked by its offline guard.

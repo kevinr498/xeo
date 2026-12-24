@@ -77,6 +77,15 @@ def main():
             writes.clear()
             refused(lambda:fixture.initialize_disconnected_forwarding(bad,l,w,{"checks":{}}))
             assert writes==[]
+    nonces=(
+        ["ready-"+row[0] for row in fixture.READY_TARGETS]
+        +["forward-"+row[0] for row in fixture.POSITIVE_TARGETS]
+        +["deny-"+row[0] for row in fixture.DENIED_TARGETS]
+    )
+    assert len(nonces)==16 and len(set(nonces))==16
+    assert all(fixture.fixture_nonce(n)==n for n in nonces)
+    for bad in ("ready-ipv6-denied","deny-ipv6","", "Upper-case","has space","a"*41):
+        refused(lambda:fixture.fixture_nonce(bad))
     from types import SimpleNamespace
     r=fixture.public_receipt(
         {"status":"failed","phase":"isolated-receipt","isolated_exit":1,"error":"kernel failed",
