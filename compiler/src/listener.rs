@@ -11,6 +11,7 @@ pub fn check(
     p: &ast::Program,
     manifest: Option<&Manifest>,
     mut loader: impl FnMut(&str) -> std::result::Result<String, String>,
+    arm_limited: bool,
 ) -> Result<ir::Program> {
     let fail = |msg: &str| Diagnostic::new("SEC-006", msg, 0..0);
     let approved = manifest
@@ -54,6 +55,9 @@ pub fn check(
     let many = p.web && name == "web.serveAssetMany";
     let site = p.web && name == "web.serveSite";
     let asset = p.web && (name == "web.serveAsset" || many);
+    if arm_limited && (many || site) {
+        return Err(Diagnostic::new("TARGET-002","Linux AArch64 supports only one literal HTML asset; sequential and site profiles are unsupported",0..0));
+    }
     if (name != expected && !asset && !site)
         || args.len()
             != if site {

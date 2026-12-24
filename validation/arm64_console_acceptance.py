@@ -26,7 +26,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -1342,10 +1342,10 @@ def unwind_corpus(f):
     f.program("fn main(){try{let a=allocate(1)}finally{drop(allocate(2))}}",stdout=False,arena=True,exceptions=True,finalizers=True,repeat=True)
     STATS["unwind_value_programs"]+=1
 
-def inspect_listener(exe,source,manifest,port,payload,http=False):
+def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
     b=exe.read_bytes(); payload=payload.encode()
     original=payload
-    if http:payload=b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "+str(len(original)).encode()+b"\r\nConnection: close\r\n\r\n"+original
+    if http:payload=b"HTTP/1.1 200 OK\r\nContent-Type: text/"+(b"html" if asset else b"plain")+b"; charset=utf-8\r\nContent-Length: "+str(len(original)).encode()+b"\r\nConnection: close\r\n\r\n"+original
     state_size=6680 if http else 24
     assert b[:7]==b"\x7fELF\x02\x01\x01"
     typ,machine,ver,entry,phoff,_,flags,ehsize,phsize,phnum=struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -1418,12 +1418,12 @@ def inspect_listener(exe,source,manifest,port,payload,http=False):
         doc=json.loads(Path(f"{exe}.{suffix}.json").read_text())
         assert doc["target"]=="linux-aarch64" and doc["executable_sha256"]==sha(b);results[suffix]=doc
     r=results["security"]
-    assert r["profile"]==("loopback-http-literal-v1" if http else "loopback-listener-v1") and r["manifest_inbound_tcp_approved"]==r["inbound_tcp_ports"]==[port]
+    assert r["profile"]==("loopback-http-asset-v1" if asset else "loopback-http-literal-v1" if http else "loopback-listener-v1") and r["manifest_inbound_tcp_approved"]==r["inbound_tcp_ports"]==[port]
     assert r["inbound_bind_address"]=="127.0.0.1" and r["connection_budget"]==1 and r["payload_bytes"]==len(original)
     if http:
         assert r["http_response_bytes"]==len(payload) and r["http_request_bytes_max"]==4096
         assert r["http_recv_chunk_bytes"]==512 and r["http_send_chunk_bytes"]==2048
-        assert r["http_read_attempts_max"]==r["http_send_attempts_max"]==16 and r["http_bad_request_exit"]==76
+        assert r["http_read_attempts_max"]==16 and r["http_send_attempts_max"]==(32 if asset else 16) and r["http_bad_request_exit"]==76
     assert r["listener_state_bytes"]==state_size and not r["listener_state_executable"] and r["listener_startup_personality_query"]
     assert r["startup_failure_exit"]==125 and r["listener_wait_failure_exit"]==75 and r["listener_send_failure_exit"]==74
     assert r["policy"]=="deny_by_default" and not r["stdout_authorized"] and not r["subprocesses"]
@@ -1431,7 +1431,15 @@ def inspect_listener(exe,source,manifest,port,payload,http=False):
     assert r["manifest_source_sha256"]==sha(manifest.read_bytes()) and r["effective_manifest_sha256"].encode() in b
     assert r["manifest_fingerprint_embedded"] and results["provenance"]["source_sha256"]==sha(source.read_bytes())
     assert results["sbom"]["dynamically_linked_libraries"]==[]
-    STATS["arm_elf_built_and_inspected"]+=1;STATS["http_elf_regions_verified" if http else "listener_elf_regions_verified"]+=1
+    if asset:
+        expected={"name":asset,"sha256":sha(original),"bytes":len(original),"mime":"text/html; charset=utf-8"}
+        assert r["embedded_asset"]==results["provenance"]["embedded_asset"]==expected
+        assert expected in results["sbom"]["components"]
+        evidence=b"XEO_EMBEDDED_ASSET_V1\0"+asset.encode()+b"\0"+str(len(original)).encode()+b"\0"+sha(original).encode()+b"\0"
+        assert any(evidence in seg for _,seg in ro)
+        assert any(b"XEO_CAPABILITY_POLICY_V1\0" in seg and r["effective_manifest_sha256"].encode() in seg and b"network.inbound.protocol=http-asset-one-shot-v1" in seg for _,seg in ro)
+        assert "stable trusted build tree" in " ".join(r["limitations"])
+    STATS["arm_elf_built_and_inspected"]+=1;STATS["asset_elf_regions_verified" if asset else "http_elf_regions_verified" if http else "listener_elf_regions_verified"]+=1
     return state
 
 def listener_corpus(f):
@@ -1640,7 +1648,6 @@ def http_corpus(f):
         ('import std.web fn main(){web.serve(18082,"x")}',mf),
         ('import std.web fn main(){web.serve(18081,"")}',mf),
         ('import std.web fn main(){web.serve(18081,"'+("a"*1025)+'")}',mf),
-        ('import std.web fn main(){web.serveAsset(18081,"index.html")}',mf),
         ('import std.web fn main(){web.serveAssetMany(18081,"index.html",2)}',mf),
         ('import std.web fn main(){web.serveSite(18081,2,"a.html","b.css","c.js")}',mf),
         ('import std.web import std.net fn main(){web.serve(18081,"x")}',mf),
@@ -1648,6 +1655,114 @@ def http_corpus(f):
         ('import std.web fn f(){} fn main(){web.serve(18081,"x")}',mf),
         ('import std.web fn main(){web.serve(18081,"x") web.serve(18081,"y")}',mf),
     ]:f.reject(src,manifest=manifest);STATS["http_source_rejections"]+=1
+
+def asset_corpus(f):
+    good=b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    max_body="é\0abc\r\n"*2048
+    assert len(max_body.encode())==16384
+    cases=[
+        ("snapshot_deleted","index.html","<!doctype html>\n<p>café 🌊</p>\0\n",good,0,"delete"),
+        ("snapshot_changed","index.html","<p>original</p>",good,0,"change"),
+        ("max","index.html",max_body,good,0,"delete"),
+        ("min","a.html","x",good,0,None),
+        ("basename","A_1-z.html","<p>name</p>",good,0,None),
+        ("no_named_route","index.html","<p>root</p>",b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n",76,None),
+        ("no_traversal","index.html","<p>root</p>",b"GET /../index.html HTTP/1.1\r\nHost: localhost\r\n\r\n",76,None),
+        ("no_query","index.html","<p>root</p>",b"GET /?file=index.html HTTP/1.1\r\nHost: localhost\r\n\r\n",76,None),
+        ("host","index.html","<p>root</p>",b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n",76,None),
+        ("length","index.html","<p>root</p>",b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",76,None),
+        ("transfer","index.html","<p>root</p>",b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",76,None),
+        ("trailing","index.html","<p>root</p>",good+b"X",76,None),
+    ]
+    oracle=getattr(f,"http_x86_oracle",None)
+    def port():
+        if not(f.native or oracle):return 18082
+        with socket.socket() as s:s.bind(("127.0.0.1",0));return s.getsockname()[1]
+    def exchange(exe,p,q,body,status,state=None):
+        child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+3
+            while True:
+                assert child.poll() is None,"asset listener prematurely exited"
+                try:
+                    link=os.readlink(f"/proc/{child.pid}/fd/3");inode=link.removeprefix("socket:[").removesuffix("]")
+                    rows=Path("/proc/net/tcp").read_text().splitlines()[1:]
+                    ready=[r.split() for r in rows if r.split()[9]==inode and r.split()[3]=="0A"]
+                    if ready:
+                        assert len(ready)==1 and ready[0][1]==f"0100007F:{p:04X}"
+                        st=Path(f"/proc/{child.pid}/status").read_text()
+                        if "NoNewPrivs:\t1" in st and "Seccomp:\t2" in st:break
+                except FileNotFoundError:pass
+                assert time.monotonic()<deadline;time.sleep(.01)
+            if state is not None:
+                wanted=[]
+                for line in Path(f"/proc/{child.pid}/maps").read_text().splitlines():
+                    region,perms,*_=line.split();lo,hi=(int(x,16) for x in region.split("-"))
+                    if lo<=state and hi>=state+6680:wanted.append(perms)
+                assert wanted==["rw-p"];STATS["asset_live_mapping_checks"]+=1
+            chunks=[]
+            with socket.create_connection(("127.0.0.1",p),timeout=3) as c:
+                c.sendall(q);c.shutdown(socket.SHUT_WR);c.settimeout(5)
+                try:
+                    while True:
+                        data=c.recv(8192)
+                        if not data:break
+                        chunks.append(data)
+                except ConnectionResetError:assert status!=0
+            out,err=child.communicate(timeout=5)
+            b=body.encode()
+            expected=b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+str(len(b)).encode()+b"\r\nConnection: close\r\n\r\n"+b if status==0 else b""
+            assert (child.returncode,b"".join(chunks),out,err)==(status,expected,b"",b""),(child.returncode,status,len(b"".join(chunks)))
+        finally:
+            if child.poll() is None:child.kill();child.communicate()
+    for label,name,body,q,status,mutation in cases:
+        p=port();d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";asset=d/name
+        src.write_text(f'import std.web fn main(){{web.serveAsset({p},"{name}")}}')
+        mf.write_text(f'[security]\ndefault="deny"\n[network.inbound]\ntcp=[{p}]\n')
+        asset.write_bytes(body.encode())
+        ok([f.xeo,"check","--target","linux-aarch64",src])
+        ok([f.xeoc,"--target","linux-aarch64",src] if label=="basename" else [f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/serve";state=inspect_listener(exe,src,mf,p,body,http=True,asset=name)
+        if oracle:
+            old=d/"old";ok([oracle,"build",src,"-o",old])
+        if mutation=="delete":asset.unlink()
+        elif mutation=="change":asset.write_text("REPLACED AFTER BUILD")
+        STATS["asset_value_programs" if status==0 else "asset_bad_requests"]+=1
+        if f.native:
+            exchange(exe,p,q,body,status,state if label=="max" else None)
+            STATS["native_programs_executed"]+=1
+        elif oracle:
+            exchange(old,p,q,body,status)
+            STATS["asset_x86_request_oracles"]+=1
+    # Both build and check reject unsafe/missing sources before output
+    # replacement. Test regular single-link, symlink, hardlink and FIFO.
+    for mode in ["missing","symlink","hardlink","fifo","directory","empty","invalid_utf8","oversize","traversal","absolute","nested","extension","empty_stem","long_name","port_mismatch","many","site"]:
+        d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";asset=d/"index.html";old=d/"old"
+        name={"traversal":"../index.html","absolute":"/index.html","nested":"dir/index.html","extension":"index.htm","empty_stem":".html","long_name":"x"*60+".html"}.get(mode,"index.html")
+        p=18082
+        source=f'import std.web fn main(){{web.serveAsset({18083 if mode=="port_mismatch" else p},"{name}")}}'
+        if mode=="many":source='import std.web fn main(){web.serveAssetMany(18082,"index.html",2)}'
+        if mode=="site":source='import std.web fn main(){web.serveSite(18082,2,"index.html","b.css","c.js")}'
+        src.write_text(source);mf.write_text(f'[security]\ndefault="deny"\n[network.inbound]\ntcp=[{p}]\n')
+        old.write_bytes(b"old artifact")
+        if mode in ["symlink","hardlink"]:
+            other=d/"other.html";other.write_text("other")
+            if mode=="symlink":asset.symlink_to(other)
+            else:os.link(other,asset)
+        elif mode=="fifo":os.mkfifo(asset)
+        elif mode=="directory":asset.mkdir()
+        elif mode!="missing":asset.write_bytes({"empty":b"","invalid_utf8":b"\xff","oversize":b"x"*16385}.get(mode,b"<p>valid</p>"))
+        for cmd in [[f.xeo,"check","--target","linux-aarch64",src],[f.xeo,"build","--target","linux-aarch64",src,"-o",old]]:
+            r=proc(cmd);assert r.returncode!=0,(mode,r.stdout,r.stderr)
+            assert old.read_bytes()==b"old artifact"
+        STATS["asset_source_rejections"]+=1;STATS["rejections"]+=1
+    d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";asset=d/"index.html"
+    src.write_text('import std.web fn main(){web.serveAsset(18082,"index.html")}')
+    mf.write_text('[security]\ndefault="deny"\n[network.inbound]\ntcp=[18082]\n')
+    asset.write_text("<p>unchanged</p>")
+    assert proc([f.xeo,"build","--target","linux-aarch64",src,"-o",asset]).returncode!=0
+    assert asset.read_text()=="<p>unchanged</p>"
+    STATS["asset_source_rejections"]+=1;STATS["rejections"]+=1
 
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
@@ -1697,6 +1812,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     arena_map_probe(f,combined=True)
     listener_corpus(f)
     http_corpus(f)
+    asset_corpus(f)
     for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -1748,10 +1864,11 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
+        if (source.parent/"index.html").is_file():shutil.copyfile(source.parent/"index.html",d/"index.html")
         old=d/"old";new=d/"new";explicit=d/"explicit"
         ok([baseline,"build",src,"-o",old])
         ok([f.xeo,"build",src,"-o",new])
@@ -1762,9 +1879,10 @@ def x86_compare(f,baseline):
         STATS["x86_exact_artifacts"]+=1
         if name=="loopback/serve.xeo":STATS["prior_x86_listener_exact_artifacts"]+=1
         if name=="http_loopback/serve.xeo":STATS["prior_x86_http_exact_artifacts"]+=1
+        if name=="embedded_html/serve.xeo":STATS["prior_x86_asset_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1775,7 +1893,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

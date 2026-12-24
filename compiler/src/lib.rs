@@ -47,6 +47,23 @@ pub fn check_with_asset_loader(
     manifest: Option<&manifest::Manifest>,
     loader: impl FnMut(&str) -> std::result::Result<String, String>,
 ) -> Result<ir::Program> {
+    check_with_target_loader(source,manifest,loader,false)
+}
+/// ARM's closed listener subset rejects unsupported asset forms before
+/// the frontend ever invokes the caller's filesystem snapshot callback.
+pub fn check_aarch64_with_asset_loader(
+    source: &str,
+    manifest: Option<&manifest::Manifest>,
+    loader: impl FnMut(&str) -> std::result::Result<String, String>,
+) -> Result<ir::Program> {
+    check_with_target_loader(source,manifest,loader,true)
+}
+fn check_with_target_loader(
+    source: &str,
+    manifest: Option<&manifest::Manifest>,
+    loader: impl FnMut(&str) -> std::result::Result<String, String>,
+    arm_limited: bool,
+) -> Result<ir::Program> {
     if source.len() > 256 * 1024 {
         return Err(Diagnostic::new(
             "LEX-004",
@@ -104,7 +121,7 @@ pub fn check_with_asset_loader(
         ));
     }
     if ast.network || ast.web {
-        return listener::check(&ast, manifest, loader);
+        return listener::check(&ast, manifest, loader,arm_limited);
     }
     if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {
         return Err(Diagnostic::new(

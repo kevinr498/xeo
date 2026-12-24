@@ -6,7 +6,7 @@ pub const RECV_OFFSET:u64=4120;
 pub const SEND_OFFSET:u64=4632;
 pub const METADATA_MAGIC:[u8;16]=[255,0,88,69,79,45,65,54,52,45,72,84,84,80,254,1];
 pub fn response(l:&Listener)->String {
-    format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",l.payload.len(),l.payload)
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/{}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",if l.asset_name.is_some() {"html"} else {"plain"},l.payload.len(),l.payload)
 }
 const NAMES:[&[u8];6]=[b"GET / HTTP/1.1\r\n",b"host",b"user-agent",b"accept",b"connection",b"close"];
 const LABELS:[&str;6]=[".Lhttp_request_line",".Lhttp_host_name",".Lhttp_user_agent",".Lhttp_accept_name",".Lhttp_connection",".Lhttp_close"];
@@ -65,6 +65,7 @@ pub fn generate(l:&Listener)->String{
     let mut out=head.to_owned();
     let response=response(l);
     writeln!(out,".set .Lhttp_response_len, {}",response.len()).unwrap();
+    writeln!(out,".set .Lhttp_asset, {}",usize::from(l.asset_name.is_some())).unwrap();
     out.push_str(include_str!("aarch64_http.S"));
     out.push_str(".section .rodata\n.balign 8\n.Laddress:\n");
     bytes(&mut out,&raw::sockaddr(l.port));
@@ -100,6 +101,37 @@ mod tests{
         assert!(a.contains(".Lhttp_read:") && a.contains(".Lhttp_send:"));
         for mut q in [p.clone(),p.clone(),p.clone()] {
             q.listener.as_mut().unwrap().connection_budget=Some(1);
+            assert!(crate::aarch64::generate(&q).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod asset_tests{
+    use super::*;
+    #[test]
+    fn single_asset_loader_is_bounded_and_never_called_for_many_or_site(){
+        use std::cell::Cell;
+        let m=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[18082]\n").unwrap();
+        let called=Cell::new(0);
+        let loader=|name:&str|{called.set(called.get()+1);assert_eq!(name,"index.html");Ok("é\0".to_owned())};
+        for src in [
+            "import std.web fn main(){web.serveAssetMany(18082,\"index.html\",2)}",
+            "import std.web fn main(){web.serveSite(18082,1,\"index.html\",\"b.css\",\"c.js\")}",
+            "import std.web fn main(){web.serveAsset(18083,\"index.html\")}",
+            "import std.web fn main(){web.serveAsset(18082,\"../index.html\")}",
+        ]{
+            assert!(crate::check_aarch64_with_asset_loader(src,Some(&m),loader).is_err());
+            assert_eq!(called.get(),0);
+        }
+        let p=crate::check_aarch64_with_asset_loader("import std.web fn main(){web.serveAsset(18082,\"index.html\")}",Some(&m),loader).unwrap();
+        assert_eq!(called.get(),1);
+        let l=p.listener.as_ref().unwrap();
+        assert_eq!(response(l),"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\né\0");
+        assert!(crate::aarch64::validate(&p).is_ok());
+        for i in 0..4 {
+            let mut q=p.clone();let l=q.listener.as_mut().unwrap();
+            match i {0=>l.http=false,1=>l.asset_name=Some("../index.html".into()),2=>l.payload="x".repeat(16385),3=>l.payload.clear(),_=>unreachable!()}
             assert!(crate::aarch64::generate(&q).is_err());
         }
     }

@@ -565,3 +565,65 @@ fn real_kernel_literal_http_filter_partial_send_and_attempt_caps() {
         assert_eq!(r.status.code(),Some(code));assert!(bytes.is_empty());
     }
 }
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_embedded_html_full_snapshot_partial_send_and_cap() {
+    use std::{net::{TcpListener,TcpStream},io::{Read,Write},time::{Instant,Duration}};
+    fn fixture(body:&str)->(u16,String) {
+        let s=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port=s.local_addr().unwrap().port();drop(s);
+        let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]\n")).unwrap();
+        let p=xeo_compiler::check_aarch64_with_asset_loader(&format!("import std.web fn main(){{web.serveAsset({port},\"index.html\")}}"),Some(&m),|name|{
+            assert_eq!(name,"index.html");Ok(body.to_owned())
+        }).unwrap();
+        (port,aarch64::generate(&p).unwrap())
+    }
+    fn exchange(port:u16,asm:&str)->(Output,Vec<u8>){
+        let client=std::thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1",port)) {
+                    Ok(mut c)=>{
+                        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                        let mut b=Vec::new();
+                        if let Err(e)=c.read_to_end(&mut b){assert_eq!(e.kind(),std::io::ErrorKind::ConnectionReset);}
+                        return b;
+                    }
+                    Err(_)=>{assert!(Instant::now()<deadline,"HTML listener not ready");std::thread::sleep(Duration::from_millis(10));}
+                }
+            }
+        });
+        let out=run_asm(asm);(out,client.join().unwrap())
+    }
+    let body="é\0abc\r\n".repeat(2048);
+    assert_eq!(body.len(),16384);
+    let expected=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n{body}").into_bytes();
+    let (port,asm)=fixture(&body);
+    let (r,b)=exchange(port,&asm);assert!(r.status.success());assert_eq!(b,expected);
+    let marker="  mov x3,#0x4000";
+    for (cap,status) in [(600,0),(128,74)] {
+        let (port,asm)=fixture(&body);assert_eq!(asm.matches(marker).count(),1);
+        // Actual individual send requests reduced, not simulated return
+        // values. Remaining advancement uses the real kernel byte count.
+        let modified=asm.replace(marker,&format!("  cmp x2,#{cap}\n  b.ls .Ltest_send_len_ok\n  mov x2,#{cap}\n.Ltest_send_len_ok:\n{marker}"));
+        let (r,b)=exchange(port,&modified);
+        assert_eq!(r.status.code(),Some(status));
+        if status==0{assert_eq!(b,expected);}else{assert_eq!(b,expected[..4096]);}
+    }
+    let sealed=".Llistener_sealed:\n";
+    for nr in [25,56,57,61,63,64,92,198,203,221,222,436,437]{
+        let (_,asm)=fixture("<p>root</p>");
+        let injected=asm.replace(sealed,&format!("{sealed}  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  b .Lexit\n"));
+        assert_eq!(run_asm(&injected).status.signal(),Some(31),"syscall {nr}");
+    }
+    for (reg,value) in [("x2","2049"),("x0","3"),("x3","0")] {
+        let (_,asm)=fixture("<p>root</p>");
+        let injection=format!("{sealed}  mov x0,#4\n  adrp x1,.Lhttp_send_chunk\n  add x1,x1,:lo12:.Lhttp_send_chunk\n  mov x2,#16\n  mov x3,#0x4000\n  mov x4,xzr\n  mov x5,xzr\n  mov {reg},#{value}\n  mov x8,#206\n  svc #0\n  b .Lexit\n");
+        assert_eq!(run_asm(&asm.replace(sealed,&injection)).status.signal(),Some(31));
+    }
+}

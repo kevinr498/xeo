@@ -267,7 +267,11 @@
   adrp x19,.Lpayload
   add x19,x19,:lo12:.Lpayload
   mov x20,#.Lhttp_response_len
+  .if .Lhttp_asset
+  mov x21,#32
+  .else
   mov x21,#16
+  .endif
 .Lhttp_send:
   cbz x20,.Lhttp_success
   cbz x21,.Lsend_fail
@@ -275,12 +279,22 @@
   mov x0,#4
   bl .Lhttp_poll
   cbz x0,.Lsend_fail
+  .if .Lhttp_asset
+  mov x28,#2048
+  cmp x20,x28
+  csel x28,x20,x28,ls
+  .else
   cmp x20,#2048
   b.hi .Lsend_fail
+  .endif
   mov x9,x19
   adrp x10,.Lhttp_send_chunk
   add x10,x10,:lo12:.Lhttp_send_chunk
+  .if .Lhttp_asset
+  mov x11,x28
+  .else
   mov x11,x20
+  .endif
 .Lhttp_copy_send:
   ldrb w12,[x9],#1
   strb w12,[x10],#1
@@ -289,7 +303,11 @@
   mov x0,#4
   adrp x1,.Lhttp_send_chunk
   add x1,x1,:lo12:.Lhttp_send_chunk
+  .if .Lhttp_asset
+  mov x2,x28
+  .else
   mov x2,x20
+  .endif
   mov x3,#0x4000
   mov x4,xzr
   mov x5,xzr
@@ -301,7 +319,11 @@
   b.eq .Lhttp_send
   cmp x0,#0
   b.le .Lsend_fail
+  .if .Lhttp_asset
+  cmp x0,x28
+  .else
   cmp x0,x20
+  .endif
   b.hi .Lsend_fail
   add x19,x19,x0
   sub x20,x20,x0

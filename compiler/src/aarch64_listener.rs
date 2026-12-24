@@ -14,7 +14,9 @@ pub fn validate(p: &Program) -> Result<()> {
     let l=p.listener.as_ref().ok_or_else(bad)?;
     if p.stdout || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
         || p.main!=0 || p.functions.len()!=1 || l.port==0 || l.payload.is_empty()
-        || l.payload.len()>1024 || l.asset_name.is_some()
+        || (if let Some(name)=&l.asset_name {
+            !l.http || !crate::valid_asset_name(name) || l.payload.len()>crate::MAX_ASSET_BYTES
+        } else {l.payload.len()>1024})
         || l.connection_budget.is_some() || !l.site_assets.is_empty() {
         return Err(bad());
     }

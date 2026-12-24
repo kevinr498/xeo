@@ -25,6 +25,8 @@ pub(crate) fn link(
     stdout: bool,
     arena: bool,
     listener: Option<&xeo_compiler::ir::Listener>,
+    manifest_evidence:Option<&[u8]>,
+    asset_evidence:Option<&[u8]>,
 ) -> Result<(), String> {
     let (assembler, linker) = if native_host() {
         ("as", "ld")
@@ -63,7 +65,11 @@ pub(crate) fn link(
         if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
         let state=validate_elf_region(&bytes,Some(if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
             .ok_or("error[BUILD-004]: missing ARM listener state")?;
-        validate_listener_evidence(&bytes,l,state)
+        validate_listener_evidence(&bytes,l,state)?;
+        if l.asset_name.is_some() {
+            validate_asset_readonly_evidence(&bytes,manifest_evidence,asset_evidence)?;
+        }
+        Ok(())
     } else {
         validate_elf_bytes(&bytes, arena)?;
         validate_embedded_policy(&bytes, stdout)
@@ -339,6 +345,61 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
     validate_filter_bytes(b,&filter)
 }
 
+// The checked listener response binds the entire original asset payload;
+// additionally require both source-derived evidence records to be loaded
+// immutable bytes, not merely present in an unallocated ELF tail.
+fn validate_asset_readonly_evidence(b:&[u8],manifest:Option<&[u8]>,asset:Option<&[u8]>)->Result<(),String>{
+    let bad=||"error[BUILD-004]: immutable ARM asset or manifest evidence missing from loaded image".to_owned();
+    let records=[manifest.ok_or_else(bad)?,asset.ok_or_else(bad)?];
+    let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
+    let phoff=get64(32) as usize;
+    let n=u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
+    for record in records {
+        if record.is_empty(){return Err(bad());}
+        let mut found=false;
+        for j in 0..n{
+            let h=phoff+j*56;
+            let kind=u32::from_le_bytes(b[h..h+4].try_into().unwrap());
+            let fl=u32::from_le_bytes(b[h+4..h+8].try_into().unwrap());
+            if kind!=1 || fl&2!=0 || fl&4==0{continue;}
+            let off=get64(h+8) as usize;let size=get64(h+32) as usize;
+            if b[off..off+size].windows(record.len()).any(|v|v==record){found=true;break;}
+        }
+        if !found{return Err(bad());}
+    }
+    Ok(())
+}
+pub(crate) fn asset_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,name:&str,asset_sha:&str,len:usize,response_len:usize)->String{
+    // Inherit this exact closed HTTP authority list. Only evidence and
+    // send-attempt budget differ for the immutable compile-time asset.
+    http_security(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,port,len,response_len)
+        .replace("\"profile\": \"loopback-http-literal-v1\"","\"profile\": \"loopback-http-asset-v1\"")
+        .replace("\"http_send_attempts_max\": 16","\"http_send_attempts_max\": 32")
+        .replace("16 half-second readiness attempts each read/send phase","16 read and 32 send half-second readiness attempts")
+        .replace("Trusted one-shot loopback GET / HTTP/1.1 literal response only; no TLS, general network or application code","Trusted one-shot loopback GET / HTTP/1.1 compile-time HTML snapshot only; stable trusted build tree required; no runtime filesystem, directory routing, HTML sanitization, TLS, general network or application code")
+        .replace("  \"payload_bytes\":", &format!("  \"embedded_asset\": {{\"name\": \"{name}\", \"sha256\": \"{asset_sha}\", \"bytes\": {len}, \"mime\": \"text/html; charset=utf-8\"}},\n  \"payload_bytes\":"))
+}
+pub(crate) fn asset_verification(sha:&str)->String{
+    http_verification(sha)
+      .replace("exact approved port and literal HTTP root entry","exact approved port and single literal HTML basename")
+      .replace("exact immutable sockaddr, root response and strict grammar table bytes","exact immutable sockaddr, HTML snapshot response, loaded manifest and asset digest records, strict grammar table bytes")
+      .replace("16 send attempts and complete bounded response advancement","32 send attempts, at most 2048 bytes per send, complete bounded response advancement")
+}
+pub(crate) fn asset_sbom(sha:&str,name:&str,asset_sha:&str,len:usize)->String{
+    format!(r#"{{
+  "format": "xeo-bootstrap-inventory-v1",
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "components": [{{"name":"Xeo generated AArch64 static one-shot embedded HTML runtime","version":"{}"}},{{"name":"{name}","sha256":"{asset_sha}","bytes":{len},"mime":"text/html; charset=utf-8"}}],
+  "dynamically_linked_libraries": [],
+  "note": "minimal native component inventory, not a full SPDX/CycloneDX package SBOM"
+}}
+"#,env!("CARGO_PKG_VERSION"))
+}
+pub(crate) fn asset_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,name:&str,asset_sha:&str,len:usize)->String{
+    provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
+        .replace("  \"compiler_version\":",&format!("  \"embedded_asset\": {{\"name\": \"{name}\", \"sha256\": \"{asset_sha}\", \"bytes\": {len}, \"mime\": \"text/html; charset=utf-8\"}},\n  \"compiler_version\":"))
+}
 pub(crate) fn http_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize,response_len:usize)->String {
     format!(r#"{{
   "profile": "loopback-http-literal-v1",
@@ -714,6 +775,38 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn html_asset_exact_loaded_immutable_evidence_and_response(){
+        use xeo_compiler::{aarch64_http as http,aarch64_listener as net};
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,160,6680);put64(&mut b,168,65536);put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);
+        put64(&mut b,sh+32,6680);put64(&mut b,sh+48,65536);
+        let l=xeo_compiler::ir::Listener{port:18082,payload:"é\0".into(),http:true,asset_name:Some("index.html".into()),connection_budget:None,site_assets:vec![]};
+        let response=http::response(&l);let grammar=http::grammar(l.port);
+        b[256..272].copy_from_slice(&net::sockaddr(l.port));b[272..272+response.len()].copy_from_slice(response.as_bytes());b[512..512+grammar.len()].copy_from_slice(&grammar);
+        b[704..720].copy_from_slice(&http::METADATA_MAGIC);put64(&mut b,720,0x400100);put64(&mut b,728,0x400110);put64(&mut b,736,0x400200);
+        let filter=http::expected_filter_bytes(0x420000).unwrap();let desc=744+filter.len();
+        b[744..desc].copy_from_slice(&filter);put16(&mut b,desc,(filter.len()/8) as u16);put64(&mut b,desc+8,0x4002e8);
+        let manifest=b"XEO_CAPABILITY_POLICY_V1\0canonical\0";
+        let asset=b"XEO_EMBEDDED_ASSET_V1\0index.html\03\0digest\0";
+        b[3000..3000+manifest.len()].copy_from_slice(manifest);b[3100..3100+asset.len()].copy_from_slice(asset);
+        assert_eq!(validate_elf_region(&b,Some(6680)),Ok(Some(0x420000)));
+        assert!(validate_listener_evidence(&b,&l,0x420000).is_ok());
+        assert!(validate_asset_readonly_evidence(&b,Some(manifest),Some(asset)).is_ok());
+        assert!(validate_asset_readonly_evidence(&b,None,Some(asset)).is_err());
+        for (record,off) in [(manifest.as_slice(),3000),(asset.as_slice(),3100)]{
+            let mut broken=b.clone();broken[off]^=1;
+            broken.extend_from_slice(record);
+            assert!(validate_asset_readonly_evidence(&broken,Some(manifest),Some(asset)).is_err());
+        }
+        b[272+response.len()-1]^=1;
+        assert!(validate_listener_evidence(&b,&l,0x420000).is_err());
+    }
+
     #[test]
     fn literal_http_exact_response_grammar_state_and_filter() {
         use xeo_compiler::{aarch64_http as http,aarch64_listener as net};
