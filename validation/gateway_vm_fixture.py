@@ -89,6 +89,7 @@ APT::Get::List-Cleanup "false";
 ''')
         self.env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C","APT_CONFIG":str(cfg)}
         self.packages={}
+        self.rebased_aliases=[]
         call(["/usr/bin/apt-get","update"],env=self.env,timeout=240)
     def candidate(self,name):
         require(re.fullmatch(r"[a-z0-9][a-z0-9.+-]{0,100}",name),"unexpected apt package name")
@@ -124,6 +125,13 @@ APT::Get::List-Cleanup "false";
         dest.mkdir(mode=0o700,exist_ok=True)
         for name in sorted(set(names)):
             call(["/usr/bin/dpkg-deb","-x",self.download(name),dest],timeout=120)
+            # Debian package absolute symlinks are absolute *within the
+            # installed filesystem*, not the runner. Rebase them in this
+            # private extraction immediately, before later package extraction
+            # or any dynamic loader can traverse them.
+            for entry in rebase_package_aliases(dest):
+                self.rebased_aliases.append({"package":name,**entry})
+            require(len(self.rebased_aliases)<=4096,"package alias receipt exceeds bound")
     def qemu_names(self):
         wanted={"qemu-system-x86","qemu-system-common","qemu-system-data","seabios","libc6"}
         simulated=call(["/usr/bin/apt-get","-s","--no-install-recommends","install",*sorted(wanted)],env=self.env)
@@ -143,16 +151,110 @@ APT::Get::List-Cleanup "false";
                 found.update(re.findall(r"\blinux-image-([0-9][a-z0-9.+-]+-generic)\b",line))
         require(len(found)==1,"ambiguous signed official kernel release")
         return found.pop()
+def package_root(root):
+    root=Path(root)
+    require(root.is_absolute() and root.is_dir() and not root.is_symlink(),
+            "invalid private package root")
+    return root.resolve(strict=True)
+def lexical_link_target(parent,target):
+    # A package may use legitimate relative ../ links, but only within its
+    # own installed root; absolute targets are rooted there as well.
+    path=Path(target)
+    require(bool(target) and len(target)<=4096,"invalid package symlink target")
+    parts=list(path.parts)
+    absolute=path.is_absolute()
+    stack=[] if absolute else list(parent)
+    for piece in (parts[1:] if absolute else parts):
+        if piece in ("","."):continue
+        if piece=="..":
+            require(bool(stack),"package symlink traversal outside extraction root")
+            stack.pop()
+        else:stack.append(piece)
+    return tuple(stack)
+def confined_path(root,relative):
+    """Resolve every actual path component and link, never in host root."""
+    root=package_root(root)
+    relative=Path(relative)
+    require(not relative.is_absolute() and ".." not in relative.parts and relative.parts,
+            "invalid relative extracted package path")
+    remaining=list(relative.parts);stack=[];hops=0
+    while remaining:
+        piece=remaining.pop(0)
+        if piece in ("","."):continue
+        if piece=="..":
+            require(bool(stack),"package symlink traversal outside extraction root")
+            stack.pop();continue
+        candidate=root.joinpath(*stack,piece)
+        m=candidate.lstat()  # deliberately never follows links
+        if stat.S_ISLNK(m.st_mode):
+            hops+=1
+            require(hops<=40,"package symlink cycle or hop limit")
+            target=os.readlink(candidate)
+            require(bool(target) and len(target)<=4096,"invalid package symlink target")
+            target_path=Path(target)
+            # Follow actual components (including link/.. semantics), not a
+            # lexically collapsed target that could hide an intermediate link.
+            if target_path.is_absolute():
+                stack=[];new=list(target_path.parts[1:])
+            else:new=list(target_path.parts)
+            remaining=new+remaining
+            require(len(remaining)<=4096,"package symlink component bound exceeded")
+        else:
+            require(not remaining or stat.S_ISDIR(m.st_mode),"non-directory package path component")
+            stack.append(piece)
+    return root.joinpath(*stack)
+def rebase_package_aliases(root):
+    """Only private extracted-tree links; do not resolve absent targets via host."""
+    root=package_root(root)
+    rebased=[]
+    aliases=[]
+    # Never descend a symlink directory, even if a signed package contains
+    # an absolute usrmerge alias that also happens to exist on the runner.
+    for here,dirs,files in os.walk(root,followlinks=False):
+        for name in sorted(dirs+files):
+            path=Path(here)/name
+            if not path.is_symlink():continue
+            aliases.append(path.relative_to(root))
+            target=os.readlink(path)
+            parent=path.parent.relative_to(root).parts
+            # Validate even relative targets lexically against the root, but
+            # preserve the original relative link's actual lookup semantics.
+            # For an absolute target preserve each component incl. '..';
+            # the confined resolver will validate actual hops at use.
+            lexical_link_target(parent,target)
+            if Path(target).is_absolute():
+                raw_parts=Path(target).parts[1:]
+                # Convert the root prefix without collapsing component '..'.
+                prefix=[".."]*len(parent)
+                relative="/".join(prefix+list(raw_parts)) or "."
+                path.unlink();path.symlink_to(relative)
+                rebased.append({"path":str(path.relative_to(root)),"target":target})
+    # Audit every existing alias using the actual component-by-component
+    # resolver. Some package references are legitimately dangling until a
+    # later dependency is extracted; re-audit after every extraction. A
+    # resolved escape or cycle is never permitted.
+    for alias in aliases:
+        try:confined_path(root,alias)
+        except FileNotFoundError:pass
+    return rebased
 def locate(root,*relative):
     for name in relative:
-        p=root/name
-        if p.is_file():
-            real=p.resolve(strict=True)
-            require(real.is_relative_to(root),"extracted executable resolves outside package root")
-            return real
-    raise RuntimeError("missing extracted package file "+str(relative))
+        try:
+            p=confined_path(root,name)
+        except FileNotFoundError:
+            continue
+        require(stat.S_ISREG(p.lstat().st_mode),"extracted package path not a regular file: "+name)
+        return p
+    raise RuntimeError("missing confined extracted package file "+str(relative))
 def library_path(root):
-    return ":".join(str(root/p) for p in ("usr/lib/x86_64-linux-gnu","lib/x86_64-linux-gnu"))
+    dirs=[]
+    for name in ("usr/lib/x86_64-linux-gnu","lib/x86_64-linux-gnu"):
+        try:p=confined_path(root,name)
+        except FileNotFoundError:continue
+        require(stat.S_ISDIR(p.lstat().st_mode),"extracted library path is not a directory")
+        if str(p) not in dirs:dirs.append(str(p))
+    require(bool(dirs),"no confined extracted library search directory")
+    return ":".join(dirs)
 def copy_bytes(src,dst):
     dst.parent.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(src,dst);dst.chmod(src.stat().st_mode&0o777)
@@ -180,7 +282,14 @@ def elf_copy(src,guest,dest,tools,loader,manifest):
             # absolute loader listing is not a normal dependency.
             continue
         require(re.fullmatch(r"[a-zA-Z0-9_.+-]{1,128}",name),"unexpected shared library name")
-        original=Path(path).resolve(strict=True)
+        selected=Path(path)
+        if selected.is_relative_to(tools):
+            original=confined_path(tools,selected.relative_to(tools))
+        else:
+            # A direct runner library selected by the trusted loader is
+            # existing documented support; never interpret an extraction
+            # symlink as a host fallback.
+            original=selected.resolve(strict=True)
         require(original.is_file(),"nonregular guest library dependency")
         lib=guest/"lib/x86_64-linux-gnu"/name
         digest=sha(original)
@@ -531,6 +640,7 @@ def main():
         if apt is not None:
             receipt["official_archive_keyring_sha256"]=apt.key_hash
             receipt["signed_index_locked_packages"]=apt.packages
+            receipt["rebased_signed_package_aliases"]=apt.rebased_aliases
         receipt["runner_host_after"]=record_host()
         receipt["runner_host_unchanged"]=receipt["runner_host_after"]==host_before
         if not receipt["runner_host_unchanged"]:
@@ -541,6 +651,9 @@ def main():
             "actual_readback","guest_boot_id","guest_kernel_release","guest_initial_loopback_only","guest_pid1_verified",
             "guest_outer_netns","guest_gateway_netns","duplicate_refused","guest_forwarding_remained_disabled",
             "deployment_ready","conntrack_limit_enforced")},sort_keys=True))
+        if receipt["status"]!="passed" and apt is not None:
+            print(json.dumps({"signed_package_alias_count":len(apt.rebased_aliases),
+                "signed_package_alias_excerpt":[{k:v[:256] for k,v in x.items()} for x in apt.rebased_aliases[:24]]},sort_keys=True))
         if receipt["status"]!="passed" and (evidence/"guest-serial.log").exists():
             # Only synthetic guest serial, bounded final diagnostic.
             serial=(evidence/"guest-serial.log").read_bytes()[-2500:].decode("ascii",errors="replace")

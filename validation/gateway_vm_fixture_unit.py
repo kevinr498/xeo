@@ -81,6 +81,52 @@ def main():
         row[kind][field]=value
         refused(lambda:validate(fake_serial(changed)))
     refused(lambda:validate(text.replace('"op": "=="','"op": "==", "op": "=="')))
+    # Real Linux filesystem signed-package-layout analogues: absolute
+    # usrmerge aliases are guest-root paths, even if their target exists on
+    # the runner; legitimate internal ../ is allowed, escape and cycles deny.
+    with tempfile.TemporaryDirectory() as d:
+        root=Path(d)/"pkg";root.mkdir()
+        (root/"usr/bin").mkdir(parents=True)
+        (root/"usr/lib/x86_64-linux-gnu").mkdir(parents=True)
+        (root/"usr/bin/kmod").write_bytes(b"synthetic-package-kmod")
+        (root/"usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2").write_bytes(b"synthetic-loader")
+        (root/"bin").symlink_to("/usr/bin")
+        (root/"lib").symlink_to("usr/lib")
+        (root/"usr/bin/depmod").symlink_to("/bin/kmod")
+        (root/"usr/lib/x86_64-linux-gnu/alias").symlink_to("../../bin/kmod")
+        assert f.locate(root,"bin/kmod").read_bytes()==b"synthetic-package-kmod"
+        assert f.locate(root,"usr/bin/depmod").read_bytes()==b"synthetic-package-kmod"
+        assert f.locate(root,"lib/x86_64-linux-gnu/alias").read_bytes()==b"synthetic-package-kmod"
+        (root/"runner-only").symlink_to("/etc/passwd")
+        refused(lambda:f.locate(root,"runner-only"))
+        (root/"bad").symlink_to("../../etc/passwd")
+        refused(lambda:f.locate(root,"bad"))
+        refused(lambda:f.rebase_package_aliases(root))
+        (root/"bad").unlink()
+        (root/"bad").symlink_to("/../../etc/passwd")
+        refused(lambda:f.locate(root,"bad"))
+        (root/"bad").unlink()
+        (root/"cycle-a").symlink_to("cycle-b")
+        (root/"cycle-b").symlink_to("cycle-a")
+        refused(lambda:f.locate(root,"cycle-a"))
+        refused(lambda:f.rebase_package_aliases(root))
+        (root/"cycle-a").unlink();(root/"cycle-b").unlink()
+        # Lexically safe links can escape only after a shallower link is
+        # followed; the actual-hop audit rejects such a combined traversal.
+        (root/"usr/bin/shallow").symlink_to("../..")
+        (root/"usr/bin/combined").symlink_to("shallow/../etc/passwd")
+        refused(lambda:f.locate(root,"usr/bin/combined"))
+        refused(lambda:f.rebase_package_aliases(root))
+        (root/"usr/bin/combined").unlink();(root/"usr/bin/shallow").unlink()
+        rebased=f.rebase_package_aliases(root)
+        (root/"new-bin").symlink_to("/usr/bin")
+        rebased=f.rebase_package_aliases(root)
+        assert any(x["path"]=="new-bin" and x["target"]=="/usr/bin" for x in rebased)
+        assert (root/"bin/kmod").resolve()==root/"usr/bin/kmod"
+        assert f.locate(root,"usr/bin/depmod").read_bytes()==b"synthetic-package-kmod"
+        assert not (root/"runner-only").exists()
+        refused(lambda:f.locate(root,"runner-only"))
+        assert f.library_path(root)==str(root/"usr/lib/x86_64-linux-gnu")
     # Rootless newc test verifies actual archive-only console/null metadata,
     # deterministic bytes and that no host device nodes were created.
     with tempfile.TemporaryDirectory() as d:
