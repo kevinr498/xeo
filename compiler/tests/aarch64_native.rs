@@ -197,3 +197,24 @@ fn real_kernel_aggregate_padding_and_invalid_tag() {
     assert_eq!(r.status.signal(), Some(5)); // A64 BRK => Linux SIGTRAP.
     assert!(r.stdout.is_empty());
 }
+
+// Test-only trusted assembly check, never exposed to Xeo source. Verify
+// actual ARM move-source clearing without claiming secure zeroization.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_affine_move_clears_source_slot() {
+    let asm = generate("import std.io fn main(){let a=own(42) let b=a io.println(take(b))}");
+    let store = "  str xzr, [x9]";
+    assert_eq!(asm.matches(store).count(), 2);
+    let checked = asm.replacen(
+        store,
+        "  str xzr, [x9]\n  ldr x10, [x9]\n  cbnz x10, .Larithmetic_fail",
+        1,
+    );
+    let r = run_asm(&checked);
+    assert!(r.status.success(), "{:?}", r.status);
+    assert_eq!(r.stdout, b"42\n");
+}

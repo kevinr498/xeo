@@ -44,7 +44,7 @@ fn primitive(p: &Primitive) -> bool {
 fn scalar(t: &Type) -> bool {
     matches!(t, Type::Primitive(p) if primitive(p))
 }
-fn value(t: &Type) -> bool {
+fn copy_value(t: &Type) -> bool {
     match t {
         Type::Primitive(p) | Type::Nominal { repr: p, .. } => primitive(p),
         Type::Struct { words, .. } | Type::Enum { words, .. } => (1..=8).contains(words),
@@ -69,12 +69,22 @@ fn value(t: &Type) -> bool {
     }
 }
 
+// Logical affine scalar wrapper: still exactly one qword, never a
+// resource handle or borrowed pointer. Copyable payload identity is exact.
+fn owned_value(t: &Type) -> bool {
+    matches!(t, Type::Owned(inner)
+        if matches!(inner.as_ref(), Type::Primitive(p) | Type::Nominal {repr:p,..} if primitive(p)))
+}
+fn value(t: &Type) -> bool {
+    copy_value(t) || owned_value(t)
+}
+
 // References are not values. Only an exact one-word parameter slot can
 // hold a compiler-generated call-scoped address; no arrays, owners, other
 // references or Unit pointees are admitted in this historical source subset.
 fn reference_type(t: &Type) -> bool {
     matches!(t, Type::Reference { pointee, .. }
-        if value(pointee) && !matches!(pointee.as_ref(), Type::Array { .. }))
+        if copy_value(pointee) && !matches!(pointee.as_ref(), Type::Array { .. }))
 }
 fn parameter(t: &Type) -> bool {
     value(t) || reference_type(t)
@@ -82,7 +92,10 @@ fn parameter(t: &Type) -> bool {
 
 // Every initialized word records its whole-value root and exact type. A
 // reference to an interior word cannot masquerade as a different local.
-type Slots = Vec<Option<(usize, Type)>>;
+// Availability is separate from stored representation identity: an unavailable
+// Owned slot can be reinitialized with exactly its original type, not reused
+// as a different object. Ordinary values and pointer parameters stay live.
+type Slots = Vec<Option<(usize, Type, bool)>>;
 fn slot_range(slot: usize, ty: &Type, limit: usize) -> Result<std::ops::Range<usize>> {
     require(parameter(ty), "unsupported local representation")?;
     let end = slot
@@ -93,11 +106,15 @@ fn slot_range(slot: usize, ty: &Type, limit: usize) -> Result<std::ops::Range<us
 }
 fn set_slot(slots: &mut Slots, slot: usize, ty: &Type, fresh: bool) -> Result<()> {
     let range = slot_range(slot, ty, slots.len())?;
-    let entry = (slot, ty.clone());
+    let entry = (slot, ty.clone(), true);
     require(
-        range
-            .clone()
-            .all(|i| slots[i].is_none() || (!fresh && slots[i].as_ref() == Some(&entry))),
+        range.clone().all(|i| {
+            slots[i].is_none()
+                || (!fresh
+                    && slots[i]
+                        .as_ref()
+                        .is_some_and(|(root, actual, _)| *root == slot && actual == ty))
+        }),
         "overlapping or mistyped local storage",
     )?;
     for i in range {
@@ -111,7 +128,7 @@ fn read_slot(slots: &Slots, slot: usize, ty: &Type) -> Result<()> {
         range.all(|i| {
             slots[i]
                 .as_ref()
-                .is_some_and(|(root, actual)| *root == slot && actual == ty)
+                .is_some_and(|(root, actual, live)| *root == slot && actual == ty && *live)
         }),
         "unavailable or mistyped local",
     )
@@ -120,7 +137,7 @@ fn read_reference(slots: &Slots, slot: usize, expected: &Type, write: bool) -> R
     let ty = slots
         .get(slot)
         .and_then(Option::as_ref)
-        .map(|(_, t)| t)
+        .map(|(_, t, _)| t)
         .ok_or_else(|| unsupported("unavailable reference parameter"))?;
     require(
         reference_type(ty),
@@ -135,10 +152,30 @@ fn read_reference(slots: &Slots, slot: usize, expected: &Type, write: bool) -> R
 }
 fn merge_slots(dst: &mut Slots, other: &Slots) {
     for (a, b) in dst.iter_mut().zip(other) {
-        if a != b {
-            *a = None;
+        match (a.as_mut(), b.as_ref()) {
+            (Some((ar, at, live)), Some((br, bt, other_live))) if ar == br && at == bt => {
+                *live &= *other_live;
+            }
+            _ => *a = None,
         }
     }
+}
+// The incoming lexical roots remain addressable; branch-local declarations
+// cannot become fresh outer roots. Reinitialization on all continuing paths
+// may restore a previously moved owner (unlike an availability intersection
+// with the prebranch state).
+fn retain_outer(slots: &mut Slots, continuing: &Slots) {
+    for (before, after) in slots.iter_mut().zip(continuing) {
+        if let Some((root, ty, _)) = before {
+            *before = after.clone().filter(|(r, t, _)| r == root && t == ty);
+        }
+    }
+}
+fn owners_preserved(before: &Slots, after: &Slots) -> bool {
+    before
+        .iter()
+        .zip(after)
+        .all(|(b, a)| !b.as_ref().is_some_and(|(_, t, _)| owned_value(t)) || b == a)
 }
 fn aggregate_range(
     offset: usize,
@@ -146,7 +183,10 @@ fn aggregate_range(
     words: usize,
     minimum: usize,
 ) -> Result<std::ops::Range<usize>> {
-    require(value(ty) && offset >= minimum, "invalid aggregate subvalue")?;
+    require(
+        copy_value(ty) && offset >= minimum,
+        "invalid aggregate subvalue",
+    )?;
     slot_range(offset, ty, words)
 }
 
@@ -219,7 +259,11 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             set_slot(&mut slots, next, ty, true)?;
             next += ty.words();
         }
-        validate_stmts(p, f, &mut slots, &f.body)?;
+        let terminal = validate_stmts(p, f, &mut slots, &f.body)?;
+        require(
+            f.result == Type::Unit || terminal,
+            "missing guaranteed return",
+        )?;
         require(
             ir::scratch_words(&f.body) == f.scratch,
             "invalid aggregate scratch plan",
@@ -230,7 +274,7 @@ pub fn validate(p: &ir::Program) -> Result<()> {
 
 fn validate_fields(
     p: &ir::Program,
-    slots: &Slots,
+    slots: &mut Slots,
     ty: &Type,
     tag: Option<usize>,
     fields: &[(usize, Expr)],
@@ -285,7 +329,7 @@ fn validate_fields(
     )
 }
 
-fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
+fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
     require(
         value(&e.ty) || e.ty == Type::Unit,
         "unsupported expression representation",
@@ -306,7 +350,16 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
         }
         E::Bool(_) => require(e.ty == Type::BOOL, "invalid Bool literal"),
         E::String(_) => require(e.ty == Type::STRING, "invalid String literal"),
-        E::Local(slot) => read_slot(slots, *slot, &e.ty),
+        E::Local(slot) => {
+            require(copy_value(&e.ty), "affine local must be moved, not copied")?;
+            read_slot(slots, *slot, &e.ty)
+        }
+        E::MoveLocal(slot) => {
+            require(owned_value(&e.ty), "only scalar Owned values can move")?;
+            read_slot(slots, *slot, &e.ty)?;
+            slots[*slot].as_mut().expect("validated live owner").2 = false;
+            Ok(())
+        }
         E::Call(id, args) => {
             let f = p
                 .functions
@@ -409,8 +462,10 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
                 (&v.ty, &e.ty)
             };
             require(
-                matches!(nominal, Type::Nominal { repr: p, .. } if *repr == Type::Primitive(*p)),
-                "invalid nominal representation conversion",
+                matches!(nominal, Type::Nominal { repr: p, .. } if *repr == Type::Primitive(*p))
+                    || (owned_value(nominal)
+                        && matches!(nominal,Type::Owned(inner) if inner.as_ref() == repr)),
+                "invalid nominal or Owned representation conversion",
             )
         }
         E::Print(arg) => {
@@ -445,7 +500,13 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
         }
         E::Binary(op, a, b) => {
             validate_expr(p, slots, a)?;
-            validate_expr(p, slots, b)?;
+            if matches!(op, Bin::And | Bin::Or) {
+                let mut rhs = slots.clone();
+                validate_expr(p, &mut rhs, b)?;
+                merge_slots(slots, &rhs);
+            } else {
+                validate_expr(p, slots, b)?;
+            }
             require(a.ty == b.ty, "invalid binary operand types")?;
             match op {
                 Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem => require(
@@ -466,7 +527,7 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
             }
         }
         _ => Err(unsupported(
-            "unsupported expression (escaping reference, ownership, arena, heap or other expression)",
+            "unsupported expression (escaping reference, arena, heap or other expression)",
         )),
     }
 }
@@ -476,8 +537,13 @@ fn validate_stmts(
     f: &ir::Function,
     slots: &mut Slots,
     body: &[ir::Stmt],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut terminal = false;
     for stmt in body {
+        require(
+            !terminal,
+            "unreachable IR statement after guaranteed return",
+        )?;
         match stmt {
             S::Store(slot, e) => {
                 validate_expr(p, slots, e)?;
@@ -486,7 +552,10 @@ fn validate_stmts(
             }
             S::StoreRef(slot, e) => {
                 validate_expr(p, slots, e)?;
-                require(value(&e.ty), "reference store requires by-value pointee")?;
+                require(
+                    copy_value(&e.ty),
+                    "reference store requires by-value pointee",
+                )?;
                 read_reference(slots, *slot, &e.ty, true)?;
             }
             S::Expr(e) => validate_expr(p, slots, e)?,
@@ -497,22 +566,40 @@ fn validate_stmts(
                 } else {
                     require(f.result == Type::Unit, "missing return value")?;
                 }
+                terminal = true;
             }
             S::If(c, yes, no) => {
                 validate_expr(p, slots, c)?;
                 require(c.ty == Type::BOOL, "non-Bool condition")?;
                 let mut a = slots.clone();
                 let mut b = slots.clone();
-                validate_stmts(p, f, &mut a, yes)?;
-                validate_stmts(p, f, &mut b, no)?;
-                merge_slots(&mut a, &b);
-                *slots = a;
+                let ra = validate_stmts(p, f, &mut a, yes)?;
+                let rb = validate_stmts(p, f, &mut b, no)?;
+                match (ra, rb) {
+                    (true, true) => terminal = true,
+                    (true, false) => retain_outer(slots, &b),
+                    (false, true) => retain_outer(slots, &a),
+                    (false, false) => {
+                        merge_slots(&mut a, &b);
+                        retain_outer(slots, &a);
+                    }
+                }
             }
             S::While(c, block) => {
+                let before = slots.clone();
                 validate_expr(p, slots, c)?;
                 require(c.ty == Type::BOOL, "non-Bool loop condition")?;
+                require(
+                    owners_preserved(&before, slots),
+                    "loop condition changes affine availability",
+                )?;
                 let mut loop_slots = slots.clone();
-                validate_stmts(p, f, &mut loop_slots, block)?;
+                let returns = validate_stmts(p, f, &mut loop_slots, block)?;
+                require(
+                    returns || owners_preserved(&before, &loop_slots),
+                    "loop backedge changes affine availability",
+                )?;
+                *slots = before;
             }
             S::Match(e, arms) => {
                 validate_expr(p, slots, e)?;
@@ -545,25 +632,31 @@ fn validate_stmts(
                         }
                         set_slot(&mut local, bind.slot, &bind.ty, true)?;
                     }
-                    validate_stmts(p, f, &mut local, &arm.body)?;
-                    if let Some(merged) = &mut merged {
-                        merge_slots(merged, &local);
-                    } else {
-                        merged = Some(local);
+                    let returns = validate_stmts(p, f, &mut local, &arm.body)?;
+                    if !returns {
+                        if let Some(merged) = &mut merged {
+                            merge_slots(merged, &local);
+                        } else {
+                            merged = Some(local);
+                        }
                     }
                 }
                 // Payload bindings belong only to their arms; preserve only
                 // preexisting outer locals across the match.
-                merge_slots(slots, &merged.expect("validated nonempty match"));
+                if let Some(continuing) = merged {
+                    retain_outer(slots, &continuing);
+                } else {
+                    terminal = true;
+                }
             }
             _ => {
                 return Err(unsupported(
-                    "unsupported statement (effects, ownership or other unsupported forms)",
+                    "unsupported statement (effects, arena, heap or other unsupported forms)",
                 ));
             }
         }
     }
-    Ok(())
+    Ok(terminal)
 }
 
 type FilterInsn = (u16, u8, u8, u32);
@@ -999,6 +1092,13 @@ impl Generator {
                     self.emit("ldr x0, [x9]");
                 }
             }
+            E::MoveLocal(slot) => {
+                // Compiler-checked logical transfer. Clearing the source is
+                // defensive; it is not a destructor or secure memory erase.
+                self.slot_address(*slot);
+                self.emit("ldr x0, [x9]");
+                self.emit("str xzr, [x9]");
+            }
             E::Borrow { slot, .. } => {
                 let Type::Reference { pointee, .. } = &e.ty else {
                     unreachable!("validated whole-local borrow")
@@ -1354,6 +1454,128 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affine_owner_target_gate_rejects_copy_reuse_and_invalid_flow() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original = crate::check("fn main(){let a=own(7) let b=a let n=take(b)}").unwrap();
+        assert!(generate(&original).is_ok());
+        let main = original.main;
+        for mutation in 0..4 {
+            let mut p = original.clone();
+            match mutation {
+                0 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[1] else {
+                        panic!()
+                    };
+                    expr.kind = E::Local(0);
+                }
+                1 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[2] else {
+                        panic!()
+                    };
+                    let E::NominalUnwrap(child) = &mut expr.kind else {
+                        panic!()
+                    };
+                    child.kind = E::MoveLocal(0); // the original owner was moved
+                }
+                2 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[0] else {
+                        panic!()
+                    };
+                    expr.ty = Type::Owned(Box::new(Type::BOOL));
+                }
+                3 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[1] else {
+                        panic!()
+                    };
+                    expr.ty = Type::INT;
+                }
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        let mut p =
+            crate::check("fn main(){var a=own(1) if true{let v=take(a) a=own(2)} let n=take(a)}")
+                .unwrap();
+        assert!(generate(&p).is_ok());
+        let S::If(_, yes, _) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        yes.pop(); // one continuing path no longer reinitializes
+        rejected(&p);
+
+        let mut p = crate::check(
+            "fn main(){var a=own(1) while false{let v=take(a) a=own(2)} let n=take(a)}",
+        )
+        .unwrap();
+        assert!(generate(&p).is_ok());
+        let S::While(_, body) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        body.pop();
+        rejected(&p);
+
+        let mut p = crate::check("fn main(){let a=own(true) while false{} let n=take(a)}").unwrap();
+        let S::While(condition, _) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        condition.kind = E::NominalUnwrap(Box::new(Expr {
+            ty: Type::Owned(Box::new(Type::BOOL)),
+            kind: E::MoveLocal(0),
+        }));
+        rejected(&p);
+
+        let mut p =
+            crate::check("fn main(){let a=own(true) let b=false && take(own(true)) let n=take(a)}")
+                .unwrap();
+        let S::Store(_, expr) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        let E::Binary(_, _, rhs) = &mut expr.kind else {
+            panic!()
+        };
+        let E::NominalUnwrap(owner) = &mut rhs.kind else {
+            panic!()
+        };
+        owner.kind = E::MoveLocal(0);
+        rejected(&p);
+
+        let mut p=crate::check("enum E{A B} fn main(){var a=own(1) match E.A(){A=>{let n=take(a) a=own(2)} B=>{}} let v=take(a)}").unwrap();
+        assert!(generate(&p).is_ok());
+        let S::Match(_, arms) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        arms[0].body.pop();
+        rejected(&p);
+
+        let mut p = crate::check("struct P{x:Int} fn main(){let p=P(x:1)}").unwrap();
+        let S::Store(_, expr) = &mut p.functions[p.main].body[0] else {
+            panic!()
+        };
+        let E::Construct(fields) = &mut expr.kind else {
+            panic!()
+        };
+        let payload = fields[0].1.clone();
+        fields[0].1 = Expr {
+            ty: Type::Owned(Box::new(Type::INT)),
+            kind: E::NominalWrap(Box::new(payload)),
+        };
+        rejected(&p);
+
+        let mut p =
+            crate::check("fn read(a:&Int)->Int{return *a} fn main(){let a=1 let b=read(&a)}")
+                .unwrap();
+        let f = p.functions.iter_mut().find(|f| f.name == "read").unwrap();
+        f.args[0] = Type::Reference {
+            mutable: false,
+            pointee: Box::new(Type::Owned(Box::new(Type::INT))),
+        };
+        rejected(&p);
+    }
 
     #[test]
     fn call_scoped_borrow_target_gate_rejects_malformed_reference_ir() {

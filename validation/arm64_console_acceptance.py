@@ -22,7 +22,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -730,6 +730,124 @@ def borrow_corpus(f):
     case("exception-reference-denied","let a=1 f(&a)",
          "type Failure=distinct Int fn f(a:&Int){} fn bad() throws Failure{throw Failure(1)}",diag="EXC-004")
 
+def owned_corpus(f):
+    # Exact independent 0.9 source acceptance, with actual ARM ELF evidence.
+    def case(label,body,defs="",want=None,repro=False,diag=None,status=0):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None:
+            f.reject(source,reason=diag)
+            STATS["owned_rejections"]+=1
+        else:
+            f.program(source,want.encode(),status,repeat=repro)
+            STATS["owned_trap_programs" if status else "owned_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/ownership.xeo").read_text(),b"42\n2\n",repeat=True)
+    STATS["owned_value_programs"]+=1
+    case('move-local','let a=own(41)\nlet b=a\nio.println(take(b))',want='41\n',repro=True)
+    case('move-string','let a=own("hello")\nlet b=a\nio.println(take(b))',want='hello\n')
+    case('move-nominal','let a=own(Id(13))\nlet b=a\nio.println(unwrap(take(b)))','type Id=distinct UInt64','13\n')
+    case('move-return','let a=own(42)\nlet b=transfer(a)\nio.println(take(b))','fn transfer(a:Owned<Int>)->Owned<Int>{return a}','42\n')
+    case('generic','let a=own(UInt16(65535))\nlet b=transfer::<UInt16>(a)\nio.println(take(b))','fn transfer<T>(a:Owned<T>)->Owned<T>{return a}','65535\n')
+    case('reinitialize','var a=own(1)\nio.println(take(a))\na=own(2)\nio.println(take(a))',want='1\n2\n')
+    case('self-rebind','var a=own(9)\na=a\nio.println(take(a))',want='9\n')
+    case('branch-reinit','var a=own(1)\nlet n=take(a)\nif false{a=own(2)}else{a=own(3)}\nio.println(take(a))',want='3\n')
+    case('terminated-branch','io.println(f(false))\nio.println(f(true))','fn f(flag:Bool)->Int{let a=own(7) if flag{return take(a)} return take(a)}','7\n7\n')
+    case('terminated-match','io.println(f(E.A()))\nio.println(f(E.B()))','enum E{A B} fn f(e:E)->Int{let a=own(8) match e{A=>{return take(a)} B=>{}} return take(a)}','8\n8\n')
+    case('loop-reinit','var a=own(10)\nvar i=0\nwhile i<3{let v=take(a) a=own(v+1) i+=1}\nio.println(take(a))',want='13\n')
+    case('loop-local','var i=0\nwhile i<3{let a=own(i) io.println(take(a)) i+=1}',want='0\n1\n2\n')
+    case('short-circuit','let a=own(true)\nif false && take(a){io.println("bad")}else{io.println("no")}',want='no\n')
+    case('shadow','let a=own(1)\nif true{let a=own(2) io.println(take(a))}\nio.println(take(a))',want='2\n1\n')
+    case('copy-payload','let a=take(own(9))\nlet b=own(a)\nlet c=own(a)\nio.println(take(b)+take(c))',want='18\n')
+    for name,body,defs in [
+        ('move-twice','let a=own(1)\nlet b=a\nlet c=a',''),
+        ('take-twice','let a=own(1)\nlet b=take(a)\nlet c=take(a)',''),
+        ('call-twice','let a=own(1)\nf(a)\nf(a)','fn f(a:Owned<Int>){}'),
+        ('same-args','let a=own(1)\nf(a,a)','fn f(a:Owned<Int>,b:Owned<Int>){}'),
+        ('take-args','let a=own(1)\nf(take(a),take(a))','fn f(a:Int,b:Int){}'),
+        ('return-consumed','f(own(1))','fn f(a:Owned<Int>)->Owned<Int>{ let b=a return a }'),
+        ('rebind-from-dead','var a=own(1)\nlet b=take(a)\na=a',''),
+        ('rebind-let','let a=own(1)\nlet b=take(a)\na=own(2)',''),
+        ('branch-uncertain','let a=own(1)\nif false{let n=take(a)}\nlet b=take(a)',''),
+        ('branch-reinit-only-one','var a=own(1)\nlet b=take(a)\nif true{a=own(2)}\nlet c=take(a)',''),
+        ('short-circuit-uncertain','let a=own(true)\nlet b=false && take(a)\nlet c=take(a)',''),
+        ('short-circuit-left','let a=own(true)\nlet b=take(a) || take(a)',''),
+        ('loop-consume','let a=own(1)\nwhile false{let b=take(a)}',''),
+        ('loop-condition','let a=own(true)\nwhile take(a){}',''),
+        ('zero-iteration','var a=own(1)\nlet b=take(a)\nwhile false{a=own(2)}\nlet c=take(a)',''),
+        ('match-uncertain','let a=own(1)\nmatch E.A(){A=>{let b=take(a)} B=>{}}\nlet c=take(a)','enum E{A B}'),
+        ('wrong-payload','let a:Owned<Bool>=own(1)',''),
+        ('narrowing','let a:Owned<UInt8>=own(255)',''),
+        ('nested-owner','let a=own(1)\nlet b=own(a)',''),
+        ('nested-optional','let a=Optional<Owned<Int>>.None()',''),
+        ('owned-struct','let a=own(P(x:1))','struct P{x:Int}'),
+        ('owner-field','', 'struct P{x:Owned<Int>}'),
+        ('owner-enum','', 'enum E{V(x:Owned<Int>)}'),
+        ('owner-generic-arg','f::<Owned<Int>>()','fn f<T>(){}'),
+        ('owner-reference-type','', 'fn f(a:&Owned<Int>){}'),
+        ('owner-borrow','let a=own(1)\nf(&a)','fn f(a:&Int){}'),
+        ('owner-borrow-after-move','var a=own(1)\nlet b=take(a)\nf(&mut a)','fn f(a:&mut Int){}'),
+        ('owner-print','let a=own(1)\nio.println(a)',''),
+        ('owner-unwrap','let a=own(1)\nlet b=unwrap(a)',''),
+        ('owner-compare','let a=own(1)\nlet b=a==a',''),
+        ('owner-cast','let a=own(1)\nlet b=Int(a)','')
+    ]:case(name,body,defs)
+    # affine_ownership_moves_native_scalar_payloads_and_preserves_control_flow
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        enum Choice{A B}
+        fn pass<T>(a:Owned<T>)->Owned<T>{return a}
+        fn choose(flag:Bool,a:Owned<Int>)->Int{if flag{return take(a)} return take(a)+1}
+        fn select(c:Choice,a:Owned<Int>)->Int{match c{A=>{return take(a)} B=>{}} return take(a)+2}
+        fn main(){
+            let a=own(Id(18446744073709551615))
+            let b=pass::<Id>(a)
+            io.println(unwrap(take(b)))
+            var x=own(1)
+            let old=take(x)
+            io.println(old)
+            if true{x=own(2)}else{x=own(3)}
+            x=x
+            var i=0
+            while i<3{let n=take(x) x=own(n+1) i+=1}
+            io.println(take(x))
+            io.println(choose(true,own(10)))
+            io.println(choose(false,own(10)))
+            io.println(select(Choice.B(),own(20)))
+            let flag=own(true)
+            io.println(false && take(flag))
+            let s=own("Ada")
+            io.println(take(pass::<String>(s)))
+        }''', b'18446744073709551615\n1\n5\n10\n11\n22\nfalse\nAda\n')
+    STATS["owned_value_programs"]+=1
+
+    case("discard-live-wrapper-and-replace","var a=own(1) a=own(2) io.println(take(a))",want="2\n")
+    case("scope-discard-no-resource","var i=0 while i<20{let unused=own(i) i+=1} io.println(i)",want="20\n")
+    case("recursive-owner-transfer","io.println(take(pass(8,own(UInt64(18446744073709551615)))))",
+         "fn pass(n:Int,a:Owned<UInt64>)->Owned<UInt64>{if n==0{return a} return pass(n-1,a)}",want="18446744073709551615\n")
+    case("six-word-owned-mixed-abi","io.println(f(own(1),own(2),3,own(4),5,own(6)))",
+         "fn f(a:Owned<Int>,b:Owned<Int>,c:Int,d:Owned<Int>,e:Int,f:Owned<Int>)->Int{return take(a)+take(b)+c+take(d)+e+take(f)}",want="21\n")
+    case("owned-to-copied-aggregate-return","let p=make(own(42)) io.println(p.a) io.println(p.b)",
+         "struct Pair{a:Int b:Int} fn make(a:Owned<Int>)->Pair{return Pair(a:take(a),b:7)}",want="42\n7\n")
+    case("owned-payload-in-array","let a=own(UInt64(7)) let b=own(UInt64(8)) let c:[UInt64;2]=[take(a),take(b)] io.println(c[1])",want="8\n")
+    case("owned-payload-then-ordinary-borrow","let a=own(41) var b=take(a) bump(&mut b) io.println(b)",
+         "fn bump(a:&mut Int){*a+=1}",want="42\n")
+    case("match-all-continuing-reinit","var a=own(1) let n=take(a) match E.B(){A=>{a=own(2)} B=>{a=own(3)}} io.println(take(a))",
+         "enum E{A B}",want="3\n")
+    case("terminated-loop-branch","io.println(f(true,own(6))) io.println(f(false,own(7)))",
+         "fn f(flag:Bool,a:Owned<Int>)->Int{while flag{return take(a)} return take(a)}",want="6\n7\n")
+    case("branch-maybe-moved-fresh-replacement","var a=own(1) if true{let x=take(a)} a=own(9) io.println(take(a))",want="9\n")
+    case("logical-owner-not-unique-payload","let v=9 let a=own(v) let b=own(v) io.println(take(a)+take(b)+v)",want="27\n")
+    case("owned-checked-arithmetic-trap",'let a=own(UInt8(255)) io.println("before") io.println(take(a)+UInt8(1)) io.println("after")',want="before\n",status=70)
+    case("affine-copy-by-ordinary-call","let a=own(1) f(a)","fn f(a:Int){}")
+    case("affine-array-element","let a:[Owned<Int>;1]=[own(1)]")
+    case("affine-struct-fields","let a=own(1) let b=P(a:a)","struct P{a:Owned<Int>}")
+    case("affine-reference-parameter","let a=own(1) f(&a)","fn f(a:&Owned<Int>){}",diag="MOVE-001")
+    case("exception-affine-signature","let a=own(1) f(a)","type Failure=distinct Int fn f(a:Owned<Int>){} fn bad() throws Failure{throw Failure(1)}",diag="EXC-004")
+    case("owned-typed-throw-unsupported","let a=own(1) bad()", "type Failure=distinct Int fn bad() throws Failure{throw Failure(1)}")
+    case("move-in-array-index-and-later-reuse","let a=own(UInt64(1)) let v:[UInt64;2]=[1,2] io.println(v[take(a)]) io.println(take(a))",diag="MOVE-002")
+    case("move-in-aggregate-and-later-reuse","let a=own(1) let p=P(a:take(a),b:take(a))","struct P{a:Int b:Int}",diag="MOVE-002")
+    case("owner-borrow-after-reinit","var a=own(1) let n=take(a) a=own(2) f(&mut a)","fn f(a:&mut Int){}")
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -769,7 +887,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     aggregate_corpus(f)
     array_corpus(f)
     borrow_corpus(f)
-    for name in ("ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    owned_corpus(f)
+    for name in ("arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -820,7 +939,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
