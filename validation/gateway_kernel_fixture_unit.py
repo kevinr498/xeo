@@ -99,6 +99,25 @@ def main():
                              SimpleNamespace(stderr="unshare: Operation not permitted\nAPI_KEY=must-not-print"))
     assert "Operation not permitted" in r["launcher_error_excerpt"] and "must-not-print" not in r["launcher_error_excerpt"]
     assert len(fixture.safe_diagnostic("x"*20000))<=600
+    # Pure synthetic structure exercises bounded capture and reconstructable
+    # row output without reading any actual rules or opening network devices.
+    import contextlib,io
+    actual={"nftables":[{"metainfo":{"json_schema_version":1}},
+        {"table":{"name":"a"}},{"table":{"name":"b"}},{"chain":{"name":"a"}},{"chain":{"name":"b"}}]
+        +[{"rule":{"expr":[{"drop":None}],"handle":i+1}} for i in range(17)]}
+    base={"status":"passed","fixture":{"status":"passed","nft_rules_sha256":fixture.NFT_SHA,
+        "checks":{"exact_new_tables_and_duplicate_denial":True,"actual_denied_flow_captures":{}},
+        "actual_ruleset":actual}}
+    out=io.StringIO()
+    with contextlib.redirect_stdout(out):fixture.emit_synthetic_ast(base)
+    lines=out.getvalue().splitlines()
+    assert len(lines)==23
+    assert [json.loads(line.split(" ",3)[3]) for line in lines[1:]]==actual["nftables"]
+    import copy
+    bad=copy.deepcopy(base);bad["fixture"]["actual_ruleset"]["nftables"][1]["table"]["name"]="x"*513
+    refused(lambda:fixture.emit_synthetic_ast(bad))
+    bad=copy.deepcopy(base);bad["status"]="failed"
+    refused(lambda:fixture.emit_synthetic_ast(bad))
     print("Gateway CI offline guards and public diagnostic bounds passed (no kernel operations)")
 if __name__=="__main__":
     main()

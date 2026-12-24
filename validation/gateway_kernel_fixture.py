@@ -167,6 +167,47 @@ def public_receipt(base,result):
     return receipt
 
 
+def emit_synthetic_ast(base):
+    """Diagnostic-only exact rows from a successful synthetic fixture.
+
+    Never inspect host rules or arbitrary namespaces. Bound the public output;
+    retain the full original actual_ruleset in the existing private artifact.
+    """
+    require(base.get("status")=="passed","no successful isolated fixture AST")
+    f=base["fixture"]
+    require(f.get("status")=="passed" and f.get("nft_rules_sha256")==NFT_SHA
+            and f.get("checks",{}).get("exact_new_tables_and_duplicate_denial") is True
+            and "actual_denied_flow_captures" in f.get("checks",{}),
+            "no verified synthetic installed-rule inventory")
+    actual=f["actual_ruleset"]
+    require(set(actual)=={"nftables"} and len(actual["nftables"])==22,
+            "unexpected synthetic AST inventory")
+    rows=actual["nftables"]
+    kinds=[next(iter(x)) for x in rows if isinstance(x,dict) and len(x)==1]
+    require(len(kinds)==len(rows) and kinds.count("metainfo")==1
+            and kinds.count("table")==2 and kinds.count("chain")==2
+            and kinds.count("rule")==17,"unexpected synthetic AST row kinds")
+    def safe(v,depth=0):
+        require(depth<=16,"synthetic AST nesting exceeds bound")
+        if isinstance(v,str):
+            require(len(v)<=512 and all(32<=ord(c)<127 for c in v),"nonprintable synthetic AST value")
+        elif isinstance(v,dict):
+            require(len(v)<=32,"synthetic AST object exceeds bound")
+            for k,x in v.items(): safe(k,depth+1);safe(x,depth+1)
+        elif isinstance(v,list):
+            require(len(v)<=256,"synthetic AST array exceeds bound")
+            for x in v:safe(x,depth+1)
+        else:
+            require(v is None or type(v) in (int,bool),"unsupported synthetic AST value")
+    safe(actual)
+    encoded=[json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True) for x in rows]
+    require(all(len(x)<=4096 for x in encoded) and sum(map(len,encoded))<=32768,
+            "synthetic AST diagnostic exceeds bound")
+    canonical=json.dumps(actual,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+    print("XEO_SYNTHETIC_NFT_AST_V1 SHA256 "+sha(canonical))
+    for i,x in enumerate(encoded):
+        print(f"XEO_SYNTHETIC_NFT_AST_V1 ROW {i+1}/{len(rows)} {x}")
+
 def run_outer(a):
     require(os.geteuid() != 0, "outer launcher must run as ordinary hosted CI user")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
@@ -227,6 +268,8 @@ def run_outer(a):
             base["error"] = "host final readback unavailable: " + str(e)
         (evidence / "kernel-acceptance.json").write_text(json.dumps(base, indent=2, sort_keys=True) + "\n")
         print(json.dumps(public_receipt(base,result),sort_keys=True))
+        if base["status"]=="passed":
+            emit_synthetic_ast(base)
     return 0 if base["status"] == "passed" else 1
 
 class Namespace:
