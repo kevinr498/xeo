@@ -49,3 +49,5 @@ Only both operations succeeded and INTRANS, exact COMMIT tag/IDLE returns receip
 See [0.27 validation](../validation/milestone-0.27.md), including real PostgreSQL17.12 TLS restricted-role commit/rollback and controlled transport failures.
 
 **0.28 status:** [Explicit native source atomic transaction](postgresql-native-transaction.md) connects the closed two-INSERT scope to a separately approved writer broker, preserving actual DB outcome even if native receipt fails. Existing read apps remain separate; general owned transaction handles, dynamic operations, typed catches, pooling and tenant isolation not yet supported.
+
+**0.30 status:** [Owned rollback-only trusted-host write transaction](postgresql-owned-transaction.md) is a separate move-only Rust handle that irreversibly rolls back and discards on any failed operation; caught errors cannot allow a later commit. The prior native source profile is fixed-scope, not yet a general ownership-managed source transaction or in-scope catch interface.

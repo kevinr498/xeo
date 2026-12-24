@@ -122,6 +122,61 @@ impl fmt::Display for WriteError {
     }
 }
 impl std::error::Error for WriteError {}
+/// Sticky outcome of attempting to resolve an owned failed transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackCertainty {
+    Confirmed,
+    Unconfirmed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionFailure {
+    Binding {
+        stage: WriteStage,
+        error: Error,
+    },
+    Statement {
+        stage: WriteStage,
+        reason: WriteReason,
+    },
+    ExtraOperation,
+    InvalidState,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionError {
+    Connect(Error),
+    Begin {
+        cleanup_confirmed: bool,
+    },
+    Operation {
+        failure: TransactionFailure,
+        rollback: RollbackCertainty,
+    },
+    RollbackOnly {
+        failure: TransactionFailure,
+        rollback: RollbackCertainty,
+    },
+    Incomplete {
+        completed: usize,
+        rollback: RollbackCertainty,
+    },
+    ExplicitRollbackFailed,
+    CommitUnknown,
+}
+impl fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL owned transaction failed: {:?}", self)
+    }
+}
+impl std::error::Error for TransactionError {}
+/// A real explicit rollback acknowledgement, not a statement failure guess.
+pub struct RollbackReceipt {
+    _confirmed: (),
+}
+impl RollbackReceipt {
+    pub fn confirmed(&self) -> bool {
+        true
+    }
+}
 pub struct WriteReceipt {
     affected_rows: [u64; 2],
 }
@@ -365,7 +420,7 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 #[cfg(feature = "libpq")]
 mod native;
 #[cfg(feature = "libpq")]
-pub use native::{read, write_pair};
+pub use native::{begin_write, read, write_pair, WriteTransaction};
 
 #[cfg(test)]
 mod tests {

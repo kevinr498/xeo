@@ -19,3 +19,5 @@ The [0.9 affine-values reference](affine-values.md) adds consuming moves and con
 The [0.10 native arena](native-arena.md) implements bounded actual unique scalar-cell allocations with scope/return cleanup. General heap ownership, nested resources, borrows, regions and user-defined destructors remain target features.
 
 The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.
+
+**0.30 status:** [Owned rollback-only trusted-host write transaction](postgresql-owned-transaction.md) is a separate move-only Rust handle that irreversibly rolls back and discards on any failed operation; caught errors cannot allow a later commit. The prior native source profile is fixed-scope, not yet a general ownership-managed source transaction or in-scope catch interface.

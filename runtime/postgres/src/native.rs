@@ -579,6 +579,236 @@ pub fn write_pair(
         affected_rows: [1, 1],
     })
 }
+// The staged owned transaction API is separate from the earlier atomic pair.
+// Dropping Active owns exactly one Connection; its Drop closes it (PQfinish),
+// never silently commits or claims an acknowledged rollback.
+enum TransactionState {
+    Active {
+        connection: Connection,
+        completed: usize,
+    },
+    Failed {
+        completed: usize,
+        failure: TransactionFailure,
+        rollback: RollbackCertainty,
+    },
+}
+type TxResult<T> = std::result::Result<T, TransactionError>;
+/// Move-only trusted-host transaction handle. No arbitrary SQL, connection,
+/// plan selection or capability escalation. The first failure immediately
+/// attempts rollback, discards the connection and permanently poisons it.
+///
+/// ```compile_fail
+/// use xeo_postgres::WriteTransaction;
+/// fn duplicate(t:&WriteTransaction)->WriteTransaction { t.clone() }
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::WriteTransaction;
+/// fn use_after_commit(t:WriteTransaction) { let _=t.commit(); let _=t.completed(); }
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::WriteTransaction;
+/// fn use_after_rollback(mut t:WriteTransaction) { let _=t.rollback(); let _=t.insert_next(&[]); }
+/// ```
+pub struct WriteTransaction {
+    plans: [Insert; 2],
+    state: TransactionState,
+}
+fn confirmed_rollback(connection: &Connection) -> RollbackCertainty {
+    if connection.rollback(true).is_ok() {
+        RollbackCertainty::Confirmed
+    } else {
+        RollbackCertainty::Unconfirmed
+    }
+}
+/// Acquire a fresh verified TLS connection and establish a real, authorized
+/// read-write transaction. Both exact INSERT plans are cloned from approval:
+/// the caller can never substitute a later plan or schema.
+pub fn begin_write(
+    approved: &ApprovedWritePair,
+    password: &Password,
+) -> TxResult<WriteTransaction> {
+    let plans = [approved.first.clone(), approved.second.clone()];
+    let c = Connection::connect_mode(&approved.endpoint, password, "xeo-experimental-owned-write")
+        .map_err(TransactionError::Connect)?;
+    let mut begun = false;
+    let result = (|| {
+        c.command(
+            b"BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\0",
+            b"BEGIN",
+        )?;
+        begun = true;
+        if c.status() != PQTRANS_INTRANS {
+            return Err(Error::Begin);
+        }
+        c.transaction_mode(b"off")?;
+        c.restricted_role(&approved.endpoint)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        return Err(TransactionError::Begin {
+            cleanup_confirmed: c.rollback(begun).is_ok(),
+        });
+    }
+    Ok(WriteTransaction {
+        plans,
+        state: TransactionState::Active {
+            connection: c,
+            completed: 0,
+        },
+    })
+}
+impl WriteTransaction {
+    /// Statements that returned success so far. Not a count of committed rows:
+    /// on failure this preserves the historical count before rollback.
+    pub fn completed(&self) -> usize {
+        match &self.state {
+            TransactionState::Active { completed, .. }
+            | TransactionState::Failed { completed, .. } => *completed,
+        }
+    }
+    /// Present only when an earlier INSERT attempt irrevocably poisoned this
+    /// handle. Certainty is sticky and never silently upgraded.
+    pub fn rollback_status(&self) -> Option<RollbackCertainty> {
+        match &self.state {
+            TransactionState::Active { .. } => None,
+            TransactionState::Failed { rollback, .. } => Some(*rollback),
+        }
+    }
+    fn poison(&mut self, failure: TransactionFailure) -> TransactionError {
+        let completed = self.completed();
+        // Publish irreversible poisoned state before any rollback attempt. No
+        // connection remains reachable from the handle on this error path.
+        let old = std::mem::replace(
+            &mut self.state,
+            TransactionState::Failed {
+                completed,
+                failure,
+                rollback: RollbackCertainty::Unconfirmed,
+            },
+        );
+        let rollback = match old {
+            TransactionState::Active { connection, .. } => confirmed_rollback(&connection),
+            TransactionState::Failed {
+                failure, rollback, ..
+            } => {
+                self.state = TransactionState::Failed {
+                    completed,
+                    failure,
+                    rollback,
+                };
+                return TransactionError::RollbackOnly { failure, rollback };
+            }
+        };
+        self.state = TransactionState::Failed {
+            completed,
+            failure,
+            rollback,
+        };
+        TransactionError::Operation { failure, rollback }
+    }
+    /// Perform only the next approved INSERT. Every error, including an
+    /// invalid binding or an extra third attempt, poisons the active handle,
+    /// attempts actual rollback and discards its connection before returning.
+    pub fn insert_next(&mut self, params: &[TypedValue]) -> TxResult<()> {
+        let result = match &self.state {
+            TransactionState::Failed {
+                failure, rollback, ..
+            } => {
+                return Err(TransactionError::RollbackOnly {
+                    failure: *failure,
+                    rollback: *rollback,
+                })
+            }
+            TransactionState::Active {
+                connection,
+                completed,
+            } => {
+                if *completed >= 2 {
+                    Err(TransactionFailure::ExtraOperation)
+                } else if connection.status() != PQTRANS_INTRANS {
+                    Err(TransactionFailure::InvalidState)
+                } else {
+                    let stage = if *completed == 0 {
+                        WriteStage::First
+                    } else {
+                        WriteStage::Second
+                    };
+                    bind_insert(&self.plans[*completed], params)
+                        .map_err(|error| TransactionFailure::Binding { stage, error })
+                        .and_then(|bound| {
+                            connection
+                                .insert(&bound)
+                                .map_err(|reason| TransactionFailure::Statement { stage, reason })
+                        })
+                }
+            }
+        };
+        match result {
+            Err(failure) => Err(self.poison(failure)),
+            Ok(()) => {
+                if let TransactionState::Active { completed, .. } = &mut self.state {
+                    *completed += 1;
+                    Ok(())
+                } else {
+                    unreachable!("successful operation cannot poison private state")
+                }
+            }
+        }
+    }
+    /// Consume the handle. Only two successful ordered INSERTs with a live
+    /// INTRANS connection may issue COMMIT. Incomplete or poisoned handles can
+    /// never commit, even if user code caught a prior error.
+    pub fn commit(self) -> TxResult<WriteReceipt> {
+        match self.state {
+            TransactionState::Failed {
+                failure, rollback, ..
+            } => Err(TransactionError::RollbackOnly { failure, rollback }),
+            TransactionState::Active {
+                connection,
+                completed,
+            } => {
+                if completed != 2 {
+                    return Err(TransactionError::Incomplete {
+                        completed,
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.status() != PQTRANS_INTRANS {
+                    return Err(TransactionError::Operation {
+                        failure: TransactionFailure::InvalidState,
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.command(b"COMMIT\0", b"COMMIT").is_err()
+                    || connection.status() != PQTRANS_IDLE
+                {
+                    let _ = connection.rollback(false);
+                    return Err(TransactionError::CommitUnknown);
+                }
+                Ok(WriteReceipt {
+                    affected_rows: [1, 1],
+                })
+            }
+        }
+    }
+    /// Explicit consuming rollback. A poisoned handle returns its original
+    /// sticky failure/certainty without sending any additional statement.
+    pub fn rollback(self) -> TxResult<RollbackReceipt> {
+        match self.state {
+            TransactionState::Failed {
+                failure, rollback, ..
+            } => Err(TransactionError::RollbackOnly { failure, rollback }),
+            TransactionState::Active { connection, .. } => {
+                if confirmed_rollback(&connection) == RollbackCertainty::Confirmed {
+                    Ok(RollbackReceipt { _confirmed: () })
+                } else {
+                    Err(TransactionError::ExplicitRollbackFailed)
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod write_tests {
     use super::*;
@@ -715,5 +945,53 @@ mod write_tests {
             assert_eq!(classify_sqlstate(state.as_ptr().cast()), reason);
         }
         assert_eq!(classify_sqlstate(ptr::null()), WriteReason::Other);
+    }
+    #[test]
+    fn poisoned_handle_never_needs_connection_and_preserves_original_failure() {
+        let schema = xeo_compiler::db::parse_schema(include_str!(
+            "../../../examples/postgresql_atomic_writes/billing.xeo"
+        ))
+        .unwrap();
+        let plans = [schema.inserts()[0].clone(), schema.inserts()[1].clone()];
+        for rollback in [RollbackCertainty::Confirmed, RollbackCertainty::Unconfirmed] {
+            for failure in [
+                TransactionFailure::Binding {
+                    stage: WriteStage::Second,
+                    error: Error::ParameterType,
+                },
+                TransactionFailure::Statement {
+                    stage: WriteStage::Second,
+                    reason: WriteReason::ForeignKey,
+                },
+                TransactionFailure::ExtraOperation,
+                TransactionFailure::InvalidState,
+            ] {
+                let make = || WriteTransaction {
+                    plans: plans.clone(),
+                    state: TransactionState::Failed {
+                        completed: 1,
+                        failure,
+                        rollback,
+                    },
+                };
+                let mut tx = make();
+                assert_eq!(tx.completed(), 1);
+                assert_eq!(tx.rollback_status(), Some(rollback));
+                assert_eq!(
+                    tx.insert_next(&[]),
+                    Err(TransactionError::RollbackOnly { failure, rollback })
+                );
+                assert_eq!(
+                    tx.insert_next(&[]),
+                    Err(TransactionError::RollbackOnly { failure, rollback })
+                );
+                assert!(
+                    matches!(tx.commit(),Err(TransactionError::RollbackOnly{failure:f,rollback:r}) if f==failure&&r==rollback)
+                );
+                assert!(
+                    matches!(make().rollback(),Err(TransactionError::RollbackOnly{failure:f,rollback:r}) if f==failure&&r==rollback)
+                );
+            }
+        }
     }
 }
