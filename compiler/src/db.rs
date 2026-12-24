@@ -3031,6 +3031,7 @@ fn check_calculation(
         || schema.models.iter().any(|m| m.name == f.name)
         || schema.lookups.iter().any(|q| q.name() == f.name)
         || schema.inserts.iter().any(|q| q.name() == f.name)
+        || schema.enqueues.iter().any(|q| q.name() == f.name)
         || f.args.len() != 1
         || f.args[0].borrow.is_some()
         || !f.type_params.is_empty()
@@ -3150,6 +3151,7 @@ pub const MAX_ORDERED_FUNCTIONS: usize = 4;
 pub enum OrderedKind {
     Lookup,
     Insert,
+    Enqueue,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderedArgument {
@@ -3193,6 +3195,7 @@ pub enum OrderedAction {
 }
 pub struct OrderedApplication {
     tenant: bool,
+    outbox: bool,
     schema: Schema,
     steps: Vec<OrderedStep>,
     actions: Vec<OrderedAction>,
@@ -3202,6 +3205,9 @@ pub struct OrderedApplication {
 impl OrderedApplication {
     pub fn is_tenant(&self) -> bool {
         self.tenant
+    }
+    pub fn is_outbox(&self) -> bool {
+        self.outbox
     }
     pub fn schema(&self) -> &Schema {
         &self.schema
@@ -3230,7 +3236,9 @@ impl OrderedApplication {
             field(o, t.name().as_bytes());
             field(o, t.scalar.logical_name().as_bytes());
         }
-        let mut o = if self.tenant {
+        let mut o = if self.outbox {
+            b"xeo-ordered-arguments-v3\0".to_vec()
+        } else if self.tenant {
             b"xeo-ordered-arguments-v2\0".to_vec()
         } else {
             b"xeo-ordered-arguments-v1\0".to_vec()
@@ -3245,10 +3253,10 @@ impl OrderedApplication {
         }
         number(&mut o, self.steps.len());
         for step in &self.steps {
-            o.push(if step.kind == OrderedKind::Lookup {
-                0
-            } else {
-                1
+            o.push(match step.kind {
+                OrderedKind::Lookup => 0,
+                OrderedKind::Insert => 1,
+                OrderedKind::Enqueue => 2,
             });
             field(&mut o, step.name.as_bytes());
             number(&mut o, step.result_slot.unwrap_or(u32::MAX as usize));
@@ -3312,6 +3320,10 @@ pub fn is_tenant_ordered_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
     Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="tenant"&&d=="plan")))
 }
+pub fn is_outbox_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="outbox"&&d=="plan")))
+}
 fn ordered_literal(
     (name, v): (String, RawWriteValue),
     ty: &LogicalType,
@@ -3350,12 +3362,15 @@ fn ordered_literal(
     Ok(v)
 }
 pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
-    parse_ordered_profile(source, false)
+    parse_ordered_profile(source, false, false)
 }
 pub fn parse_tenant_ordered_application(source: &str) -> Result<OrderedApplication> {
-    parse_ordered_profile(source, true)
+    parse_ordered_profile(source, true, false)
 }
-fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplication> {
+pub fn parse_outbox_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(source, false, true)
+}
+fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<OrderedApplication> {
     let tokens = lex_bounded(source)?;
     let bad = |m: &str| err("DB-017", m, 0..0);
     if !schema_tokens(&tokens) {
@@ -3374,9 +3389,9 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
     let mut st = tokens[..first].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
-    if schema.has_outbox() || schema.is_tenant_scoped() != tenant {
+    if schema.has_outbox() != outbox || schema.is_tenant_scoped() != tenant {
         return Err(bad(
-            "tenant schema requires explicit tenant plan; ordinary schema requires ordinary plan",
+            "schema requires matching explicit tenant, outbox or ordinary plan",
         ));
     }
     if !schema.queries.is_empty() {
@@ -3436,6 +3451,8 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
     p.keyword("db")?;
     if tenant {
         p.keyword("tenant")?;
+    } else if outbox {
+        p.keyword("outbox")?;
     }
     p.keyword("plan")?;
     p.expect(&T::LBrace, "'{'")?;
@@ -3447,7 +3464,11 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
     let mut total = 0usize;
     let mut found_lookup = false;
     let mut found_insert = false;
+    let mut found_enqueue = false;
     while !p.eat(&T::RBrace) {
+        if found_enqueue {
+            return Err(bad("enqueue must be the exact final outbox action"));
+        }
         if actions.len() >= MAX_ORDERED_ACTIONS {
             return Err(bad("maximum 32 ordered actions"));
         }
@@ -3503,9 +3524,14 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
                             q.tenant_parameter(),
                         )
                     }
+                    ("enqueue",None) if outbox=>{
+                        let q=schema.enqueues.iter().find(|q|q.name()==name).ok_or_else(||bad("unknown sealed enqueue plan"))?;
+                        found_enqueue=true;
+                        (OrderedKind::Enqueue,q.parameters().to_vec(),None,None)
+                    }
                     _ => {
                         return Err(bad(
-                            "lookup must bind a slot, INSERT must be a standalone ordered action",
+                            "lookup must bind a slot, INSERT or approved enqueue must be a standalone ordered action",
                         ))
                     }
                 };
@@ -3591,14 +3617,26 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
     }
     p.expect(&T::RBrace, "'}'")?;
     p.expect(&T::Eof, "end of source")?;
-    if steps.len() < 2 || !found_lookup || !found_insert {
-        return Err(bad("ordered plan requires both lookup and INSERT"));
+    if steps.len() < 2
+        || !found_insert
+        || if outbox {
+            !found_enqueue
+        } else {
+            !found_lookup || found_enqueue
+        }
+    {
+        return Err(bad(if outbox {
+            "outbox plan requires business INSERT and exactly one final enqueue"
+        } else {
+            "ordered plan requires both lookup and INSERT"
+        }));
     }
     if used.len() != functions.len() {
         return Err(bad("unused calculation declaration"));
     }
     Ok(OrderedApplication {
         tenant,
+        outbox,
         schema,
         steps,
         actions,

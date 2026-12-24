@@ -174,7 +174,7 @@ fn terminal(
     hash: &str,
     step: usize,
     status: Status,
-    counts: Option<(usize, usize)>,
+    counts: Option<(usize, usize, usize, usize)>,
 ) -> i32 {
     let result = (|| {
         p.send(fp, step, status, 0, true)?;
@@ -189,8 +189,12 @@ fn terminal(
         return lost(status);
     };
     if status == Status::Committed {
-        let (lookups, inserts) = counts.expect("confirmed receipt");
-        println!("Native ordered DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}).")
+        let (lookups, inserts, business, enqueued) = counts.expect("confirmed receipt");
+        if p.profile == wire::Profile::Outbox {
+            println!("Native outbox DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; enqueued {enqueued}).")
+        } else {
+            println!("Native ordered DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}).")
+        }
     } else {
         eprintln!(
             "error[DB-017]: database outcome: {} (native status {exit}; no automatic retry)",
@@ -248,22 +252,33 @@ fn operation_status(e: E, kind: Option<OrderedKind>) -> Status {
 /// implementation, and no way to convert between the two authority kinds.
 pub(super) enum Approval {
     Ordinary(ApprovedTransactionPlan),
+    Outbox(ApprovedTransactionPlan),
     Tenant(ApprovedTenantPlan),
 }
 enum Transaction {
     Ordinary(OwnedTransactionPlan),
+    Outbox(OwnedTransactionPlan),
     Tenant(TenantTransactionPlan),
 }
 impl Approval {
     fn begin(&self, password: &Password) -> std::result::Result<Transaction, E> {
         match self {
             Self::Ordinary(a) => begin_transaction_plan(a, password).map(Transaction::Ordinary),
+            Self::Outbox(a) => begin_transaction_plan(a, password).map(Transaction::Outbox),
             Self::Tenant(a) => begin_tenant_plan(a, password).map(Transaction::Tenant),
+        }
+    }
+    fn valid_profile(&self) -> bool {
+        match self {
+            Self::Ordinary(a) => !a.is_outbox(),
+            Self::Outbox(a) => a.is_outbox(),
+            Self::Tenant(_) => true,
         }
     }
     fn profile(&self) -> wire::Profile {
         match self {
             Self::Ordinary(_) => wire::Profile::Ordered,
+            Self::Outbox(_) => wire::Profile::Outbox,
             Self::Tenant(_) => wire::Profile::Tenant,
         }
     }
@@ -271,25 +286,25 @@ impl Approval {
 impl Transaction {
     fn lookup_next(&mut self, p: &[TypedValue]) -> std::result::Result<TypedValue, E> {
         match self {
-            Self::Ordinary(t) => t.lookup_next(p),
+            Self::Ordinary(t) | Self::Outbox(t) => t.lookup_next(p),
             Self::Tenant(t) => t.lookup_next(p),
         }
     }
     fn insert_next(&mut self, p: &[TypedValue]) -> std::result::Result<(), E> {
         match self {
-            Self::Ordinary(t) => t.insert_next(p),
+            Self::Ordinary(t) | Self::Outbox(t) => t.insert_next(p),
             Self::Tenant(t) => t.insert_next(p),
         }
     }
     fn commit(self) -> std::result::Result<PlanReceipt, E> {
         match self {
-            Self::Ordinary(t) => t.commit(),
+            Self::Ordinary(t) | Self::Outbox(t) => t.commit(),
             Self::Tenant(t) => t.commit(),
         }
     }
     fn rollback(self) -> std::result::Result<RollbackReceipt, E> {
         match self {
-            Self::Ordinary(t) => t.rollback(),
+            Self::Ordinary(t) | Self::Outbox(t) => t.rollback(),
             Self::Tenant(t) => t.rollback(),
         }
     }
@@ -332,7 +347,7 @@ pub(super) fn run(
     static_args: Vec<Vec<Option<TypedValue>>>,
 ) -> Result<i32> {
     let profile = wire::Profile::for_app(app);
-    if profile != approved.profile() {
+    if profile != approved.profile() || !approved.valid_profile() {
         return Err(fail(
             "ordered authority/profile mismatch; no transaction dispatched",
         ));
@@ -442,6 +457,25 @@ pub(super) fn run(
                     ))
                 }
             },
+            OrderedKind::Enqueue => {
+                let Transaction::Outbox(t) = &mut tx else {
+                    return Ok(cleanup(tx, false));
+                };
+                match t.enqueue_next(&args) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        return Ok(terminal(
+                            &mut p,
+                            child,
+                            fp,
+                            hash,
+                            number,
+                            operation_status(e, Some(step.kind())),
+                            None,
+                        ))
+                    }
+                }
+            }
         };
         if p.send(fp, number, Status::Ack, payload, false).is_err() {
             return Ok(cleanup(tx, false));
@@ -452,7 +486,15 @@ pub(super) fn run(
         return Ok(cleanup(tx, trap));
     }
     let (status, counts) = match tx.commit() {
-        Ok(r) => (Status::Committed, Some((r.lookups(), r.affected_rows()))),
+        Ok(r) => (
+            Status::Committed,
+            Some((
+                r.lookups(),
+                r.affected_rows(),
+                r.business_inserts(),
+                r.enqueued(),
+            )),
+        ),
         Err(e) => (operation_status(e, None), None),
     };
     Ok(terminal(&mut p, child, fp, hash, end, status, counts))

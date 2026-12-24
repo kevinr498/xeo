@@ -324,6 +324,19 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_outbox_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            true,
+        );
+    }
     if db::is_tenant_ordered_application(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
@@ -334,6 +347,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             Path::new(&args[2]),
             Path::new(&args[4]),
             true,
+            false,
         );
     }
     if db::is_ordered_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
@@ -738,8 +752,17 @@ struct OrderedPolicy {
 fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
     parse_ordered_policy_for(raw, false)
 }
+#[cfg(test)]
 fn parse_ordered_policy_for(raw: &[u8], tenant: bool) -> Result<OrderedPolicy> {
-    let expected_table = if tenant {
+    parse_ordered_policy_profile(raw, tenant, false)
+}
+fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Result<OrderedPolicy> {
+    if tenant && outbox {
+        return Err(fail("mixed tenant/outbox profile unsupported"));
+    }
+    let expected_table = if outbox {
+        "[database.outbox_plan]"
+    } else if tenant {
         "[database.tenant_plan]"
     } else {
         "[database.plan]"
@@ -835,6 +858,7 @@ fn parse_ordered_policy_for(raw: &[u8], tenant: bool) -> Result<OrderedPolicy> {
         let kind = match k {
             "lookup" => db::OrderedKind::Lookup,
             "insert" => db::OrderedKind::Insert,
+            "enqueue" if outbox => db::OrderedKind::Enqueue,
             _ => return Err(fail("unknown ordered step kind")),
         };
         if n.is_empty()
@@ -849,10 +873,23 @@ fn parse_ordered_policy_for(raw: &[u8], tenant: bool) -> Result<OrderedPolicy> {
         }
     }
     if steps.len() < 2
-        || !steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup)
         || !steps.iter().any(|(k, _)| *k == db::OrderedKind::Insert)
+        || if outbox {
+            steps
+                .iter()
+                .filter(|(k, _)| *k == db::OrderedKind::Enqueue)
+                .count()
+                != 1
+                || steps.last().map(|(k, _)| *k) != Some(db::OrderedKind::Enqueue)
+        } else {
+            !steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup)
+        }
     {
-        return Err(fail("ordered manifest must approve both kinds"));
+        return Err(fail(if outbox {
+            "outbox manifest requires business INSERT and exactly one final enqueue"
+        } else {
+            "ordered manifest must approve both kinds"
+        }));
     }
     let identity = if tenant {
         let id = fields["tenant_id"]
@@ -1306,7 +1343,7 @@ fn run_ordered(
     ca_path: &Path,
     secret_path: &Path,
 ) -> Result<i32> {
-    run_ordered_profile(source, parent, text, ca_path, secret_path, false)
+    run_ordered_profile(source, parent, text, ca_path, secret_path, false, false)
 }
 fn run_ordered_profile(
     source: &Path,
@@ -1315,8 +1352,11 @@ fn run_ordered_profile(
     ca_path: &Path,
     secret_path: &Path,
     tenant: bool,
+    outbox: bool,
 ) -> Result<i32> {
-    let app = if tenant {
+    let app = if outbox {
+        db::parse_outbox_ordered_application(text)
+    } else if tenant {
         db::parse_tenant_ordered_application(text)
     } else {
         db::parse_ordered_application(text)
@@ -1324,7 +1364,7 @@ fn run_ordered_profile(
     .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let (_, raw) =
         crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
-    let policy = parse_ordered_policy_for(&raw, tenant)?;
+    let policy = parse_ordered_policy_profile(&raw, tenant, outbox)?;
     if policy.steps.len() != app.steps().len()
         || policy
             .steps
@@ -1369,9 +1409,21 @@ fn run_ordered_profile(
         .map(|(k, n)| match k {
             db::OrderedKind::Lookup => xeo_postgres::StepSpec::Lookup(n),
             db::OrderedKind::Insert => xeo_postgres::StepSpec::Insert(n),
+            db::OrderedKind::Enqueue => xeo_postgres::StepSpec::Enqueue(n),
         })
         .collect::<Vec<_>>();
     let approval = match &policy.identity {
+        OrderedIdentity::Role(role) if outbox => ordered::Approval::Outbox(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved outbox endpoint or plans"))?,
+        ),
         OrderedIdentity::Role(role) => ordered::Approval::Ordinary(
             xeo_postgres::ApprovedTransactionPlan::new(
                 policy.port,
@@ -1419,16 +1471,17 @@ fn run_ordered_profile(
         .map(|(k, n)| {
             format!(
                 "{}:{n}",
-                if *k == db::OrderedKind::Lookup {
-                    "lookup"
-                } else {
-                    "insert"
+                match k {
+                    db::OrderedKind::Lookup => "lookup",
+                    db::OrderedKind::Insert => "insert",
+                    db::OrderedKind::Enqueue => "enqueue",
                 }
             )
         })
         .collect::<Vec<_>>()
         .join(",");
     let canonical=match &policy.identity{
+        OrderedIdentity::Role(role) if outbox=>format!("xeo-db-broker-v9\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-outbox-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role)=>format!("xeo-db-broker-v7\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-ordered-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Tenant{uuid,canonical}=>format!("xeo-db-broker-v8\nhost=127.0.0.1\nport={}\ndatabase={}\ntenant_id={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-tenant-native\n",policy.port,policy.database,canonical,xeo_postgres::AuthorizedTenant::new(*uuid).role_name(),policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?)
     };
@@ -1784,5 +1837,46 @@ mod tests {
                 .unwrap_err()
                 .contains("commit outcome unknown")
         );
+    }
+}
+
+#[cfg(test)]
+mod outbox_policy_tests {
+    use super::*;
+    #[test]
+    fn exact_outbox_manifest_never_downgrades() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.outbox_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"enqueue:publish_invoice\"]\n","a".repeat(64));
+        let p = parse_ordered_policy_profile(base.as_bytes(), false, true).unwrap();
+        assert_eq!(
+            p.steps,
+            vec![
+                (db::OrderedKind::Insert, "add_invoice".into()),
+                (db::OrderedKind::Enqueue, "publish_invoice".into())
+            ]
+        );
+        assert!(parse_ordered_policy_profile(base.as_bytes(), false, false).is_err());
+        assert!(parse_ordered_policy_profile(base.as_bytes(), true, false).is_err());
+        assert!(parse_ordered_policy_profile(base.as_bytes(), true, true).is_err());
+        for bad in [
+            base.replace("[database.outbox_plan]", "[database.plan]"),
+            base.replace("[database.outbox_plan]", "[database.tenant_plan]"),
+            base.replace("insert:add_invoice", "lookup:obtain_invoice"),
+            base.replace("enqueue:publish_invoice", "insert:publish_invoice"),
+            base.replace(
+                "\"insert:add_invoice\",\"enqueue:publish_invoice\"",
+                "\"enqueue:publish_invoice\",\"insert:add_invoice\"",
+            ),
+            base.replace(
+                "\"enqueue:publish_invoice\"",
+                "\"enqueue:publish_invoice\",\"enqueue:publish_invoice\"",
+            ),
+            format!("{base}tenant_id=\"01234567-89ab-cdef-0123-456789abcdef\""),
+            format!("{base}[database.dispatcher]\nrole=\"dispatch\""),
+        ] {
+            assert!(
+                parse_ordered_policy_profile(bad.as_bytes(), false, true).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

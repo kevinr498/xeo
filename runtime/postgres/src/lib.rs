@@ -376,6 +376,10 @@ impl ApprovedTransactionPlan {
             outbox_schema: schema.has_outbox().then(|| schema.clone()),
         })
     }
+    /// True only for a checked plan with a dedicated final enqueue.
+    pub fn is_outbox(&self) -> bool {
+        self.outbox_schema.is_some()
+    }
     pub fn len(&self) -> usize {
         self.steps.len()
     }

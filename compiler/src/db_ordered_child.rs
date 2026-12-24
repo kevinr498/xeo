@@ -65,10 +65,13 @@ impl Status {
 pub enum Profile {
     Ordered,
     Tenant,
+    Outbox,
 }
 impl Profile {
     pub fn for_app(app: &OrderedApplication) -> Self {
-        if app.is_tenant() {
+        if app.is_outbox() {
+            Self::Outbox
+        } else if app.is_tenant() {
             Self::Tenant
         } else {
             Self::Ordered
@@ -78,12 +81,14 @@ impl Profile {
         match self {
             Self::Ordered => b"XEOQ0007",
             Self::Tenant => b"XEOQ0008",
+            Self::Outbox => b"XEOQ0009",
         }
     }
     fn response_magic(self) -> &'static [u8; 8] {
         match self {
             Self::Ordered => b"XEOR0007",
             Self::Tenant => b"XEOR0008",
+            Self::Outbox => b"XEOR0009",
         }
     }
 }

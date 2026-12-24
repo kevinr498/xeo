@@ -1754,3 +1754,170 @@ fn actual_native_tenant_v8_wire_authority_zero_and_catalog_refusal() {
         );
     }
 }
+
+const NATIVE_OUTBOX: &str = include_str!("../../examples/postgresql_native_outbox/billing.xeo");
+#[test]
+fn outbox_native_exact_final_action_and_static_enqueue() {
+    use db::{OrderedArgument as A, OrderedKind as K};
+    let a = db::parse_outbox_ordered_application(NATIVE_OUTBOX).unwrap();
+    assert!(a.is_outbox() && !a.is_tenant());
+    assert!(a.schema().has_outbox() && !a.schema().has_delivery());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Insert, K::Lookup, K::Insert, K::Enqueue]
+    );
+    assert_eq!(a.steps()[2].arguments()[1], A::Slot(1));
+    assert!(a.steps()[3]
+        .arguments()
+        .iter()
+        .all(|a| matches!(a, A::Literal(_))));
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v3\0"));
+    assert!(db::is_outbox_ordered_application(NATIVE_OUTBOX).unwrap());
+    assert!(!db::is_ordered_application(NATIVE_OUTBOX).unwrap());
+    assert!(db::parse_ordered_application(NATIVE_OUTBOX).is_err());
+    assert!(db::parse_tenant_ordered_application(NATIVE_OUTBOX).is_err());
+    let delivery = NATIVE_OUTBOX.replace("@outbox @table", "@outboxDelivery @outbox @table");
+    assert!(db::parse_outbox_ordered_application(&delivery)
+        .unwrap()
+        .schema()
+        .has_delivery());
+    for (from,to) in [
+        ("transaction db outbox plan","transaction db plan"),
+        ("transaction db outbox plan","transaction db tenant plan"),
+        ("db.enqueue(publish_invoice","db.insert(publish_invoice"),
+        ("db.enqueue(publish_invoice","let e=db.enqueue(publish_invoice"),
+        ("db.enqueue(publish_invoice","db.enqueue(add_invoice"),
+        ("EventKey(\"1f1f1f1f","EventId(\"1f1f1f1f"),
+        ("String(\"invoice.created\")","total"),
+        ("EventId(\"15151515-1515-1515-1515-151515151515\")","InvoiceId(\"15151515-1515-1515-1515-151515151515\")"),
+        ("DROP TABLE invoices; --\"))","DROP TABLE invoices; --\")) db.insert(add_invoice,InvoiceId(\"0d0d0d0d-0d0d-0d0d-0d0d-0d0d0d0d0d0d\"),UInt64(1))"),
+    ]{
+        let bad=NATIVE_OUTBOX.replace(from,to);assert_ne!(bad,NATIVE_OUTBOX);assert!(db::parse_outbox_ordered_application(&bad).is_err(),"accepted {from}->{to}");
+    }
+    let pair = NATIVE_OUTBOX[..NATIVE_OUTBOX.find("fn double").unwrap()].to_owned()
+        + r#"fn main(){transaction db outbox plan{
+        db.insert(add_invoice,InvoiceId("0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"),UInt64(42))
+        db.enqueue(publish_invoice,EventId("15151515-1515-1515-1515-151515151515"),EventKey("1f1f1f1f-1f1f-1f1f-1f1f-1f1f1f1f1f1f"),String("invoice.created"),String("payload"))
+    }}"#;
+    assert_eq!(
+        db::parse_outbox_ordered_application(&pair)
+            .unwrap()
+            .steps()
+            .len(),
+        2
+    );
+    let no_enqueue = pair[..pair.find("db.enqueue").unwrap()].to_owned() + "}}";
+    assert!(db::parse_outbox_ordered_application(&no_enqueue).is_err());
+}
+#[test]
+fn actual_native_outbox_v9_protocol_commit_failure_trap_and_sandbox() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x59; 32];
+    let a = db::parse_outbox_ordered_application(NATIVE_OUTBOX).unwrap();
+    let asm = w::generate(&a, &fp);
+    assert!(!asm.contains("DROP TABLE"));
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let mut dynamic = z;
+    dynamic[1] = 84;
+    let flow = [
+        (0, z, S::Ack, 0),
+        (1, z, S::Ack, 0),
+        (2, z, S::Ack, 42),
+        (3, dynamic, S::Ack, 0),
+        (4, z, S::Ack, 0),
+        (5, z, S::Committed, 0),
+    ];
+    let run = |steps: &[(usize, [u64; w::WORDS], S, u64)], want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, words, status, reply) in steps {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Outbox, &fp, *step, *words));
+            assert_eq!(&b[..8], b"XEOQ0009");
+            if *step == 5 {
+                assert_eq!(out.read(&mut [0]).unwrap(), 0)
+            }
+            input
+                .write_all(&w::response_for(P::Outbox, &fp, *step, *status, *reply))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(&flow, 0);
+    run(
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            (4, z, S::InsertFailed, 0),
+        ],
+        86,
+    );
+    run(&[flow[0], flow[1], (2, z, S::Ack, u64::MAX)], 70);
+    run(
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            (4, z, S::RollbackUnconfirmed, 0),
+        ],
+        87,
+    );
+    run(
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            flow[4],
+            (5, z, S::CommitUnknown, 0),
+        ],
+        88,
+    );
+    assert!(w::parse_request_for(
+        P::Outbox,
+        &fp,
+        4,
+        &w::request_for(P::Ordered, &fp, 4, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
+    let mut invalid = z;
+    invalid[3] = 1;
+    assert!(w::parse_request_for(
+        P::Outbox,
+        &fp,
+        4,
+        &w::request_for(P::Outbox, &fp, 4, invalid),
+        &[false; w::WORDS]
+    )
+    .is_none());
+    let (_d, y) = compile(&asm.replace(
+        ".Lsandboxed:",
+        ".Lsandboxed:\n  mov eax,41\n  xor edi,edi\n  syscall",
+    ));
+    let c = Command::new(y)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(c.wait_with_output().unwrap().status.signal(), Some(31));
+}
