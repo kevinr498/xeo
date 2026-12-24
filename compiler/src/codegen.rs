@@ -156,6 +156,33 @@ pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String
     );
     g.out
 }
+pub(crate) fn db_calculation_fragments(handlers: &[crate::db::CheckedHandler]) -> String {
+    let mut g = Generator {
+        out: String::from("\n.section .text\n"),
+        strings: vec![],
+        label: 0,
+        depth: 0,
+        exit: String::new(),
+        scratch_next: 0,
+        scratch_end: 0,
+        hidden_return: None,
+        arena_used: false,
+        throwing: vec![false; handlers.len()],
+        exception_target: None,
+        exception_exit: None,
+        current_throws: false,
+        return_target: None,
+        frame_arena_slots: vec![],
+    };
+    for (i, handler) in handlers.iter().enumerate() {
+        g.function(i, handler.function());
+    }
+    assert!(
+        g.strings.is_empty() && !g.arena_used,
+        "validated handler cannot use native runtime authority"
+    );
+    g.out
+}
 
 #[derive(Clone)]
 struct UnwindTarget {

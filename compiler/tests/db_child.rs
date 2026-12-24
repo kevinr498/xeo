@@ -1234,3 +1234,305 @@ fn native_mixed_wire_dataflow_and_fail_closed() {
         );
     }
 }
+
+const ORDERED: &str = include_str!("../../examples/postgresql_native_plan/ledger.xeo");
+#[test]
+fn ordered_plan_immutable_slots_exact_types_and_bounds() {
+    use db::{OrderedAction as Act, OrderedArgument as A, OrderedKind as K};
+    let app = db::parse_ordered_application(ORDERED).unwrap();
+    assert_eq!(app.steps().len(), 5);
+    assert_eq!(app.actions().len(), 7);
+    assert_eq!(app.slots().len(), 5);
+    assert_eq!(
+        app.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Lookup, K::Insert, K::Lookup, K::Insert, K::Lookup]
+    );
+    assert_eq!(app.steps()[1].arguments()[2], A::Slot(1));
+    assert_eq!(app.steps()[3].arguments()[2], A::Slot(3));
+    assert_eq!(
+        app.actions()[1],
+        Act::Calculate {
+            function: 0,
+            input: 0,
+            output: 1
+        }
+    );
+    assert!(db::is_ordered_application(ORDERED).unwrap());
+    assert!(db::parse_mixed_application(ORDERED).is_err());
+    assert!(db::parse_write_application(ORDERED).is_err());
+    assert!(db::parse_schema(ORDERED).is_err());
+    for (a, b) in [
+        ("let rate =", "var rate ="),
+        ("let total = double(rate)", "let total = double(billed)"),
+        ("let journal = double(billed)", "let total = double(billed)"),
+        ("let saved = db.lookupRequired", "db.lookupRequired"),
+        ("db.insert(add_invoice", "let bad=db.insert(add_invoice"),
+        ("let total = double(rate)", "let total = double(42)"),
+        ("let total = double(rate)", "let total = unknown(rate)"),
+        (
+            "RateId(\"07070707-0707-0707-0707-070707070707\"), total",
+            "RateId(\"07070707-0707-0707-0707-070707070707\"), billed",
+        ),
+        (
+            "RateId(\"07070707-0707-0707-0707-070707070707\"), total",
+            "rate, total",
+        ),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "main() return rate",
+        ),
+        (
+            "fn double(rate:Cents)->Cents",
+            "fn double(rate:Cents)->Cents ensures true",
+        ),
+        (
+            "fn double(rate:Cents)->Cents",
+            "fn double(rate:UInt64)->Cents",
+        ),
+    ] {
+        let s = ORDERED.replace(a, b);
+        assert_ne!(s, ORDERED);
+        assert!(
+            db::parse_ordered_application(&s).is_err(),
+            "accepted {a}->{b}"
+        )
+    }
+    // Repeated same plan positions, exact 16 vs 17 DB steps.
+    let mut many = ORDERED[..ORDERED.find("fn double").unwrap()].to_owned();
+    many.push_str("fn main(){transaction db plan{");
+    for i in 0..15 {
+        many.push_str(&format!("let r{i}=db.lookupRequired(obtain_rate,RateId(\"07070707-0707-0707-0707-070707070707\"));"))
+    }
+    many.push_str("db.insert(add_invoice,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\"),RateId(\"07070707-0707-0707-0707-070707070707\"),r14)}}");
+    assert_eq!(
+        db::parse_ordered_application(&many).unwrap().steps().len(),
+        16
+    );
+    assert!(db::parse_ordered_application(&many.replace("db.insert","let r15=db.lookupRequired(obtain_rate,RateId(\"07070707-0707-0707-0707-070707070707\")); db.insert")).is_err());
+}
+#[test]
+fn ordered_native_generic_dynamic_word_frames_and_sandbox() {
+    use w::Status as S;
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x37; 32];
+    let a = db::parse_ordered_application(ORDERED).unwrap();
+    let asm = w::generate(&a, &fp);
+    let (_d, x) = compile(&asm);
+    let words = |value: u64| {
+        let mut a = [0; w::WORDS];
+        a[2] = value;
+        a
+    };
+    let zero = [0; w::WORDS];
+    let run = |x: &PathBuf, steps: &[(usize, [u64; w::WORDS], S, u64)], want: i32| {
+        let mut c = Command::new(x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, request, status, reply) in steps {
+            let mut req = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut req).unwrap();
+            assert_eq!(req, w::request(&fp, *step, *request));
+            if *step == 6 {
+                let mut b = [0];
+                assert_eq!(out.read(&mut b).unwrap(), 0)
+            }
+            input
+                .write_all(&w::response(&fp, *step, *status, *reply))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    let start = (0, zero, S::Ack, 0);
+    let flow = [
+        start,
+        (1, zero, S::Ack, 42),
+        (2, words(84), S::Ack, 0),
+        (3, zero, S::Ack, 84),
+        (4, words(168), S::Ack, 0),
+        (5, zero, S::Ack, 168),
+        (6, zero, S::Committed, 0),
+    ];
+    run(&x, &flow, 0);
+    run(
+        &x,
+        &[flow[0], flow[1], flow[2], (3, zero, S::Ack, u64::MAX)],
+        70,
+    ); // late arithmetic trap after first write
+    run(
+        &x,
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            flow[4],
+            (5, zero, S::Missing, 0),
+        ],
+        92,
+    ); // late failure after both writes
+    run(
+        &x,
+        &[flow[0], flow[1], (2, words(84), S::Serialization, 0)],
+        91,
+    );
+    run(
+        &x,
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            flow[4],
+            flow[5],
+            (6, zero, S::CommitUnknown, 0),
+        ],
+        88,
+    );
+    // Multiple independent functions and dynamic args in arbitrary positions.
+    let variant = ORDERED
+        .replace(
+            "fn main()",
+            "fn triple(rate:Cents)->Cents { return Cents(unwrap(rate)*UInt64(3)) } fn main()",
+        )
+        .replace(
+            "let journal = double(billed)",
+            "let journal = triple(billed)",
+        );
+    let app = db::parse_ordered_application(&variant).unwrap();
+    assert_eq!(app.calculations().len(), 2);
+    let (_d, x2) = compile(&w::generate(&app, &fp));
+    run(
+        &x2,
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            (4, words(252), S::Ack, 0),
+            (5, zero, S::Ack, 252),
+            flow[6],
+        ],
+        0,
+    );
+    // Literal placeholders are always zero; two dynamic slots at distinct
+    // positions reach the pipe from the checked native request frame.
+    let variant = ORDERED
+        .replace(
+            "@references(Rate.id) rate: RateId\n    cents: Cents",
+            "@references(Rate.id) rate: RateId\n    cents: Cents\n    tax: Cents",
+        )
+        .replace(
+            "insert add_invoice(id: InvoiceId, rate: RateId, cents: Cents)",
+            "insert add_invoice(cents: Cents, id: InvoiceId, rate: RateId, tax:Cents)",
+        )
+        .replace(
+            "INSERT INTO Invoice (id, rate, cents) VALUES (:id, :rate, :cents)",
+            "INSERT INTO Invoice (id, rate, cents, tax) VALUES (:id, :rate, :cents, :tax)",
+        )
+        .replace(
+            "db.insert(add_invoice, InvoiceId",
+            "db.insert(add_invoice, total, InvoiceId",
+        )
+        .replace(
+            "RateId(\"07070707-0707-0707-0707-070707070707\"), total)",
+            "RateId(\"07070707-0707-0707-0707-070707070707\"), rate)",
+        );
+    let app = db::parse_ordered_application(&variant).unwrap();
+    let (_d, x4) = compile(&w::generate(&app, &fp));
+    let mut dynamic = zero;
+    dynamic[0] = 84;
+    dynamic[3] = 42;
+    run(
+        &x4,
+        &[
+            flow[0],
+            flow[1],
+            (2, dynamic, S::Ack, 0),
+            flow[3],
+            flow[4],
+            flow[5],
+            flow[6],
+        ],
+        0,
+    );
+    // Max 16 real native exchanges, including explicit repeated same plan.
+    let mut many = ORDERED[..ORDERED.find("fn double").unwrap()].to_owned();
+    many.push_str("fn main(){transaction db plan{");
+    for i in 0..15 {
+        many.push_str(&format!("let r{i}=db.lookupRequired(obtain_rate,RateId(\"07070707-0707-0707-0707-070707070707\"));"))
+    }
+    many.push_str("db.insert(add_invoice,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\"),RateId(\"07070707-0707-0707-0707-070707070707\"),r14)}}");
+    let app = db::parse_ordered_application(&many).unwrap();
+    let (_d, x5) = compile(&w::generate(&app, &fp));
+    let mut c = Command::new(&x5)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    for i in 0..=17 {
+        let mut b = [0; w::REQUEST_BYTES];
+        out.read_exact(&mut b).unwrap();
+        let expected = if i == 16 { words(15) } else { zero };
+        assert_eq!(b, w::request(&fp, i, expected));
+        if i == 17 {
+            assert_eq!(out.read(&mut [0; 1]).unwrap(), 0)
+        }
+        input
+            .write_all(&w::response(
+                &fp,
+                i,
+                if i == 17 { S::Committed } else { S::Ack },
+                if (1..=15).contains(&i) { i as u64 } else { 0 },
+            ))
+            .unwrap();
+    }
+    drop(input);
+    assert_eq!(c.wait().unwrap().code(), Some(0));
+    // Narrow canonical signed result validation.
+    let narrow = ORDERED.replace("distinct UInt64", "distinct Int8");
+    let app = db::parse_ordered_application(&narrow).unwrap();
+    let (_d, x3) = compile(&w::generate(&app, &fp));
+    run(&x3, &[start, (1, zero, S::Ack, 214)], 81);
+    for probe in [
+        "mov eax,41",
+        "mov eax,257",
+        "mov eax,59",
+        "mov eax,39",
+        "mov eax,0x40000001",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest+1]\n mov edx,176",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest]\n mov edx,176",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest]\n mov edx,176",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest]\n mov edx,56",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,64",
+        "mov eax,3\n xor edi,edi",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,1\n mov edx,1",
+    ] {
+        let (_d, p) = compile(&asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        ));
+        let c = Command::new(&p)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        )
+    }
+}

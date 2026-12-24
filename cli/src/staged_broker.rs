@@ -458,7 +458,7 @@ mod tests {
             "printf '{literal}'; {} exec sleep 5",
             if close { "exec 1>&-;" } else { "" }
         );
-        ChildGuard(
+        let child = ChildGuard(
             Command::new("sh")
                 .args(["-c", &script])
                 .stdin(Stdio::piped())
@@ -466,7 +466,30 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
-        )
+        );
+        // When simulating premature EOF, establish that the peer really
+        // closed its writing end before testing the protocol. Otherwise
+        // the receiver may legitimately observe the complete frame before
+        // the shell executes close, and the negative test is a race.
+        if close {
+            let fd = child.0.stdout.as_ref().unwrap().as_raw_fd();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let mut p = PollFd {
+                    fd,
+                    events: 1,
+                    revents: 0,
+                };
+                assert!(unsafe { poll(&mut p, 1, 0) } >= 0);
+                if p.revents & 0x10 != 0 {
+                    // POLLHUP
+                    break;
+                }
+                assert!(Instant::now() < deadline, "test peer did not close stdout");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        child
     }
     #[test]
     fn staged_frame_requires_exact_phase_digest_and_terminal_eof() {

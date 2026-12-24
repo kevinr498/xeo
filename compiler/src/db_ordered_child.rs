@@ -1,0 +1,439 @@
+//! Generic bounded native transaction plan v7; fixed slots and unrolled
+//! checked action sequence. The child holds no database authority.
+use crate::{
+    db::{OrderedAction, OrderedApplication, OrderedArgument, OrderedKind, Scalar},
+    types::Integer,
+};
+use std::fmt::Write;
+pub const REQUEST_BYTES: usize = 176;
+pub const RESPONSE_BYTES: usize = 64;
+pub const WORDS: usize = 16;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Status {
+    Committed = 0,
+    NoDispatch = 1,
+    BeginFailed = 2,
+    LookupFailed = 3,
+    InsertFailed = 4,
+    RollbackUnconfirmed = 5,
+    CommitUnknown = 6,
+    Ack = 7,
+    Serialization = 11,
+    Missing = 12,
+}
+impl Status {
+    pub fn exit_code(self) -> Option<i32> {
+        Some(match self {
+            Self::Committed => 0,
+            Self::NoDispatch => 83,
+            Self::BeginFailed => 84,
+            Self::LookupFailed => 85,
+            Self::InsertFailed => 86,
+            Self::RollbackUnconfirmed => 87,
+            Self::CommitUnknown => 88,
+            Self::Serialization => 91,
+            Self::Missing => 92,
+            Self::Ack => return None,
+        })
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Committed => "confirmed committed",
+            Self::NoDispatch => "no transaction dispatched",
+            Self::BeginFailed => "begin failed before mutation",
+            Self::LookupFailed => "lookup failed; rollback confirmed",
+            Self::InsertFailed => "scope failed before COMMIT; rollback confirmed",
+            Self::RollbackUnconfirmed => "rollback unconfirmed; connection discarded",
+            Self::CommitUnknown => "commit outcome unknown; connection discarded",
+            Self::Ack => "stage acknowledged; not committed",
+            Self::Serialization => "serialization failure; rollback confirmed",
+            Self::Missing => "required row missing; rollback confirmed",
+        }
+    }
+}
+
+pub fn request(plan: &[u8; 32], step: usize, words: [u64; WORDS]) -> [u8; REQUEST_BYTES] {
+    let mut b = [0; REQUEST_BYTES];
+    b[..8].copy_from_slice(b"XEOQ0007");
+    b[8..40].copy_from_slice(plan);
+    b[40..48].copy_from_slice(&(step as u64).to_le_bytes());
+    for (i, w) in words.iter().enumerate() {
+        b[48 + i * 8..56 + i * 8].copy_from_slice(&w.to_le_bytes())
+    }
+    b
+}
+pub fn parse_request(
+    plan: &[u8; 32],
+    step: usize,
+    frame: &[u8],
+    dynamic: &[bool; WORDS],
+) -> Option<[u64; WORDS]> {
+    if frame.len() != REQUEST_BYTES {
+        return None;
+    }
+    let mut words = [0; WORDS];
+    for (i, w) in words.iter_mut().enumerate() {
+        *w = u64::from_le_bytes(frame[48 + i * 8..56 + i * 8].try_into().ok()?);
+        if !dynamic[i] && *w != 0 {
+            return None;
+        }
+    }
+    if frame != request(plan, step, words) {
+        return None;
+    }
+    Some(words)
+}
+pub fn response(plan: &[u8; 32], step: usize, status: Status, word: u64) -> [u8; RESPONSE_BYTES] {
+    assert!(word == 0 || status == Status::Ack);
+    let mut b = [0; RESPONSE_BYTES];
+    b[..8].copy_from_slice(b"XEOR0007");
+    b[8..40].copy_from_slice(plan);
+    b[40..48].copy_from_slice(&(step as u64).to_le_bytes());
+    b[48..56].copy_from_slice(&(status as u64).to_le_bytes());
+    b[56..].copy_from_slice(&word.to_le_bytes());
+    b
+}
+pub fn integer_word(i: Integer, w: u64) -> Option<i128> {
+    let v = if i.signed {
+        (w as i64) as i128
+    } else {
+        w as i128
+    };
+    i.contains(v).then_some(v)
+}
+fn canonical(s: &mut String, i: Integer, reg: &str) {
+    assert!(reg == "r14" || reg == "rax");
+    if i.bits == 64 {
+        return;
+    }
+    let narrow = match (reg, i.bits) {
+        ("r14", 8) => "r14b",
+        ("r14", 16) => "r14w",
+        ("r14", 32) => "r14d",
+        ("rax", 8) => "al",
+        ("rax", 16) => "ax",
+        ("rax", 32) => "eax",
+        _ => unreachable!(),
+    };
+    let op = if i.signed {
+        if i.bits == 32 {
+            "movsxd"
+        } else {
+            "movsx"
+        }
+    } else {
+        "movzx"
+    };
+    if !i.signed && i.bits == 32 {
+        writeln!(s, "  mov r10d,{narrow}").unwrap()
+    } else {
+        writeln!(s, "  {op} r10,{narrow}").unwrap()
+    }
+    writeln!(s, "  cmp {reg},r10\n  jne .Lprotocol_fail").unwrap();
+}
+pub fn generate(app: &OrderedApplication, plan: &[u8; 32]) -> String {
+    let mut s = String::from(
+        r#".intel_syntax noprefix
+.section .text
+.global _start
+.type _start,@function
+_start:
+  and rsp,-16
+  xor edi,edi
+  xor r14d,r14d
+  call .Lcheck_pipe
+  mov edi,1
+  mov r14d,1
+  call .Lcheck_pipe
+  mov eax,436
+  mov edi,2
+  mov esi,-1
+  xor edx,edx
+  syscall
+  test rax,rax
+  jne .Lstartup_fail
+  mov eax,157
+  mov edi,38
+  mov esi,1
+  xor edx,edx
+  xor r10d,r10d
+  xor r8d,r8d
+  xor r9d,r9d
+  syscall
+  test rax,rax
+  jne .Lstartup_fail
+  mov eax,157
+  mov edi,22
+  mov esi,2
+  lea rdx,[rip+.Lfilter_program]
+  xor r10d,r10d
+  xor r8d,r8d
+  xor r9d,r9d
+  syscall
+  test rax,rax
+  jne .Lstartup_fail
+.Lsandboxed:
+  xor r12d,r12d
+  call .Lprepare
+  call .Lexchange
+  test r14,r14
+  jne .Lprotocol_fail
+  cmp r13,7
+  je .Lactions
+  cmp r13,1
+  je .Lterminal_failure
+  cmp r13,2
+  je .Lterminal_failure
+  cmp r13,5
+  je .Lterminal_failure
+  jmp .Lprotocol_fail
+.Lactions:
+"#,
+    );
+    for (a, action) in app.actions().iter().enumerate() {
+        match *action {
+            OrderedAction::Calculate {
+                function,
+                input,
+                output,
+            } => {
+                writeln!(
+                    s,
+                    "  mov rdi,[rip+.Lslots+{}]\n  call .Lfn{} ",
+                    input * 8,
+                    function
+                )
+                .unwrap();
+                let Scalar::Integer(i) = app.slots()[output].scalar else {
+                    unreachable!()
+                };
+                canonical(&mut s, i, "rax");
+                writeln!(s, "  mov [rip+.Lslots+{}],rax", output * 8).unwrap();
+            }
+            OrderedAction::Database(index) => {
+                let step = &app.steps()[index];
+                writeln!(s, "  mov r12d,{}\n  call .Lprepare", index + 1).unwrap();
+                for (i, arg) in step.arguments().iter().enumerate() {
+                    if let OrderedArgument::Slot(slot) = arg {
+                        writeln!(
+                            s,
+                            "  mov rax,[rip+.Lslots+{}]\n  mov [rip+.Lrequest+{}],rax",
+                            slot * 8,
+                            48 + i * 8
+                        )
+                        .unwrap()
+                    }
+                }
+                s.push_str("  call .Lexchange\n");
+                if step.kind() == OrderedKind::Lookup {
+                    writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                    let slot = step.result_slot().unwrap();
+                    let Scalar::Integer(i) = app.slots()[slot].scalar else {
+                        unreachable!()
+                    };
+                    canonical(&mut s, i, "r14");
+                    writeln!(s, "  mov [rip+.Lslots+{}],r14", slot * 8).unwrap();
+                } else {
+                    writeln!(s,"  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lack{a}\n  cmp r13,4\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                }
+            }
+        }
+    }
+    writeln!(
+        s,
+        "  mov r12d,{}\n  call .Lprepare\n  call .Lexchange",
+        app.steps().len() + 1
+    )
+    .unwrap();
+    s.push_str(
+        r#"  test r14,r14
+  jne .Lprotocol_fail
+  cmp r13,0
+  je .Lterminal_status
+  cmp r13,4
+  je .Lterminal_status
+  cmp r13,5
+  je .Lterminal_status
+  cmp r13,6
+  je .Lterminal_status
+  jmp .Lprotocol_fail
+.Lterminal_failure:
+  call .Lclose_request
+.Lterminal_status:
+  call .Lreply_eof
+  xor edi,edi
+  cmp r13,0
+  je .Lexit
+  cmp r13,11
+  je .Lserialization
+  cmp r13,12
+  je .Lmissing
+  lea edi,[r13+82]
+  jmp .Lexit
+.Lserialization:
+  mov edi,91
+  jmp .Lexit
+.Lmissing:
+  mov edi,92
+  jmp .Lexit
+.Larithmetic_fail:
+  mov edi,70
+  jmp .Lexit
+.Lprepare:
+  mov [rip+.Lrequest+40],r12
+  cld
+  xor eax,eax
+  mov ecx,16
+  lea rdi,[rip+.Lrequest+48]
+  rep stosq
+  ret
+.Lexchange:
+  mov eax,1
+  mov edi,1
+  lea rsi,[rip+.Lrequest]
+  mov edx,176
+  syscall
+  cmp rax,176
+  jne .Lprotocol_fail
+"#,
+    );
+    writeln!(
+        s,
+        "  cmp r12,{}\n  jb .Lawait_reply\n  jne .Lprotocol_fail\n  call .Lclose_request",
+        app.steps().len() + 1
+    )
+    .unwrap();
+    s.push_str(
+        r#".Lawait_reply:
+  call .Lwait_response
+  xor eax,eax
+  xor edi,edi
+  lea rsi,[rip+.Lresponse]
+  mov edx,64
+  syscall
+  cmp rax,64
+  jne .Lprotocol_fail
+  cld
+  lea rsi,[rip+.Lresponse]
+  lea rdi,[rip+.Lreply_prefix]
+  mov ecx,5
+  repe cmpsq
+  jne .Lprotocol_fail
+  cmp [rip+.Lresponse+40],r12
+  jne .Lprotocol_fail
+  mov r13,[rip+.Lresponse+48]
+  mov r14,[rip+.Lresponse+56]
+  ret
+.Lclose_request:
+  mov eax,3
+  mov edi,1
+  syscall
+  test rax,rax
+  jne .Lprotocol_fail
+  ret
+.Lreply_eof:
+  call .Lwait_response
+  xor eax,eax
+  xor edi,edi
+  lea rsi,[rip+.Lresponse]
+  mov edx,64
+  syscall
+  test rax,rax
+  jne .Lprotocol_fail
+  ret
+.Lwait_response:
+  mov WORD PTR [rip+.Lpollfd+6],0
+  mov eax,7
+  lea rdi,[rip+.Lpollfd]
+  mov esi,1
+  mov edx,30000
+  syscall
+  cmp rax,1
+  jne .Lprotocol_fail
+  test WORD PTR [rip+.Lpollfd+6],0x11
+  jz .Lprotocol_fail
+  ret
+.Lcheck_pipe:
+  mov eax,72
+  mov esi,3
+  xor edx,edx
+  syscall
+  test rax,rax
+  js .Lstartup_fail
+  and eax,0x803
+  cmp eax,r14d
+  jne .Lstartup_fail
+  mov eax,5
+  lea rsi,[rip+.Lstat]
+  syscall
+  test rax,rax
+  jne .Lstartup_fail
+  mov eax,DWORD PTR [rip+.Lstat+24]
+  and eax,0xf000
+  cmp eax,0x1000
+  jne .Lstartup_fail
+  ret
+.Lprotocol_fail:
+  mov edi,81
+  jmp .Lexit
+.Lstartup_fail:
+  mov edi,125
+.Lexit:
+  mov eax,60
+  syscall
+  ud2
+.section .rodata
+.balign 8
+"#,
+    );
+    fn bytes(s: &mut String, b: &[u8]) {
+        writeln!(
+            s,
+            "  .byte {}",
+            b.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
+        )
+        .unwrap()
+    }
+    s.push_str(".Lreply_prefix:\n");
+    bytes(&mut s, &response(plan, 0, Status::Ack, 0)[..40]);
+    s.push_str(".balign 8\n.Lfilter:\n");
+    let mut n = 0;
+    fn emit(s: &mut String, n: &mut usize, code: u16, jt: u8, jf: u8, k: &str) {
+        writeln!(s, "  .short {code}\n  .byte {jt},{jf}\n  .long {k}").unwrap();
+        *n += 1;
+    }
+    fn exact(s: &mut String, n: &mut usize, arg: usize, v: &str) {
+        let off = 16 + 8 * arg;
+        emit(s, n, 0x20, 0, 0, &(off + 4).to_string());
+        emit(s, n, 0x15, 1, 0, "0");
+        emit(s, n, 6, 0, 0, "0x80000000");
+        emit(s, n, 0x20, 0, 0, &off.to_string());
+        emit(s, n, 0x15, 1, 0, v);
+        emit(s, n, 6, 0, 0, "0x80000000");
+    }
+    fn allow(s: &mut String, n: &mut usize, nr: u32, args: &[&str]) {
+        emit(s, n, 0x15, 0, (args.len() * 6 + 1) as u8, &nr.to_string());
+        for (a, v) in args.iter().enumerate() {
+            exact(s, n, a, v);
+        }
+        emit(s, n, 6, 0, 0, "0x7fff0000");
+    }
+    emit(&mut s, &mut n, 0x20, 0, 0, "4");
+    emit(&mut s, &mut n, 0x15, 1, 0, "0xc000003e");
+    emit(&mut s, &mut n, 6, 0, 0, "0x80000000");
+    emit(&mut s, &mut n, 0x20, 0, 0, "0");
+    allow(&mut s, &mut n, 1, &["1", ".Lrequest", "176"]);
+    allow(&mut s, &mut n, 3, &["1"]);
+    allow(&mut s, &mut n, 0, &["0", ".Lresponse", "64"]);
+    allow(&mut s, &mut n, 7, &[".Lpollfd", "1", "30000"]);
+    allow(&mut s, &mut n, 60, &[]);
+    emit(&mut s, &mut n, 6, 0, 0, "0x80000000");
+    writeln!(s,".balign 8\n.Lfilter_program:\n  .short {n}\n  .zero 6\n  .quad .Lfilter\n.section .data\n.balign 8\n.Lpollfd: .long 0\n.short 1,0\n.section .bss\n.balign 8\n.Lresponse: .zero 64\n.Lstat: .zero 144\n.Lslots: .zero 256\n.section .note.GNU-stack,\"\",@progbits").unwrap();
+    s.push_str("\n.section .data\n.balign 8\n.Lrequest:\n");
+    bytes(&mut s, &request(plan, 0, [0; WORDS]));
+    s.push_str(&crate::codegen::db_calculation_fragments(
+        app.calculations(),
+    ));
+    s
+}

@@ -2688,3 +2688,406 @@ fn check_calculation(
         function: f.clone(),
     })
 }
+
+/// Closed, linear native transaction orchestration. All SQL, parameter types,
+/// slot indices and calculation identities are fixed by checked source.
+pub const MAX_ORDERED_DB_STEPS: usize = 16;
+pub const MAX_ORDERED_ACTIONS: usize = 32;
+pub const MAX_ORDERED_FUNCTIONS: usize = 4;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderedKind {
+    Lookup,
+    Insert,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderedArgument {
+    Literal(WriteValue),
+    Slot(usize),
+}
+pub struct OrderedStep {
+    kind: OrderedKind,
+    name: String,
+    parameters: Vec<QueryParameter>,
+    arguments: Vec<OrderedArgument>,
+    result_slot: Option<usize>,
+}
+impl OrderedStep {
+    pub fn kind(&self) -> OrderedKind {
+        self.kind
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn parameters(&self) -> &[QueryParameter] {
+        &self.parameters
+    }
+    pub fn arguments(&self) -> &[OrderedArgument] {
+        &self.arguments
+    }
+    pub fn result_slot(&self) -> Option<usize> {
+        self.result_slot
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderedAction {
+    Database(usize),
+    Calculate {
+        function: usize,
+        input: usize,
+        output: usize,
+    },
+}
+pub struct OrderedApplication {
+    schema: Schema,
+    steps: Vec<OrderedStep>,
+    actions: Vec<OrderedAction>,
+    slots: Vec<LogicalType>,
+    calculations: Vec<CheckedHandler>,
+}
+impl OrderedApplication {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn steps(&self) -> &[OrderedStep] {
+        &self.steps
+    }
+    pub fn actions(&self) -> &[OrderedAction] {
+        &self.actions
+    }
+    pub fn slots(&self) -> &[LogicalType] {
+        &self.slots
+    }
+    pub fn calculations(&self) -> &[CheckedHandler] {
+        &self.calculations
+    }
+    pub fn canonical_arguments(&self) -> Vec<u8> {
+        fn field(o: &mut Vec<u8>, b: &[u8]) {
+            o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            o.extend_from_slice(b)
+        }
+        fn number(o: &mut Vec<u8>, n: usize) {
+            o.extend_from_slice(&(n as u32).to_le_bytes())
+        }
+        fn ty(o: &mut Vec<u8>, t: &LogicalType) {
+            field(o, t.name().as_bytes());
+            field(o, t.scalar.logical_name().as_bytes());
+        }
+        let mut o = b"xeo-ordered-arguments-v1\0".to_vec();
+        number(&mut o, self.slots.len());
+        for t in &self.slots {
+            ty(&mut o, t)
+        }
+        number(&mut o, self.calculations.len());
+        for f in &self.calculations {
+            field(&mut o, f.name().as_bytes())
+        }
+        number(&mut o, self.steps.len());
+        for step in &self.steps {
+            o.push(if step.kind == OrderedKind::Lookup {
+                0
+            } else {
+                1
+            });
+            field(&mut o, step.name.as_bytes());
+            number(&mut o, step.result_slot.unwrap_or(u32::MAX as usize));
+            number(&mut o, step.arguments.len());
+            for (parameter, arg) in step.parameters.iter().zip(&step.arguments) {
+                ty(&mut o, &parameter.ty);
+                match arg {
+                    OrderedArgument::Slot(n) => {
+                        o.push(4);
+                        number(&mut o, *n)
+                    }
+                    OrderedArgument::Literal(v) => match v {
+                        WriteValue::Integer(n) => {
+                            o.push(0);
+                            field(&mut o, &n.to_le_bytes())
+                        }
+                        WriteValue::Bool(b) => {
+                            o.push(1);
+                            field(&mut o, &[u8::from(*b)])
+                        }
+                        WriteValue::Text(t) => {
+                            o.push(2);
+                            field(&mut o, t.as_bytes())
+                        }
+                        WriteValue::Uuid(u) => {
+                            o.push(3);
+                            field(&mut o, u)
+                        }
+                    },
+                }
+            }
+        }
+        number(&mut o, self.actions.len());
+        for a in &self.actions {
+            match *a {
+                OrderedAction::Database(n) => {
+                    o.push(0);
+                    number(&mut o, n)
+                }
+                OrderedAction::Calculate {
+                    function,
+                    input,
+                    output,
+                } => {
+                    o.push(1);
+                    number(&mut o, function);
+                    number(&mut o, input);
+                    number(&mut o, output)
+                }
+            }
+        }
+        o
+    }
+}
+pub fn is_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(3).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="transaction"&&b=="db"&&c=="plan")))
+}
+fn ordered_literal(
+    (name, v): (String, RawWriteValue),
+    ty: &LogicalType,
+    total: &mut usize,
+) -> Result<WriteValue> {
+    let bad = |m: &str| err("DB-017", m, 0..0);
+    let matches = if let Some(n) = &ty.nominal {
+        *n == name
+    } else {
+        Scalar::from_name(&name).as_ref() == Some(&ty.scalar)
+    };
+    if !matches {
+        return Err(bad("literal exact logical parameter type mismatch"));
+    }
+    let (v, size) = match (&ty.scalar, v) {
+        (Scalar::Integer(i), RawWriteValue::Integer(n)) if i.contains(n) => {
+            (WriteValue::Integer(n), 16)
+        }
+        (Scalar::Bool, RawWriteValue::Bool(b)) => (WriteValue::Bool(b), 1),
+        (Scalar::String, RawWriteValue::Text(t))
+            if t.len() <= 4096 && !t.as_bytes().contains(&0) =>
+        {
+            let n = t.len();
+            (WriteValue::Text(t), n)
+        }
+        (Scalar::Uuid, RawWriteValue::Text(t)) => (
+            WriteValue::Uuid(canonical_uuid(&t).ok_or_else(|| bad("canonical UUID required"))?),
+            16,
+        ),
+        _ => return Err(bad("invalid typed literal or literal bound")),
+    };
+    *total += size;
+    if *total > 16 * 1024 {
+        return Err(bad("ordered typed literal payload exceeds 16 KiB"));
+    }
+    Ok(v)
+}
+pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
+    let tokens = lex_bounded(source)?;
+    let bad = |m: &str| err("DB-017", m, 0..0);
+    if !schema_tokens(&tokens) {
+        return Err(bad("ordered application must begin with import std.db"));
+    }
+    let first = tokens
+        .iter()
+        .position(|t| t.kind == T::Fn)
+        .ok_or_else(|| bad("terminal main required"))?;
+    let mut st = tokens[..first].to_vec();
+    st.push(tokens.last().unwrap().clone());
+    let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
+    if !schema.queries.is_empty() {
+        return Err(bad(
+            "read-only query declarations forbidden in ordered mixed application",
+        ));
+    }
+    let resolve_integer = |n: &str| -> Result<LogicalType> {
+        let ty = if let Some(scalar) = Scalar::from_name(n) {
+            LogicalType {
+                nominal: None,
+                scalar,
+            }
+        } else if let Some(scalar) = schema.nominals.get(n) {
+            LogicalType {
+                nominal: Some(n.into()),
+                scalar: scalar.clone(),
+            }
+        } else {
+            return Err(bad("unknown calculation type"));
+        };
+        if !matches!(ty.scalar, Scalar::Integer(_)) {
+            return Err(bad("integer/nominal integer calculation required"));
+        }
+        Ok(ty)
+    };
+    let mut p = Parser { tokens, i: first };
+    let mut functions = Vec::<(CheckedHandler, LogicalType, LogicalType)>::new();
+    while p.current().kind == T::Fn
+        && !matches!(p.tokens.get(p.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
+    {
+        if functions.len() == MAX_ORDERED_FUNCTIONS {
+            return Err(bad("maximum four calculation functions"));
+        }
+        let (f, instances, end) = crate::parser::parse_function_at(p.tokens.clone(), p.i)?;
+        if f.args.len() != 1 || functions.iter().any(|(h, _, _)| h.name() == f.name) {
+            return Err(bad("unique calculation with one parameter required"));
+        }
+        let input = resolve_integer(&f.args[0].ty.name)?;
+        let output = resolve_integer(&f.result.name)?;
+        let calculation = check_calculation(&schema, &input, &output, f, instances)?;
+        functions.push((calculation, input, output));
+        p.i = end;
+        p.eat(&T::Semi);
+    }
+    p.expect(&T::Fn, "'fn'")?;
+    p.keyword("main")?;
+    p.expect(&T::LParen, "'('")?;
+    p.expect(&T::RParen, "')'")?;
+    p.expect(&T::LBrace, "'{'")?;
+    p.keyword("transaction")?;
+    p.keyword("db")?;
+    p.keyword("plan")?;
+    p.expect(&T::LBrace, "'{'")?;
+    let mut steps = Vec::new();
+    let mut actions = Vec::new();
+    let mut slots = Vec::<LogicalType>::new();
+    let mut names = BTreeMap::<String, usize>::new();
+    let mut used = BTreeSet::new();
+    let mut total = 0usize;
+    let mut found_lookup = false;
+    let mut found_insert = false;
+    while !p.eat(&T::RBrace) {
+        if actions.len() >= MAX_ORDERED_ACTIONS {
+            return Err(bad("maximum 32 ordered actions"));
+        }
+        let binding = if p.eat(&T::Let) {
+            let n = p.ident()?.0;
+            if !logical_name(&n) || names.contains_key(&n) {
+                return Err(bad("unique immutable slot name required"));
+            }
+            p.expect(&T::Eq, "'='")?;
+            Some(n)
+        } else {
+            None
+        };
+        let op = p.ident()?.0;
+        if op == "db" {
+            p.expect(&T::Dot, "'.'")?;
+            let method = p.ident()?.0;
+            p.expect(&T::LParen, "'('")?;
+            let name = p.ident()?.0;
+            let (kind, parameters, result) = match (method.as_str(), binding.as_ref()) {
+                ("lookupRequired", Some(_)) => {
+                    let q = schema
+                        .lookups
+                        .iter()
+                        .find(|q| q.name() == name)
+                        .ok_or_else(|| bad("unknown lookup plan"))?;
+                    let ty = q.projection()[0].ty.clone();
+                    if !matches!(ty.scalar, Scalar::Integer(_)) {
+                        return Err(bad(
+                            "native lookup result must be integer or nominal integer",
+                        ));
+                    }
+                    found_lookup = true;
+                    (OrderedKind::Lookup, q.parameters().to_vec(), Some(ty))
+                }
+                ("insert", None) => {
+                    let q = schema
+                        .inserts
+                        .iter()
+                        .find(|q| q.name() == name)
+                        .ok_or_else(|| bad("unknown INSERT plan"))?;
+                    found_insert = true;
+                    (OrderedKind::Insert, q.parameters().to_vec(), None)
+                }
+                _ => {
+                    return Err(bad(
+                        "lookup must bind a slot, INSERT must be a standalone ordered action",
+                    ))
+                }
+            };
+            if steps.len() >= MAX_ORDERED_DB_STEPS {
+                return Err(bad("maximum sixteen database steps"));
+            }
+            let mut arguments = Vec::new();
+            for param in &parameters {
+                p.expect(&T::Comma, "','")?;
+                if matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::LParen)) {
+                    arguments.push(OrderedArgument::Literal(ordered_literal(
+                        p.mixed_value()?,
+                        &param.ty,
+                        &mut total,
+                    )?));
+                } else {
+                    let n = p.ident()?.0;
+                    let slot = *names
+                        .get(&n)
+                        .ok_or_else(|| bad("undefined prior immutable slot"))?;
+                    if slots[slot] != param.ty {
+                        return Err(bad("slot exact logical parameter type mismatch"));
+                    }
+                    arguments.push(OrderedArgument::Slot(slot));
+                }
+            }
+            p.expect(&T::RParen, "')'")?;
+            let result_slot = if let Some(ty) = result {
+                let i = slots.len();
+                slots.push(ty);
+                names.insert(binding.unwrap(), i);
+                Some(i)
+            } else {
+                None
+            };
+            let i = steps.len();
+            steps.push(OrderedStep {
+                kind,
+                name,
+                parameters,
+                arguments,
+                result_slot,
+            });
+            actions.push(OrderedAction::Database(i));
+        } else {
+            let binding =
+                binding.ok_or_else(|| bad("calculation must bind a new immutable slot"))?;
+            let index = functions
+                .iter()
+                .position(|(f, _, _)| f.name() == op)
+                .ok_or_else(|| bad("unknown sealed calculation"))?;
+            p.expect(&T::LParen, "'('")?;
+            let name = p.ident()?.0;
+            p.expect(&T::RParen, "')'")?;
+            let input = *names
+                .get(&name)
+                .ok_or_else(|| bad("undefined calculation input slot"))?;
+            if slots[input] != functions[index].1 {
+                return Err(bad("calculation exact input nominal type mismatch"));
+            }
+            let output = slots.len();
+            slots.push(functions[index].2.clone());
+            names.insert(binding, output);
+            actions.push(OrderedAction::Calculate {
+                function: index,
+                input,
+                output,
+            });
+            used.insert(index);
+        }
+        p.eat(&T::Semi);
+    }
+    p.expect(&T::RBrace, "'}'")?;
+    p.expect(&T::Eof, "end of source")?;
+    if steps.len() < 2 || !found_lookup || !found_insert {
+        return Err(bad("ordered plan requires both lookup and INSERT"));
+    }
+    if used.len() != functions.len() {
+        return Err(bad("unused calculation declaration"));
+    }
+    Ok(OrderedApplication {
+        schema,
+        steps,
+        actions,
+        slots,
+        calculations: functions.into_iter().map(|(f, _, _)| f).collect(),
+    })
+}

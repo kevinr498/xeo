@@ -324,6 +324,15 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_ordered_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
+        return run_ordered(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+        );
+    }
     if db::is_mixed_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
         return run_mixed(
             &source,
@@ -700,6 +709,135 @@ fn parse_mixed_policy(raw: &[u8]) -> Result<MixedPolicy> {
         ca_sha256,
         lookup,
         insert,
+    })
+}
+struct OrderedPolicy {
+    port: u16,
+    database: String,
+    role: String,
+    ca_sha256: String,
+    steps: Vec<(db::OrderedKind, String)>,
+}
+fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
+    let text = std::str::from_utf8(raw).map_err(|_| fail("invalid ordered manifest UTF-8"))?;
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(fail("ordered manifest requires ASCII subset"));
+    }
+    let mut section = "";
+    let mut tables = std::collections::BTreeSet::new();
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line
+            .split_once('#')
+            .map(|x| x.0)
+            .unwrap_or(line)
+            .trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "[security]" | "[database.plan]") {
+            if !tables.insert(line) {
+                return Err(fail("duplicate ordered manifest table"));
+            }
+            section = line;
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| fail("invalid ordered manifest assignment"))?;
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
+        if !matches!(
+            (section, k),
+            ("[security]", "default")
+                | (
+                    "[database.plan]",
+                    "port" | "database" | "role" | "ca_sha256" | "steps"
+                )
+        ) {
+            return Err(fail("unknown ordered manifest key or mixed capability"));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(fail("duplicate ordered manifest key"));
+        }
+    }
+    if tables.len() != 2 || fields.len() != 6 || fields.get("default") != Some(&"\"deny\"") {
+        return Err(fail(
+            "complete deny-by-default ordered-only manifest required",
+        ));
+    }
+    let raw_port = fields["port"];
+    let port = raw_port
+        .parse::<u16>()
+        .map_err(|_| fail("invalid ordered loopback port"))?;
+    if port == 0 || port.to_string() != raw_port {
+        return Err(fail("invalid canonical ordered loopback port"));
+    }
+    let literal = |v: &str| -> Result<String> {
+        let v = v
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("ordered manifest string literal required"))?;
+        if v.is_empty()
+            || v.len() > 64
+            || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fail("invalid ordered manifest literal"));
+        }
+        Ok(v.into())
+    };
+    let ca_sha256 = literal(fields["ca_sha256"])?;
+    if ca_sha256.len() != 64
+        || !ca_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(fail("exact lowercase CA SHA-256 required"));
+    }
+    let entries = fields["steps"]
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| fail("ordered steps must be a literal list"))?;
+    let mut steps = Vec::new();
+    for entry in entries.split(',') {
+        let e = entry.trim_matches([' ', '\t']);
+        let e = e
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("ordered step must be literal kind:name"))?;
+        let (k, n) = e
+            .split_once(':')
+            .ok_or_else(|| fail("ordered step must be kind:name"))?;
+        let kind = match k {
+            "lookup" => db::OrderedKind::Lookup,
+            "insert" => db::OrderedKind::Insert,
+            _ => return Err(fail("unknown ordered step kind")),
+        };
+        if n.is_empty()
+            || n.len() > 63
+            || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fail("invalid ordered step name"));
+        }
+        steps.push((kind, n.to_owned()));
+        if steps.len() > db::MAX_ORDERED_DB_STEPS {
+            return Err(fail("ordered step limit exceeded"));
+        }
+    }
+    if steps.len() < 2
+        || !steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup)
+        || !steps.iter().any(|(k, _)| *k == db::OrderedKind::Insert)
+    {
+        return Err(fail("ordered manifest must approve both kinds"));
+    }
+    Ok(OrderedPolicy {
+        port,
+        database: literal(fields["database"])?,
+        role: literal(fields["role"])?,
+        ca_sha256,
+        steps,
     })
 }
 fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
@@ -1106,8 +1244,183 @@ fn run_mixed(
         &mut child, &fp, &h, &approval, &password, &lookup, literals, projection, target,
     )
 }
+#[path = "ordered_broker.rs"]
+mod ordered;
+fn run_ordered(
+    source: &Path,
+    parent: &Path,
+    text: &str,
+    ca_path: &Path,
+    secret_path: &Path,
+) -> Result<i32> {
+    let app = db::parse_ordered_application(text)
+        .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let (_, raw) =
+        crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
+    let policy = parse_ordered_policy(&raw)?;
+    if policy.steps.len() != app.steps().len()
+        || policy
+            .steps
+            .iter()
+            .zip(app.steps())
+            .any(|((kind, name), s)| *kind != s.kind() || name != s.name())
+    {
+        return Err(fail("ordered step sequence differs from explicit approval"));
+    }
+    let static_args = app
+        .steps()
+        .iter()
+        .map(|step| {
+            step.parameters()
+                .iter()
+                .zip(step.arguments())
+                .map(|(p, a)| match a {
+                    db::OrderedArgument::Literal(v) => bind_write_value(&p.ty, v).map(Some),
+                    db::OrderedArgument::Slot(_) => Ok(None),
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stage = Stage::new(parent)?;
+    let ca = stage.0.join("approved-ca");
+    fs::write(&ca, snapshot(ca_path, 256 * 1024, false)?)
+        .map_err(|_| fail("cannot stage ordered CA snapshot"))?;
+    if digest(&ca)? != policy.ca_sha256 {
+        return Err(fail("ordered CA digest mismatch"));
+    }
+    let specs = policy
+        .steps
+        .iter()
+        .map(|(k, n)| match k {
+            db::OrderedKind::Lookup => xeo_postgres::StepSpec::Lookup(n),
+            db::OrderedKind::Insert => xeo_postgres::StepSpec::Insert(n),
+        })
+        .collect::<Vec<_>>();
+    let approval = xeo_postgres::ApprovedTransactionPlan::new(
+        policy.port,
+        &policy.database,
+        &policy.role,
+        &ca,
+        app.schema(),
+        &specs,
+    )
+    .map_err(|_| fail("invalid approved ordered endpoint or plans"))?;
+    let mut bytes = snapshot(secret_path, 4098, true)?;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    let password = Password::new(&bytes);
+    for b in &mut bytes {
+        unsafe { std::ptr::write_volatile(b, 0) }
+    }
+    let password = password.map_err(|_| fail("invalid ordered password secret"))?;
+    let source_file = stage.0.join("source.input");
+    fs::write(&source_file, text.as_bytes())
+        .map_err(|_| fail("cannot stage ordered source identity"))?;
+    let schema_file = stage.0.join("schema.input");
+    fs::write(&schema_file, app.schema().snapshot_json())
+        .map_err(|_| fail("cannot stage ordered schema identity"))?;
+    let args_file = stage.0.join("arguments.input");
+    fs::write(&args_file, app.canonical_arguments())
+        .map_err(|_| fail("cannot stage ordered argument identity"))?;
+    let steps = policy
+        .steps
+        .iter()
+        .map(|(k, n)| {
+            format!(
+                "{}:{n}",
+                if *k == db::OrderedKind::Lookup {
+                    "lookup"
+                } else {
+                    "insert"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let canonical=format!("xeo-db-broker-v7\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-ordered-native\n",policy.port,policy.database,policy.role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?);
+    let plan_file = stage.0.join("plan");
+    fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage ordered plan"))?;
+    let h = digest(&plan_file)?;
+    let mut fp = [0; 32];
+    for (i, b) in fp.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| fail("invalid ordered plan digest"))?
+    }
+    let a = stage.0.join("child.S");
+    let o = stage.0.join("child.o");
+    let exe = stage.0.join("child");
+    fs::write(&a, xeo_compiler::db_ordered_child::generate(&app, &fp))
+        .map_err(|_| fail("cannot stage ordered child assembly"))?;
+    tool(
+        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+        "GNU assembler",
+    )?;
+    tool(
+        Command::new("ld")
+            .args([
+                "-m",
+                "elf_x86_64",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-s",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o),
+        "GNU linker",
+    )?;
+    validate_elf(&exe)?;
+    let mut child = ChildGuard(
+        Command::new(&exe)
+            .env_clear()
+            .current_dir(&stage.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| fail("cannot start native ordered child"))?,
+    );
+    ordered::run(&mut child, &fp, &h, &approval, &password, &app, static_args)
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordered_policy_exact_bounded_repeated_sequence() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"lookup:rate\", \"lookup:rate\", \"insert:invoice\"]\n","a".repeat(64));
+        let p = super::parse_ordered_policy(base.as_bytes()).unwrap();
+        assert_eq!(p.steps.len(), 3);
+        assert_eq!(p.steps[0], p.steps[1]);
+        assert_eq!(p.steps[2].0, db::OrderedKind::Insert);
+        for bad in [
+            base.replace("[database.plan]", "[database.mixed]"),
+            base.replace("default=\"deny\"", "default=\"allow\""),
+            base.replace("port=55433", "port=055433"),
+            base.replace("insert:invoice", "lookup:invoice"),
+            base.replace("insert:invoice", "delete:invoice"),
+            base.replace("lookup:rate", "lookup:rate!"),
+            base.replace("\", \"insert:invoice\"", "\", \"insert:invoice\", "),
+            format!("{base}[database.primary]\nquery=\"x\"\n"),
+            format!("{base}steps=[\"lookup:a\",\"insert:b\"]\n"),
+        ] {
+            assert!(
+                super::parse_ordered_policy(bad.as_bytes()).is_err(),
+                "accepted {bad}"
+            );
+        }
+        let repeated = format!("steps=[{}]", vec!["\"lookup:rate\""; 17].join(","));
+        let bad = base
+            .lines()
+            .filter(|l| !l.starts_with("steps="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+            + &repeated;
+        assert!(super::parse_ordered_policy(bad.as_bytes()).is_err());
+    }
+
     #[test]
     fn mixed_policy_rejects_other_or_mixed_authority() {
         let p=format!("[security]\ndefault=\"deny\"\n[database.mixed]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nlookup=\"obtain_rate\"\ninsert=\"add_invoice\"\n","a".repeat(64));

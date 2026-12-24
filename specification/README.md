@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.34
+# Xeo language specification — draft 0.35
 
 **Secure by design. Correct by construction.**
 
@@ -42,6 +42,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.32 owned serializable typed lookup and insert](postgresql-mixed-transaction.md)
 - [Implemented 0.33 native typed read-to-write dataflow](postgresql-native-mixed.md)
 - [Implemented 0.34 generalized ordered trusted-host transaction plan](postgresql-transaction-plan.md)
+- [Implemented 0.35 generalized native ordered transaction plan](postgresql-native-ordered-plan.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)
