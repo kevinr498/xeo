@@ -23,7 +23,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -102,8 +102,12 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert not (arena and exceptions)
-    assert r["profile"]==("console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    if arena and exceptions:
+        assert r["exception_local_arena_cleanup"] is True
+        assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
+    else:
+        assert "exception_local_arena_cleanup" not in r
     if exceptions:
         assert r["recoverable_exceptions"] is True
         assert r["typed_error_abi"]=="x0 payload and x1 exact nominal tag"
@@ -1017,7 +1021,6 @@ def arena_corpus(f):
     case("arena-extract-ordinary-borrow","let a=allocate(41) var b=extract(a) bump(&mut b) io.println(b)","fn bump(a:&mut Int){*a+=1}",want="42\n")
     case("arena-fatal-arithmetic",'let a=allocate(UInt8(255)) io.println("before") io.println(extract(a)+UInt8(1)) io.println("after")',want="before\n",status=70)
     case("arena-affine-array","let a:[ArenaBox<Int>;1]=[allocate(1)]")
-    case("arena-exception-cleanup-unsupported","try {let a=allocate(1) bad()} catch E{}","type E=distinct Int fn bad() throws E{throw E(1)}")
     case("arena-to-owned-wrap","let a=allocate(1) let b=own(a)")
     case("arena-borrow-after-reinit","var a=allocate(1) drop(a) a=allocate(2) f(&mut a)","fn f(a:&mut Int){}")
     # A declared callable arena operation is retained even if main does not
@@ -1027,16 +1030,16 @@ def arena_corpus(f):
     # Pure owner and pure scalar builds are independently inspected above:
     # neither permits any writable PT_LOAD or arena sidecar fields.
 
-def arena_map_probe(f):
+def arena_map_probe(f, combined=False):
     # This test process deliberately waits in Xeo after notifying the host.
     # Native host reads that child's own maps, checks arena pages, then stops
     # only this test process. Cross mode cannot claim effective mappings.
     d=f.folder()
     source=d/"map.xeo"
-    source.write_text('import std.io fn main(){let a=allocate(1) io.println("ready") while true{}}')
+    source.write_text('import std.io type E=distinct Int fn main(){let a=allocate(1) try{let b=allocate(2) throw E(1)}catch E{}finally{drop(allocate(3))} io.println("ready") while true{}}' if combined else 'import std.io fn main(){let a=allocate(1) io.println("ready") while true{}}')
     ok([f.xeo,"build","--target","linux-aarch64",source])
     exe=d/"build/linux-aarch64/map"
-    inspect(exe,source,True,arena=True)
+    inspect(exe,source,True,arena=True,exceptions=combined,finalizers=combined)
     if not f.native:
         return
     image=exe.read_bytes()
@@ -1214,12 +1217,8 @@ def exception_corpus(f):
          E+" fn idx()->UInt64{return 18446744073709551615}",want="before\n",status=70)
     case("owned-temp-outside-protected-rejected",
          "let a=take(own(1)) try{throw Failure(1)}catch Failure{}",E,diag="TARGET-002")
-    case("arena-temp-outside-protected-rejected",
-         "let a=extract(allocate(1)) try{throw Failure(1)}catch Failure{}",E,diag="TARGET-002")
     case("owner-unused-function-rejected",
          "try{throw Failure(1)}catch Failure{}",E+" fn other(){let a=own(1)}",diag="TARGET-002")
-    case("arena-unused-function-rejected",
-         "try{throw Failure(1)}catch Failure{}",E+" fn other(){let a=allocate(1)}",diag="TARGET-002")
     case("catch-binding-immutable",
          "try{throw Failure(1)}catch Failure as e{e=Failure(2)}",E)
     case("throwing-result-array-rejected","",E+" fn f()->[Int;2] throws Failure{return [1,2]}")
@@ -1282,11 +1281,63 @@ def finally_corpus(f):
     ]: case(body,defs)
     for body,defs in [
         ('let a=take(own(1)) try{}finally{}',''),
-        ('let a=extract(allocate(1)) try{}finally{}',''),
         ('try{}finally{}','fn other(){let a=own(1)}'),
     ]: case(body,defs,diag="TARGET-002")
     f.program("fn main(){try{}finally{}}",stdout=False,exceptions=True,finalizers=True,repeat=True)
     STATS["finally_value_programs"]+=1
+
+def unwind_corpus(f):
+    E="type Failure=distinct Int"
+    F=E+" fn fail(n:Int)->Int throws Failure{let local=allocate(n) throw Failure(n)}"
+    def case(body,defs="",want=None,status=None,repro=False,diag=None,finally_=False):
+        src="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}"
+        if want is None and status is None:
+            f.reject(src,reason=diag)
+            STATS["unwind_rejections"]+=1
+        else:
+            f.program(src,(want or "").encode(),status or 0,repeat=repro,arena=True,exceptions=True,finalizers=finally_)
+            STATS["unwind_trap_programs" if status else "unwind_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/exception_cleanup.xeo").read_text(),b"1000\nStill available\n",arena=True,exceptions=True,finalizers=True,repeat=True)
+    STATS["unwind_value_programs"]+=1
+    case("try{let a=allocate(1) bad()}catch E{}","type E=distinct Int fn bad() throws E{throw E(1)}",want="")
+    case("let a=extract(allocate(1)) try{throw Failure(1)}catch Failure{} io.println(a)",E,want="1\n")
+    case("try{throw Failure(1)}catch Failure{}",E+" fn other(){let a=allocate(1)}",want="")
+    case("let a=extract(allocate(1)) try{}finally{} io.println(a)",want="1\n",finally_=True)
+    case("try{throw Failure(extract(allocate(42)))}catch Failure as e{io.println(unwrap(e))}",E,want="42\n")
+    case("try{drop(allocate(1))}finally{drop(allocate(2))}",want="",finally_=True)
+    case("var i=0 while i<2000{try{let a=allocate(i) let n=10+fail(i)}catch Failure{} i+=1} io.println(i)",F,want="2000\n")
+    case("let outer=allocate(777) var i=0 while i<1000{try{let a=allocate(i) let b=allocate(i) if i%2==0{drop(a)} let n=fail(i)}catch Failure as e{let c=allocate(unwrap(e))}finally{let d=allocate(i) i+=1}} io.println(i) io.println(extract(outer))",F,want="1000\n777\n",finally_=True)
+    alloc=lambda prefix,n:" ".join(f"let {prefix}{i}=allocate({i})" for i in range(n))
+    case("let retained=allocate(777) try{"+alloc("a",127)+" throw Failure(9)}catch Failure as e{"+alloc("b",127)+" io.println(unwrap(e))}finally{"+alloc("c",127)+' io.println("finally")} io.println(extract(retained))',E,want="9\nfinally\n777\n",finally_=True)
+    case("let retained=allocate(777) try{let a=allocate(1) throw Failure(9)}catch Failure{"+alloc("b",128)+"} io.println(extract(retained))",E,status=72)
+    case("io.println(g())","fn g()->Int{try{"+alloc("a",128)+" return 42}finally{"+alloc("b",128)+' io.println("cleanup")}}',want="cleanup\n42\n",finally_=True)
+    case("let p=g() io.println(p.x)","struct P{x:Int} fn g()->P{let outer=allocate(7) try{let a=allocate(1) return P(x:42)}finally{let b=allocate(2) io.println(extract(b))}}",want="2\n42\n",finally_=True)
+    case("let a=g() io.println(a[1])","fn g()->[Int;2]{try{let a=allocate(1) return [3,4]}finally{let b=allocate(2) drop(b)}}",want="4\n",finally_=True)
+    case('try{io.println(ok())}catch Failure{io.println("wrong")}',E+" fn ok()->UInt64 throws Failure{let a=allocate(99) return 18446744073709551615}",want="18446744073709551615\n")
+    case('try{unit() io.println("unit")}catch Failure{io.println("wrong")}',E+" fn unit() throws Failure{let a=allocate(99)}",want="unit\n")
+    case("try{try{let a=allocate(1) throw Failure(7)}catch Failure as e{let b=allocate(2) throw e}finally{let c=allocate(3) io.println(extract(c))}}catch Failure as e{io.println(unwrap(e))}",E,want="3\n7\n",finally_=True)
+    case("try{propagate(9)}catch Failure as e{io.println(unwrap(e))}",F+" fn propagate(n:Int) throws Failure{let outer=allocate(n) try{let a=allocate(n) let x=fail(n)}finally{let b=allocate(n) try{let c=allocate(n) let z=fail(n+1)}catch Failure as e{io.println(unwrap(e))}}}",want="10\n9\n",finally_=True)
+    case("var i=0 while i<500{try{recur(5)}catch Failure as e{i+=unwrap(e)}} io.println(i)",E+" fn recur(n:Int) throws Failure{let a=allocate(n) if n==0{throw Failure(1)} recur(n-1)}",want="500\n")
+    case("try{let live=allocate(2) sink(mark(10),100+fault(),mark(20))}catch Bad as e{io.println(unwrap(e))}finally{let live=allocate(3) io.println(extract(live))} io.println(mark(30))",'type Bad=distinct String fn mark(n:Int)->Int{io.println(n) return n} fn fault()->Int throws Bad{let a=allocate(1) throw Bad("payload")} fn sink(a:Int,b:Int,c:Int){}',want="10\npayload\n3\n30\n30\n",finally_=True)
+    case("var i=0 while i<1000{try{var a=allocate(i) let b=a a=allocate(i+1) drop(b) throw Failure(i)}catch Failure{} i+=1} io.println(i)",E,want="1000\n")
+    case("try{"+alloc("a",129)+'}finally{io.println("wrong")}',status=72,finally_=True)
+    case('try{let a=allocate(1) let z=0 io.println(1/z)}finally{io.println("wrong")}',status=70,finally_=True)
+    for body,defs in [
+        ("let a=allocate(1) try{drop(a)}finally{}",""),
+        ("let a=allocate(1) try{throw Failure(1)}catch Failure{drop(a)}",E),
+        ("let a=allocate(1) try{}finally{drop(a)}",""),
+        ("var a=allocate(1) try{a=allocate(2)}finally{}",""),
+        ("try{let a=allocate(fail(1))}catch Failure{}",F),
+        ("try{let a=allocate(1) let b=extract(a)+fail(2)}catch Failure{}",F),
+        ("try{let a=allocate(1) sink(extract(a),fail(2))}catch Failure{}",F+" fn sink(a:Int,b:Int){}"),
+        ("try{}finally{}","fn f(a:ArenaBox<Int>){}"),
+        ("try{}finally{}","fn f()->ArenaBox<Int>{return allocate(1)}"),
+        ("try{let a=allocate(1)}finally{}","fn f(a:&Int){}"),
+        ("try{let a=allocate(1)}finally{let a=own(1)}",""),
+    ]: case(body,defs)
+    f.program("fn main(){try{let a=allocate(1)}finally{drop(allocate(2))}}",stdout=False,arena=True,exceptions=True,finalizers=True,repeat=True)
+    STATS["unwind_value_programs"]+=1
 
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
@@ -1332,6 +1383,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     arena_map_probe(f)
     exception_corpus(f)
     finally_corpus(f)
+    unwind_corpus(f)
+    arena_map_probe(f,combined=True)
     for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -1397,7 +1450,7 @@ def x86_compare(f,baseline):
         STATS["x86_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","manifest_console/hello.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1408,7 +1461,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

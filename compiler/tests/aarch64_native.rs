@@ -351,3 +351,55 @@ fn real_kernel_finalizer_pending_kind_and_nested_stack_guard() {
     assert!(r.status.success(),"{:?}",r.status);
     assert_eq!(r.stdout,b"7\n42\n99\n");
 }
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_exceptional_arena_release_and_status_guard() {
+    let asm=generate("import std.io type E=distinct Int fn fail()->Int throws E{let a=allocate(123) throw E(42)} fn main(){let outer=allocate(777) try{let a=allocate(456) let n=5+fail()}catch E as e{io.println(99) io.println(unwrap(e)) let c=allocate(222)}finally{io.println(88) let f=allocate(333)} io.println(extract(outer))}");
+    // First three cells were occupied before failure. At handler and
+    // finalizer entry only the enclosing owner remains; abandoned payload
+    // and occupancy are both cleared, not merely unavailable in source IR.
+    let inspect=r#"  adrp x13, .Larena_occupied
+  add x13, x13, :lo12:.Larena_occupied
+  ldrb w14, [x13]
+  cmp w14, #1
+  b.ne .Larithmetic_fail
+  ldrb w14, [x13, #1]
+  cbnz w14, .Larithmetic_fail
+  ldrb w14, [x13, #2]
+  cbnz w14, .Larithmetic_fail
+  adrp x13, .Larena_data
+  add x13, x13, :lo12:.Larena_data
+  ldr x14, [x13]
+  cmp x14, #777
+  b.ne .Larithmetic_fail
+  ldr x14, [x13, #8]
+  cbnz x14, .Larithmetic_fail
+  ldr x14, [x13, #16]
+  cbnz x14, .Larithmetic_fail
+  mov x14, sp
+  cmp x14, x19
+  b.ne .Larithmetic_fail"#;
+    let lhs="  movz x0, #5";
+    assert_eq!(asm.matches(lhs).count(),1);
+    assert!(!asm.contains("x19"));
+    let mut checked=asm.replace(lhs,&format!("  mov x19, sp\n{lhs}"));
+    for n in [99,88] {
+        let marker=format!("  movz x0, #{n}");
+        assert_eq!(checked.matches(&marker).count(),1);
+        checked=checked.replace(&marker,&format!("{inspect}\n{marker}"));
+    }
+    let r=run_asm(&checked);
+    assert!(r.status.success(),"{:?}",r.status);
+    assert_eq!(r.stdout,b"99\n42\n88\n777\n");
+    // Verify combined exception/arena profile has no additional kernel
+    // authority: even its own pre-startup personality query is denied.
+    let marker="  bl .Lfn1\n  mov x0, #0\n  b .Lexit";
+    assert_eq!(asm.matches(marker).count(),1);
+    let denied=run_asm(&asm.replace(marker,"  mov w0, #-1\n  mov x8, #92\n  svc #0\n  b .Lexit"));
+    assert_eq!(denied.status.signal(),Some(31));
+    assert!(denied.stdout.is_empty());
+}

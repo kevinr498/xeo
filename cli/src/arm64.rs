@@ -282,7 +282,11 @@ pub(crate) fn security_report(
     exceptions: bool,
     finally: bool,
 ) -> String {
-    let profile = if finally {
+    let profile = if arena && finally {
+        "console-arena-finally-v1"
+    } else if arena && exceptions {
+        "console-arena-exceptions-v1"
+    } else if finally {
         "console-finally-v1"
     } else if exceptions {
         "console-exceptions-v1"
@@ -300,13 +304,19 @@ pub(crate) fn security_report(
     } else {
         String::new()
     };
-    let exception_fields = if exceptions {
+    let exception_fields = if arena && exceptions {
+        "  \"recoverable_exceptions\": true,\n  \"typed_error_abi\": \"x0 payload and x1 exact nominal tag\",\n  \"exception_resource_unwinding\": false,\n  \"exception_local_arena_cleanup\": true,\n".to_owned()
+    } else if exceptions {
         "  \"recoverable_exceptions\": true,\n  \"typed_error_abi\": \"x0 payload and x1 exact nominal tag\",\n  \"exception_resource_unwinding\": false,\n".to_owned()
     } else {
         String::new()
     };
     let finally_fields = if finally { "  \"finally_pending_completion\": true,\n" } else { "" };
-    let limitations = if finally {
+    let limitations = if arena && finally {
+        "Experimental local bounded scalar arena, typed exceptions and finally; deterministic lexical arena cleanup on ordinary and recoverable transfers only; no affine signatures, references, heap, general resource unwinding or fatal cleanup; no network, database or contract backend"
+    } else if arena && exceptions {
+        "Experimental local bounded scalar arena and typed exceptions; deterministic lexical arena cleanup on ordinary and recoverable transfers only; no affine signatures, references, heap, general resource unwinding or fatal cleanup; no network, database or contract backend"
+    } else if finally {
         "Experimental copy-only typed exceptions and finally; no ownership, reference, arena, heap or resource unwinding; fatal traps and divergence do not promise cleanup; no network, database or contract backend"
     } else if exceptions {
         "Experimental copy-only typed exceptions console subset; no finally, ownership, reference, arena, heap or resource unwinding; no network, database or contract backend"
@@ -352,7 +362,11 @@ pub(crate) fn security_report(
 }
 
 pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool, finally: bool) -> String {
-    let checks = if finally {
+    let checks = if arena && finally {
+        r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer", "exact pending finalizer completion kind checks", "unsigned arena handle range and occupancy", "arena capacity and deterministic normal cleanup", "bounded page-separated zero-file-byte non-executable arena BSS", "startup personality query rejects READ_IMPLIES_EXEC and failure", "exact lexical arena cleanup on recoverable transfer""#
+    } else if arena && exceptions {
+        r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer", "unsigned arena handle range and occupancy", "arena capacity and deterministic normal cleanup", "bounded page-separated zero-file-byte non-executable arena BSS", "startup personality query rejects READ_IMPLIES_EXEC and failure", "exact lexical arena cleanup on recoverable transfer""#
+    } else if finally {
         r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer", "exact pending finalizer completion kind checks""#
     } else if exceptions {
         r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer""#
@@ -361,14 +375,18 @@ pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool, fina
     } else {
         ""
     };
-    let unsupported = if exceptions {
+    let unsupported = if arena && exceptions {
+        "affine signatures, owned scalar wrappers, heap and reference interaction"
+    } else if exceptions {
         "owner, arena, heap and reference interaction"
     } else if arena {
         "heap owners"
     } else {
         "arena and heap owners"
     };
-    let exception_limit = if finally {
+    let exception_limit = if arena && exceptions {
+        "general resource unwinding and guaranteed cleanup on fatal trap or divergence"
+    } else if finally {
         "resource unwinding and guaranteed finalization on fatal trap or divergence"
     } else if exceptions {
         "finally and resource unwinding"
@@ -390,7 +408,11 @@ pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool, fina
     )
 }
 pub(crate) fn sbom(sha: &str, arena: bool, exceptions: bool, finally: bool) -> String {
-    let runtime = if finally {
+    let runtime = if arena && finally {
+        "Xeo generated AArch64 machine code, console, fixed scalar arena, typed exception and finally runtime"
+    } else if arena && exceptions {
+        "Xeo generated AArch64 machine code, console, fixed scalar arena and typed exception runtime"
+    } else if finally {
         "Xeo generated AArch64 machine code, console, typed exception and finally runtime"
     } else if exceptions {
         "Xeo generated AArch64 machine code, console and typed exception runtime"
