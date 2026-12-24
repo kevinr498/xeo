@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,6 +22,21 @@ mod broker;
 #[path = "migration.rs"]
 mod migration;
 fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    if !compiler
+        && args.first().is_some_and(|a| a == "db")
+        && args.get(1).is_some_and(|a| a == "migrate" || a == "status")
+    {
+        #[cfg(feature = "libpq")]
+        {
+            return migration::apply(args[1] == "status", &args[2..]);
+        }
+        #[cfg(not(feature = "libpq"))]
+        {
+            return Err(
+                "error[DB-015]: migration application requires optional libpq feature".into(),
+            );
+        }
+    }
     if !compiler
         && args.first().is_some_and(|a| a == "db")
         && args.get(1).is_some_and(|a| a == "diff" || a == "plan")

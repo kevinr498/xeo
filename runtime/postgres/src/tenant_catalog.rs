@@ -8,7 +8,11 @@ use xeo_compiler::db::{Model, Scalar};
 type CResult<T> = std::result::Result<T, TenantCatalogError>;
 use TenantCatalogError as E;
 
-fn rows(c: &Connection, sql: &'static [u8], params: &[&str]) -> CResult<Vec<Vec<String>>> {
+pub(super) fn rows(
+    c: &Connection,
+    sql: &'static [u8],
+    params: &[&str],
+) -> CResult<Vec<Vec<String>>> {
     if c.status() != PQTRANS_INTRANS {
         return Err(E::CatalogQuery);
     }
@@ -73,7 +77,7 @@ fn rows(c: &Connection, sql: &'static [u8], params: &[&str]) -> CResult<Vec<Vec<
     }
     Ok(out)
 }
-fn one(
+pub(super) fn one(
     c: &Connection,
     sql: &'static [u8],
     params: &[&str],
@@ -86,7 +90,7 @@ fn one(
     }
     Ok(())
 }
-fn quote(c: &Connection, s: &str) -> CResult<String> {
+pub(super) fn quote(c: &Connection, s: &str) -> CResult<String> {
     let mut r = rows(c, b"SELECT pg_catalog.quote_ident($1)\0", &[s])?;
     if r.len() != 1 || r[0].len() != 1 {
         return Err(E::CatalogQuery);
@@ -167,22 +171,28 @@ pub(super) fn verify(c: &Connection, a: &ApprovedTenantPlan) -> CResult<()> {
             .steps
             .iter()
             .any(|s| matches!(s,PlanStep::Insert(q) if q.table()==m.table));
-        verify_table(c, &a.schema, index, m, select, insert)?;
+        verify_table(c, &a.schema, index, m, select, insert, false)?;
     }
     Ok(())
 }
-fn verify_table(
+pub(super) fn verify_table(
     c: &Connection,
     schema: &Schema,
     t: usize,
     m: &Model,
     select: bool,
     insert: bool,
+    migration_owner: bool,
 ) -> CResult<()> {
     let table = &m.table;
-    let key = m.tenant_key.as_deref().ok_or(E::Table)?;
-    one(c,b"SELECT c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,NOT c.relispartition,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid=c.relowner AND r.rolname=CURRENT_USER),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&["r","p","t","t","t","t","t","t","t"],E::Table)?;
-    one(c,b"SELECT pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'DELETE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRUNCATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'REFERENCES'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRIGGER'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'MAINTAIN'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT WITH GRANT OPTION'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&[b(select),b(insert),"f","f","f","f","f","f","f","f"],E::Privilege)?;
+    let key = m.tenant_key.as_deref();
+    if migration_owner == key.is_some() {
+        return Err(E::Table);
+    }
+    one(c,b"SELECT c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,NOT c.relispartition,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid=c.relowner AND r.rolname=CURRENT_USER),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&["r","p",b(!migration_owner),b(!migration_owner),"t",b(!migration_owner),"t","t","t"],E::Table)?;
+    if !migration_owner {
+        one(c,b"SELECT pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'DELETE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRUNCATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'REFERENCES'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRIGGER'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'MAINTAIN'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT WITH GRANT OPTION'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&[b(select),b(insert),"f","f","f","f","f","f","f","f"],E::Privilege)?;
+    }
     let columns=rows(c,b"SELECT a.attname::text,a.attnum::text,a.atttypid::text,a.attnotnull,a.atttypmod::text,a.atthasdef,a.attidentity::text,a.attgenerated::text,a.attisdropped,a.attcollation::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 AND a.attnum>0 ORDER BY a.attnum\0",&[table])?;
     let mut collation=rows(c,b"SELECT c.oid::text FROM pg_catalog.pg_collation c JOIN pg_catalog.pg_namespace n ON n.oid=c.collnamespace WHERE n.nspname='pg_catalog' AND c.collname='default'\0",&[])?;
     if collation.len() != 1 || collation[0].len() != 1 {
@@ -215,55 +225,67 @@ fn verify_table(
     if columns != expected {
         return Err(E::Column);
     }
-    let privileges=rows(c,b"SELECT a.attname::text,pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'UPDATE'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'REFERENCES'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT WITH GRANT OPTION'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 AND a.attnum>0 ORDER BY a.attnum\0",&[table])?;
-    let expected = m
-        .fields
-        .iter()
-        .map(|f| {
-            vec![
-                f.name.clone(),
-                b(select).into(),
-                b(insert).into(),
-                "f".into(),
-                "f".into(),
-                "f".into(),
-                "f".into(),
-            ]
-        })
-        .collect::<Vec<_>>();
-    if privileges != expected {
-        return Err(E::Privilege);
+    if !migration_owner {
+        let privileges=rows(c,b"SELECT a.attname::text,pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'UPDATE'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'REFERENCES'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT WITH GRANT OPTION'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 AND a.attnum>0 ORDER BY a.attnum\0",&[table])?;
+        let expected = m
+            .fields
+            .iter()
+            .map(|f| {
+                vec![
+                    f.name.clone(),
+                    b(select).into(),
+                    b(insert).into(),
+                    "f".into(),
+                    "f".into(),
+                    "f".into(),
+                    "f".into(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        if privileges != expected {
+            return Err(E::Privilege);
+        }
     }
-    let key_sql = quote(c, key)?;
-    let predicate=format!("(((CURRENT_USER)::text COLLATE \"C\") = (('xeo_tenant_'::text || replace((({key_sql})::text COLLATE \"C\"), '-'::text, ''::text)) COLLATE \"C\"))");
-    let actual=rows(c,b"SELECT p.polname::text,p.polpermissive,p.polcmd::text,p.polroles::text,pg_catalog.pg_get_expr(p.polqual,p.polrelid,false),pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid,false) FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 ORDER BY p.polname::text COLLATE \"C\"\0",&[table])?;
-    let expected = vec![
-        vec![
-            format!("__xeo_tenant_allow_{t}_0"),
-            "t".into(),
-            "*".into(),
-            "{0}".into(),
-            predicate.clone(),
-            predicate.clone(),
-        ],
-        vec![
-            format!("__xeo_tenant_guard_{t}_0"),
-            "f".into(),
-            "*".into(),
-            "{0}".into(),
-            predicate.clone(),
-            predicate,
-        ],
-    ];
-    if actual != expected {
-        return Err(E::Policy);
+    let key_sql = key.map(|key| quote(c, key)).transpose()?;
+    if let Some(key_sql) = &key_sql {
+        let predicate=format!("(((CURRENT_USER)::text COLLATE \"C\") = (('xeo_tenant_'::text || replace((({key_sql})::text COLLATE \"C\"), '-'::text, ''::text)) COLLATE \"C\"))");
+        let actual=rows(c,b"SELECT p.polname::text,p.polpermissive,p.polcmd::text,p.polroles::text,pg_catalog.pg_get_expr(p.polqual,p.polrelid,false),pg_catalog.pg_get_expr(p.polwithcheck,p.polrelid,false) FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 ORDER BY p.polname::text COLLATE \"C\"\0",&[table])?;
+        let expected = vec![
+            vec![
+                format!("__xeo_tenant_allow_{t}_0"),
+                "t".into(),
+                "*".into(),
+                "{0}".into(),
+                predicate.clone(),
+                predicate.clone(),
+            ],
+            vec![
+                format!("__xeo_tenant_guard_{t}_0"),
+                "f".into(),
+                "*".into(),
+                "{0}".into(),
+                predicate.clone(),
+                predicate,
+            ],
+        ];
+        if actual != expected {
+            return Err(E::Policy);
+        }
+    } else {
+        let policies=rows(c,b"SELECT p.polname::text FROM pg_catalog.pg_policy p JOIN pg_catalog.pg_class c ON c.oid=p.polrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table])?;
+        if !policies.is_empty() {
+            return Err(E::Policy);
+        }
     }
     let table_sql = quote(c, table)?;
     let mut constraints = BTreeMap::<String, (String, String)>::new();
     let mut indexes = BTreeMap::<String, (String, bool, bool)>::new();
     for (f, col) in m.fields.iter().enumerate() {
         let field_sql = quote(c, &col.name)?;
-        let keys = format!("{key_sql}, {field_sql}");
+        let keys = match &key_sql {
+            Some(key) => format!("{key}, {field_sql}"),
+            None => field_sql.clone(),
+        };
         if col.primary || col.unique {
             let (prefix, kind, verb) = if col.primary {
                 ("pk", "p", "PRIMARY KEY")
@@ -300,10 +322,18 @@ fn verify_table(
                 .iter()
                 .find(|x| x.table == r.table)
                 .ok_or(E::Constraint)?;
-            let target_key = quote(c, target.tenant_key.as_deref().ok_or(E::Constraint)?)?;
+            let target_key = target
+                .tenant_key
+                .as_deref()
+                .map(|key| quote(c, key))
+                .transpose()?;
             let target_table = quote(c, &r.table)?;
             let target_field = quote(c, &r.field)?;
-            constraints.insert(format!("__xeo_fk_{t}_{f}"),("f".into(),format!("FOREIGN KEY ({keys}) REFERENCES public.{target_table}({target_key}, {target_field}) ON UPDATE RESTRICT ON DELETE RESTRICT")));
+            let target_keys = match target_key {
+                Some(k) => format!("{k}, {target_field}"),
+                None => target_field,
+            };
+            constraints.insert(format!("__xeo_fk_{t}_{f}"),("f".into(),format!("FOREIGN KEY ({keys}) REFERENCES public.{target_table}({target_keys}) ON UPDATE RESTRICT ON DELETE RESTRICT")));
         }
         if let Scalar::Integer(i) = col.ty.scalar {
             let check=match (i.signed,i.bits){

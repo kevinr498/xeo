@@ -1718,3 +1718,9 @@ mod write_tests {
         }
     }
 }
+#[path = "migration.rs"]
+mod migration;
+pub use migration::{
+    migrate, migration_status, ApprovedMigration, MigrationError, MigrationFailure,
+    MigrationReceipt,
+};

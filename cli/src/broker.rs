@@ -138,7 +138,7 @@ impl Drop for Stage {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn snapshot(path: &Path, max: usize, secret: bool) -> Result<Vec<u8>> {
+pub(super) fn snapshot(path: &Path, max: usize, secret: bool) -> Result<Vec<u8>> {
     // Stable physical trusted host paths. No symlink/fifo/hardlink, mode
     // restrictions for password file. Do not log paths or secret contents.
     let path =

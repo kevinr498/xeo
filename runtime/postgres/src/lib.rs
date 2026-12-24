@@ -834,9 +834,10 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
-    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_write, read, write_pair,
-    OwnedTransactionPlan, ReadInsertTransaction, TenantPool, TenantTransactionPlan,
-    WriteTransaction,
+    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_write, migrate,
+    migration_status, read, write_pair, ApprovedMigration, MigrationError, MigrationFailure,
+    MigrationReceipt, OwnedTransactionPlan, ReadInsertTransaction, TenantPool,
+    TenantTransactionPlan, WriteTransaction,
 };
 
 #[cfg(test)]
