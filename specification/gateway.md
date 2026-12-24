@@ -817,3 +817,89 @@ All outputs preserve `deployment_ready=false` and
 one-time experiment, not a production daemon, automatic renewal
 mechanism, user identity or production lifecycle claim. Offline
 receipt and authorization tests are not actual guest execution.
+
+### Native guest-only arm and revoke (prospective fixture)
+
+The explicit renewal experiment passed on hosted run 51638245895,
+job 159614212576. The next experiment does not add renewal to a native
+binary. It moves the one-shot arm and explicit revoke operations from
+a Python guest fixture into a separate Rust administrator **CI test
+binary**, built only with the nondefault `gateway-lease-ci-fixture`
+feature as `xeo-gateway-lease-fixture`. This binary is not part of the
+ordinary application or release-package tools, and the existing
+`xeo-gateway-provision` dispatch has no new activation command. No
+compiler-generated application, production activation, ordinary
+network authority, forwarding-enable primitive, route mutation, global
+sysctl change, renewal or table deletion is introduced.
+
+The fixture executable independently requires Linux x86-64 guest root,
+a separately booted trusted guest marker, different runner/guest boot
+IDs, exact kernel release, the inherited pinned actual target and
+distinct outer network namespace descriptors, the existing
+root-private namespace-bound lease file reopened into a fresh
+exclusive locked OFD, and an inherited read-only private pipe
+control descriptor. The marker and supplied outer descriptor express
+the trusted disconnected fixture boundary, not a cryptographic
+attestation against a malicious administrator. The actual hosted
+wrapper still independently verifies the boot/no real NIC and
+unchanged runner host. Exact fixed policy/plan hashes and sealed
+artifact regeneration, known LAN/WAN addresses, actual interface
+indexes, complete topology, strict tracking and global observation
+prerequisites are checked with the existing native verifier.
+
+Python remains the **test harness** that installs the exact additional
+empty gate and enables IPv4 forwarding in the disconnected guest
+after native inactive apply. The new native executable independently
+parses and verifies the complete composite using the original sealed
+policy AST checker on the original subset and the exact separately
+observed nft 1.0.9 lease AST on the four extra rows. The existing
+unsigned JSON reader remains strict on the ordinary path; the
+feature-only fixture parser supports the exact negative priority
+literal -10 as a special typed sentinel, admissible only in the
+exact fixture gate checker. The supervisor requires the initially
+empty gate and count zero, checks state twice and again after check
+mode, then performs only the fixed one-key create-element operation.
+A positive verified actual remaining lifetime is required before an
+arm receipt. No raw nft file, input command or packet data is used
+to generate mutations.
+
+The native process holds its lease until one explicit bounded revoke
+frame, cancellation/failure, or bounded control wait. The exact
+one-use frame is bound to the fixed policy/plan hashes and actual
+boot/namespace identity. An actual live exact gate is needed for
+explicit revoke, and only one fixed delete-element operation is
+permitted, not deletion of a chain/table/rule. Check mode and fresh
+verification precede it; an absent readback twice with unchanged
+original and gate structure is mandatory for a revoked receipt.
+Already absent before mutation is a distinct no-mutation result.
+Unknown/failure after admitted mutation returns distinct failed or
+unconfirmed receipt with best-effort verified zero-only forwarding
+cleanup in the pinned namespace, and the independent guest PID1
+fallback remains. No retry or rearm. A killed supervisor during a
+trusted tool invocation is not claimed to stop that in-flight
+subprocess instantaneously; the actual kill experiment is after a
+confirmed arm and with no mutation in flight.
+
+The separate `gateway-native-lease-ci/**` matrix runs two fresh guest
+variants: actual native arm then SIGKILL/expiry, and actual native
+arm then one explicit revoke. Both require actual invalid approval,
+alias namespace and independently held lease contention refusal,
+the initial empty lease denial, valid live original/retained
+traffic and forbidden-port denial, then actual closed-gate denial
+of new and retained original/reply packets with IPv4 forwarding
+still enabled and the retained conntrack tuple still present. Final
+zero-only forwarding shutdown and unchanged original rules and
+runner host remain required. Variant receipts distinguish actual
+kernel expiry from explicit native revocation. Unit control-pipe and
+AST tests and offline host receipt mutations do not prove guest
+execution. No production, resource-bound enforcement, automatic
+renewal, HA or hard wall-clock claim is enabled. Both variants
+require actual hosted kernel verification.
+
+The private revoke pipe is a one-use fixed stream authorization, not
+a general message transport: an exact valid frame permits only the
+one restrictive revoke; later unobserved bytes cannot invoke another
+operation. The supervisor does not wait for EOF after the complete
+valid frame. The trusted fixed tool timeout and guest watchdog are
+bounded fixture controls, not a hard deadline proof for every
+possible tool or scheduler failure.

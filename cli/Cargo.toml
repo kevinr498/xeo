@@ -8,6 +8,7 @@ rust-version.workspace = true
 [features]
 default = []
 gateway-preflight = []
+gateway-lease-ci-fixture = ["gateway-preflight"]
 libpq = ["dep:xeo-postgres", "xeo-postgres/libpq"]
 
 [dependencies]
@@ -27,3 +28,10 @@ path = "src/compiler.rs"
 name = "xeo-gateway-provision"
 path = "src/gateway_provision.rs"
 required-features = ["gateway-preflight"]
+
+
+# Disconnected guest test binary only; not an ordinary build/release tool.
+[[bin]]
+name = "xeo-gateway-lease-fixture"
+path = "src/gateway_lease_ci.rs"
+required-features = ["gateway-lease-ci-fixture"]

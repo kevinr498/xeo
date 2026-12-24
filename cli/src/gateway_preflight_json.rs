@@ -8,6 +8,8 @@ pub(crate) enum Json {
     Array(Vec<Json>),
     Str(String),
     Num(u64),
+    #[cfg(feature = "gateway-lease-ci-fixture")]
+    LeasePriority,
     Bool(bool),
     Null,
 }
@@ -52,6 +54,8 @@ struct Reader<'a> {
     i: usize,
     n: usize,
     max_nodes: usize,
+    #[cfg(feature = "gateway-lease-ci-fixture")]
+    lease_priority: bool,
 }
 impl Reader<'_> {
     fn ws(&mut self) {
@@ -154,6 +158,8 @@ impl Reader<'_> {
             Some(b't') => self.word(b"true", Json::Bool(true)),
             Some(b'f') => self.word(b"false", Json::Bool(false)),
             Some(b'n') => self.word(b"null", Json::Null),
+            #[cfg(feature = "gateway-lease-ci-fixture")]
+            Some(b'-') if self.lease_priority => self.word(b"-10", Json::LeasePriority),
             Some(b'0'..=b'9') => {
                 let start = self.i;
                 while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
@@ -177,7 +183,14 @@ pub(crate) fn parse(bytes: &[u8]) -> R<Json> {
 pub(crate) fn parse_ruleset(bytes: &[u8]) -> R<Json> {
     parse_bounded(bytes, MAX_RULESET_BYTES, 32768)
 }
+#[cfg(feature = "gateway-lease-ci-fixture")]
+pub(crate) fn parse_lease_ruleset(bytes: &[u8]) -> R<Json> {
+    parse_inner(bytes, MAX_RULESET_BYTES, 32768, true)
+}
 fn parse_bounded(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> R<Json> {
+    parse_inner(bytes, max_bytes, max_nodes, false)
+}
+fn parse_inner(bytes: &[u8], max_bytes: usize, max_nodes: usize, _lease_priority: bool) -> R<Json> {
     if bytes.len() > max_bytes {
         return Err("JSON byte bound exceeded");
     }
@@ -186,6 +199,8 @@ fn parse_bounded(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> R<Json> {
         i: 0,
         n: 0,
         max_nodes,
+        #[cfg(feature = "gateway-lease-ci-fixture")]
+        lease_priority: _lease_priority,
     };
     let v = r.value(0)?;
     r.ws();

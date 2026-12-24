@@ -63,7 +63,7 @@ impl Lease {
         l.check(ns)?;
         Ok(l)
     }
-    fn check(&self, ns: &Identity) -> R<()> {
+    pub(super) fn check(&self, ns: &Identity) -> R<()> {
         ns.check()?;
         req(id(&ns.target)? == self.namespace, "lease namespace changed")?;
         let m = self
@@ -445,7 +445,10 @@ mod tests {
             c.args([
                 "--ignored",
                 "--exact",
-                "gateway_inactive_apply::tests::lease_child_probe",
+                &format!(
+                    "{}::lease_child_probe",
+                    module_path!().split_once("::").unwrap().1
+                ),
                 "--nocapture",
             ])
             .env("XEO_TEST_LEASE_FD", shared.as_raw_fd().to_string())

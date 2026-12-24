@@ -1,9 +1,20 @@
 //! Separate administrator preflight and explicitly approved inactive apply.
 //! No setns, route mutation, forwarding enable, deletion or replacement.
+#[cfg(feature = "gateway-lease-ci-fixture")]
+#[path = "gateway_guest_lease_fixture.rs"]
+mod gateway_guest_lease_fixture;
+#[path = "gateway_inactive_apply.rs"]
 mod gateway_inactive_apply;
+#[path = "gateway_nft_ast.rs"]
 mod gateway_nft_ast;
+#[path = "gateway_preflight_json.rs"]
 mod gateway_preflight_json;
+#[path = "gateway_report.rs"]
 mod gateway_report;
+#[cfg(feature = "gateway-lease-ci-fixture")]
+pub(crate) fn guest_lease_fixture_entry() -> Result<(), &'static str> {
+    gateway_guest_lease_fixture::run()
+}
 use gateway_preflight_json::{parse, Json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -123,9 +134,7 @@ fn tool_bounded(path: &str, args: &[&str], input: Option<&[u8]>, limit: usize) -
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| "cannot start fixed trusted tool")?;
+    let mut child = cmd.spawn().map_err(|_| "cannot start fixed trusted tool")?;
     if let Some(data) = input {
         let ok = child
             .stdin
