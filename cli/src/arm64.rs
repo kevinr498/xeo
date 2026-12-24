@@ -27,6 +27,7 @@ pub(crate) fn link(
     listener: Option<&xeo_compiler::ir::Listener>,
     manifest_evidence:Option<&[u8]>,
     asset_evidence:Option<&[u8]>,
+    site_evidence:&[Vec<u8>],
 ) -> Result<(), String> {
     let (assembler, linker) = if native_host() {
         ("as", "ld")
@@ -63,11 +64,15 @@ pub(crate) fn link(
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
     if let Some(l)=listener {
         if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
-        let state=validate_elf_region(&bytes,Some(if l.connection_budget.is_some(){xeo_compiler::aarch64_http::MANY_STATE_BYTES} else if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
+        let state=validate_elf_region(&bytes,Some(if !l.site_assets.is_empty(){xeo_compiler::aarch64_http::SITE_STATE_BYTES} else if l.connection_budget.is_some(){xeo_compiler::aarch64_http::MANY_STATE_BYTES} else if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
             .ok_or("error[BUILD-004]: missing ARM listener state")?;
         validate_listener_evidence(&bytes,l,state)?;
         if l.asset_name.is_some() {
             validate_asset_readonly_evidence(&bytes,manifest_evidence,asset_evidence)?;
+        }
+        if !l.site_assets.is_empty(){
+            if site_evidence.len()!=4 {return Err("error[BUILD-004]: incomplete ARM site evidence".into());}
+            for record in site_evidence {validate_asset_readonly_evidence(&bytes,manifest_evidence,Some(record))?;}
         }
         Ok(())
     } else {
@@ -293,7 +298,8 @@ fn validate_filter_bytes(b: &[u8], filter:&[u8]) -> Result<(), String> {
 fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)->Result<(),String>{
     use xeo_compiler::{aarch64_listener as net,aarch64_http as http};
     let many=l.connection_budget.is_some();
-    let magic=if many {http::MANY_METADATA_MAGIC}else if l.http {http::METADATA_MAGIC}else{net::METADATA_MAGIC};
+    let site=!l.site_assets.is_empty();
+    let magic=if site {http::SITE_METADATA_MAGIC}else if many {http::MANY_METADATA_MAGIC}else if l.http {http::METADATA_MAGIC}else{net::METADATA_MAGIC};
     let width=if many{48}else if l.http{40}else{32};
     let bad=||"error[BUILD-004]: exact ARM listener metadata, endpoint, payload, grammar or filter is invalid".to_owned();
     let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
@@ -339,8 +345,16 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
         let response=http::response(l);
         let expected=http::grammar(l.port);
         let grammar=grammar.ok_or_else(bad)?;
-        if grammar&7!=0 || read(grammar,expected.len())!=Some(expected.as_slice())
-            || read(payload,response.len())!=Some(response.as_bytes()) {return Err(bad());}
+        if grammar&7!=0 || read(grammar,expected.len())!=Some(expected.as_slice()) {return Err(bad());}
+        if site {
+            let table=read(payload,96).ok_or_else(bad)?;
+            for (row,(line,response)) in table.chunks_exact(32).zip(http::site_rows(l)){
+                let word=|n:usize|u64::from_le_bytes(row[n..n+8].try_into().unwrap());
+                if word(0)&7!=0 || word(16)&7!=0 || word(8)!=line.len() as u64 || word(24)!=response.len() as u64
+                    || read(word(0),line.len())!=Some(line.as_bytes())
+                    || read(word(16),response.len())!=Some(response.as_bytes()) {return Err(bad());}
+            }
+        } else if read(payload,response.len())!=Some(response.as_bytes()) {return Err(bad());}
         http::expected_filter_bytes_for(state,many).ok_or_else(bad)?
     }else{
         if read(payload,l.payload.len())!=Some(l.payload.as_bytes()) {return Err(bad());}
@@ -426,6 +440,29 @@ pub(crate) fn many_sbom(sha:&str,name:&str,asset_sha:&str,len:usize)->String{
 pub(crate) fn many_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,name:&str,asset_sha:&str,len:usize,budget:u8)->String{
     asset_provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json,name,asset_sha,len)
       .replace("  \"compiler_version\":",&format!("  \"connection_budget\": {budget},\n  \"compiler_version\":"))
+}
+pub(crate) fn site_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,rows:&[String],site_sha:&str,budget:u8)->String {
+    many_security(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,port,"unused","unused",0,0,budget)
+      .lines().filter(|line|!line.contains("\"embedded_asset\"")&&!line.contains("\"payload_bytes\"")&&!line.contains("\"http_response_bytes\"")).collect::<Vec<_>>().join("\n")
+      .replace("loopback-http-asset-sequential-v1","loopback-http-site-sequential-v1")
+      .replace("\"listener_state_bytes\": 6688","\"listener_state_bytes\": 6704")
+      .replace("\"client_scratch_bytes_zeroed_before_reaccept\": 6656","\"client_scratch_bytes_zeroed_before_reaccept\": 6672")
+      .replace("GET / HTTP/1.1 compile-time HTML snapshot only","three exact GET HTTP/1.1 routes for compile-time HTML/CSS/JS snapshots only")
+      .replace("  \"connection_budget\":",&format!("  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n  \"connection_budget\":",rows.join(", ")))+"\n"
+}
+pub(crate) fn site_verification(sha:&str,budget:u8)->String {
+    many_verification(sha,budget)
+      .replace("single literal HTML basename","three literal HTML/CSS/JS basenames")
+      .replace("HTML snapshot response, loaded manifest and asset digest records","three exact immutable route and response rows, loaded policy, all asset digests and site manifest")
+      .replace("GET / HTTP/1.1","three exact GET HTTP/1.1 routes")
+      .replace("6656 byte client scratch","6672 byte client scratch and selected response")
+}
+pub(crate) fn site_sbom(sha:&str,rows:&[String])->String {
+    format!(r#"{{"format":"xeo-bootstrap-inventory-v1","target":"linux-aarch64","executable_sha256":"{sha}","components":[{{"name":"Xeo generated AArch64 bounded static site runtime","version":"{}"}},{}],"dynamically_linked_libraries":[],"note":"minimal native component inventory, not a full SPDX/CycloneDX package SBOM"}}"#,env!("CARGO_PKG_VERSION"),rows.join(", "))+"\n"
+}
+pub(crate) fn site_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,rows:&[String],site_sha:&str,budget:u8)->String {
+    provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
+      .replace("  \"compiler_version\":",&format!("  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n  \"connection_budget\": {budget},\n  \"compiler_version\":",rows.join(", ")))
 }
 pub(crate) fn http_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize,response_len:usize)->String {
     format!(r#"{{
@@ -802,6 +839,48 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn site_exact_route_table_and_all_loaded_records(){
+        use xeo_compiler::{aarch64_http as http,aarch64_listener as net};
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,160,6704);put64(&mut b,168,65536);put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);
+        put64(&mut b,sh+32,6704);put64(&mut b,sh+48,65536);
+        let m=xeo_compiler::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[18084]\n").unwrap();
+        let p=xeo_compiler::check_aarch64_with_asset_loader("import std.web fn main(){web.serveSite(18084,3,\"a.html\",\"b.css\",\"c.js\")}",Some(&m),|n|Ok(n.to_owned())).unwrap();
+        let l=p.listener.as_ref().unwrap();let grammar=http::grammar(l.port);
+        b[256..272].copy_from_slice(&net::sockaddr(l.port));
+        for (i,(line,response)) in http::site_rows(l).iter().enumerate(){
+            let row=272+32*i;let line_off=2000+256*i;let response_off=line_off+64;
+            put64(&mut b,row,0x400000+line_off as u64);put64(&mut b,row+8,line.len() as u64);
+            put64(&mut b,row+16,0x400000+response_off as u64);put64(&mut b,row+24,response.len() as u64);
+            b[line_off..line_off+line.len()].copy_from_slice(line.as_bytes());
+            b[response_off..response_off+response.len()].copy_from_slice(response.as_bytes());
+        }
+        b[512..512+grammar.len()].copy_from_slice(&grammar);
+        b[704..720].copy_from_slice(&http::SITE_METADATA_MAGIC);put64(&mut b,720,0x400100);put64(&mut b,728,0x400110);put64(&mut b,736,0x400200);put64(&mut b,744,3);
+        let filter=http::expected_filter_bytes_for(0x420000,true).unwrap();let desc=752+filter.len();
+        b[752..desc].copy_from_slice(&filter);put16(&mut b,desc,(filter.len()/8) as u16);put64(&mut b,desc+8,0x4002f0);
+        assert_eq!(validate_elf_region(&b,Some(6704)),Ok(Some(0x420000)));
+        assert!(validate_elf_region(&b,Some(6688)).is_err());
+        assert!(validate_listener_evidence(&b,l,0x420000).is_ok());
+        for offset in [272,280,288,296,304,312,320,328,336,344,352,360,704,720,728,736,744,752,desc,2000,2064,2256,2320,2512,2576]{
+            let mut x=b.clone();x[offset]^=1;
+            assert!(validate_listener_evidence(&x,l,0x420000).is_err(),"accepted changed offset {offset}");
+        }
+        let policy=b"policy-record";let records=[b"asset-a".as_slice(),b"asset-b".as_slice(),b"asset-c".as_slice(),b"site-manifest".as_slice()];
+        b[3000..3000+policy.len()].copy_from_slice(policy);
+        for (i,record) in records.iter().enumerate(){let off=3100+64*i;b[off..off+record.len()].copy_from_slice(record);}
+        for (i,record) in records.iter().enumerate(){
+            assert!(validate_asset_readonly_evidence(&b,Some(policy),Some(record)).is_ok());
+            let mut x=b.clone();x[3100+64*i]^=1;
+            assert!(validate_asset_readonly_evidence(&x,Some(policy),Some(record)).is_err());
+        }
+    }
+
     #[test]
     fn sequential_asset_metadata_budget_and_exact_region_filter(){
         use xeo_compiler::{aarch64_http as http,aarch64_listener as net};

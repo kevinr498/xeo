@@ -12,12 +12,25 @@ pub const METADATA_MAGIC: [u8; 16] = [255, 0, 88, 69, 79, 45, 65, 54, 52, 45, 78
 pub fn validate(p: &Program) -> Result<()> {
     let bad = || Diagnostic::new("TARGET-002", "only exact manifest-bound literal raw or HTTP one-shot IPv4 loopback listener is supported on Linux AArch64",0..0);
     let l=p.listener.as_ref().ok_or_else(bad)?;
-    if p.stdout || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
-        || p.main!=0 || p.functions.len()!=1 || l.port==0 || l.payload.is_empty()
+    let site = !l.site_assets.is_empty();
+    let invalid_content = if site {
+        !l.http || !l.payload.is_empty() || l.asset_name.is_some()
+            || !l.connection_budget.is_some_and(|n|(1..=16).contains(&n))
+            || l.site_assets.len()!=3
+            || l.site_assets.iter().zip([".html",".css",".js"]).zip(["text/html; charset=utf-8","text/css; charset=utf-8","text/javascript; charset=utf-8"]).enumerate().any(|(i,((asset,ext),mime))| {
+                !crate::valid_asset_extension(&asset.name,ext)
+                || asset.route != if i==0 {"/".to_owned()} else {format!("/{}",asset.name)}
+                || asset.mime!=mime || asset.payload.is_empty() || asset.payload.len()>crate::MAX_ASSET_BYTES
+            })
+    } else {
+        l.payload.is_empty()
         || (if let Some(name)=&l.asset_name {
             !l.http || !crate::valid_asset_name(name) || l.payload.len()>crate::MAX_ASSET_BYTES
         } else {l.payload.len()>1024})
-        || l.connection_budget.is_some_and(|n| !l.http || l.asset_name.is_none() || !(1..=16).contains(&n)) || !l.site_assets.is_empty() {
+        || l.connection_budget.is_some_and(|n| !l.http || l.asset_name.is_none() || !(1..=16).contains(&n))
+    };
+    if p.stdout || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
+        || p.main!=0 || p.functions.len()!=1 || l.port==0 || invalid_content {
         return Err(bad());
     }
     let f=&p.functions[0];

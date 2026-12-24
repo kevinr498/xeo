@@ -112,6 +112,33 @@
   b.ne .Lhttp_bad
   cmp x20, #18
   b.lo .Lhttp_bad
+  .if .Lhttp_site
+  adrp x26,.Lpayload
+  add x26,x26,:lo12:.Lpayload
+  mov x27,#3
+.Lsite_route_try:
+  ldr x24,[x26,#8]
+  add x9,x24,#2
+  cmp x20,x9
+  b.lo .Lsite_route_next
+  mov x0,x19
+  ldr x1,[x26]
+  mov x2,x24
+  bl .Lhttp_equal
+  cbz x0,.Lsite_route_next
+  adrp x9,.Lhttp_selected
+  add x9,x9,:lo12:.Lhttp_selected
+  ldp x10,x11,[x26,#16]
+  stp x10,x11,[x9]
+  add x21,x19,x24
+  b .Lsite_route_found
+.Lsite_route_next:
+  add x26,x26,#32
+  subs x27,x27,#1
+  b.ne .Lsite_route_try
+  b .Lhttp_bad
+.Lsite_route_found:
+  .else
   mov x0, x19
   adrp x1, .Lhttp_request_line
   add x1, x1, :lo12:.Lhttp_request_line
@@ -119,6 +146,7 @@
   bl .Lhttp_equal
   cbz x0, .Lhttp_bad
   add x21, x19, #16
+  .endif
   add x20, x19, x20
   mov x23, xzr
 .Lhttp_header:
@@ -283,9 +311,17 @@
   cmp x9,x20
   b.ne .Lhttp_bad
   tbz x23,#0,.Lhttp_bad
+  .if .Lhttp_site
+  adrp x9,.Lhttp_selected
+  add x9,x9,:lo12:.Lhttp_selected
+  ldp x19,x20,[x9]
+  cbz x19,.Lhttp_bad
+  cbz x20,.Lhttp_bad
+  .else
   adrp x19,.Lpayload
   add x19,x19,:lo12:.Lpayload
   mov x20,#.Lhttp_response_len
+  .endif
   .if .Lhttp_asset
   mov x21,#32
   .else
@@ -399,7 +435,11 @@
   // Exactly the request, receive and send regions, never the counters.
   adrp x9,.Lhttp_request
   add x9,x9,:lo12:.Lhttp_request
+  .if .Lhttp_site
+  mov x10,#834
+  .else
   mov x10,#832
+  .endif
 .Lhttp_clear_client:
   str xzr,[x9],#8
   subs x10,x10,#1

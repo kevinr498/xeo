@@ -673,12 +673,13 @@ fn sequential_probe_fixture(port:u16,budget:u8)->String{
     aarch64::generate(&p).unwrap()
 }
 fn sequential_clear_probe(asm:&str,first:u32)->String{
+    let words=if asm.contains(".set .Lhttp_site, 1"){834}else{832};
     let marker="  b .Lhttp_accept_next";
     assert!(asm.contains(".set .Lhttp_many, 1") && asm.contains(".set .Lhttp_budget, 2"));
     assert_eq!(asm.matches(marker).count(),1);
     let check=format!(r#"  adrp x9,.Lhttp_request
   add x9,x9,:lo12:.Lhttp_request
-  mov x10,#832
+  mov x10,#{words}
 .Ltest_check_clear:
   ldr x11,[x9],#8
   cbnz x11,.Ltest_cleanup_failed
@@ -777,4 +778,76 @@ fn real_kernel_sequential_client_clear_budget_and_close_guard(){
         let injected=asm.replace(seal,&format!("{seal}  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  b .Lexit\n"));
         assert_eq!(run_asm(&injected).status.signal(),Some(31),"syscall {nr}");
     }
+}
+
+fn site_probe_fixture(port:u16,budget:u8)->String{
+    let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]\n")).unwrap();
+    let p=xeo_compiler::check_aarch64_with_asset_loader(&format!("import std.web fn main(){{web.serveSite({port},{budget},\"index.html\",\"style.css\",\"app.js\")}}"),Some(&m),|name|Ok(match name{"index.html"=>"H".into(),"style.css"=>"C".repeat(16384),"app.js"=>"J".into(),_=>panic!()})).unwrap();
+    aarch64::generate(&p).unwrap()
+}
+fn site_send_cap_probe(asm:&str,cap:u32)->String{
+    let marker="  mov x3,#0x4000";
+    assert_eq!(asm.matches(marker).count(),1);
+    asm.replace(marker,&format!("  cmp x2,#{cap}\n  b.ls .Ltest_site_send_len_ok\n  mov x2,#{cap}\n.Ltest_site_send_len_ok:\n{marker}"))
+}
+#[test]
+fn site_native_probe_instrumentation_preflight(){
+    let asm=site_probe_fixture(18084,2);
+    assert!(asm.contains(".set .Lhttp_site, 1"));
+    assert_eq!(asm.matches(".Lsite_route_found:").count(),1);
+    let clean=sequential_clear_probe(&asm,76);
+    assert_eq!(clean.matches("  mov x10,#834\n.Ltest_check_clear:").count(),1);
+    assert_eq!(site_send_cap_probe(&asm,600).matches(".Ltest_site_send_len_ok:").count(),1);
+    assert_eq!(sequential_close_failure_probe(&asm).matches("  mov x8,#57\n  svc #0\n  mov x0,#1").count(),1);
+}
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_site_selected_response_clear_partial_and_close(){
+    use std::{net::{TcpListener,TcpStream},io::{Read,Write},time::{Instant,Duration}};
+    fn fixture(budget:u8)->(u16,String){
+        let s=TcpListener::bind(("127.0.0.1",0)).unwrap();let p=s.local_addr().unwrap().port();drop(s);
+        (p,site_probe_fixture(p,budget))
+    }
+    fn exchange(port:u16,asm:&str,requests:Vec<&'static [u8]>)->(Output,Vec<Vec<u8>>){
+        let client=std::thread::spawn(move||{
+            let mut out=vec![];
+            for req in requests{
+                let deadline=Instant::now()+Duration::from_secs(5);
+                loop{
+                    match TcpStream::connect(("127.0.0.1",port)){
+                        Ok(mut c)=>{
+                            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            c.write_all(req).unwrap();let mut b=vec![];
+                            if let Err(e)=c.read_to_end(&mut b){assert_eq!(e.kind(),std::io::ErrorKind::ConnectionReset);}
+                            out.push(b);break;
+                        }
+                        Err(_)=>{assert!(Instant::now()<deadline,"site listener not ready");std::thread::sleep(Duration::from_millis(10));}
+                    }
+                }
+            }
+            out
+        });
+        let r=run_asm(asm);(r,client.join().unwrap())
+    }
+    let css=b"GET /style.css HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice();
+    let js=b"GET /app.js HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice();
+    let bad=b"GET /style.css HTTP/1.1\r\nHost: evil\r\n\r\n".as_slice();
+    let css_response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n{}","C".repeat(16384)).into_bytes();
+    let js_response=b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\nJ".to_vec();
+    for (first,req) in [(0,css),(76,bad)]{
+        let (port,asm)=fixture(2);
+        let checked=sequential_clear_probe(&asm,first);
+        let (r,b)=exchange(port,&site_send_cap_probe(&checked,600),vec![req,js]);
+        assert_eq!(r.status.code(),Some(first as i32));
+        assert_eq!(b[0],if first==0{css_response.clone()}else{vec![]});
+        assert_eq!(b[1],js_response);
+    }
+    let (port,asm)=fixture(2);let checked=sequential_clear_probe(&asm,74);
+    let (r,b)=exchange(port,&site_send_cap_probe(&checked,128),vec![css,js]);
+    assert_eq!(r.status.code(),Some(74));assert_eq!(b[0],css_response[..4096]);assert_eq!(b[1],js_response);
+    let (port,asm)=fixture(2);let (r,b)=exchange(port,&sequential_close_failure_probe(&asm),vec![js]);
+    assert_eq!(r.status.code(),Some(77));assert_eq!(b,vec![js_response]);
 }
