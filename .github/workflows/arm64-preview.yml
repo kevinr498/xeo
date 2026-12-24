@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           cargo +1.100.1 test --locked --offline -p xeo-compiler --test aarch64_native -- --nocapture
-      - name: Native CLI and checked scalar/aggregate/array value oracle (no emulation)
+      - name: Native CLI and checked scalar/aggregate/array/borrow oracle (no emulation)
         run: |
           set -euo pipefail
           ulimit -c 0

@@ -22,7 +22,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -582,6 +582,154 @@ def array_corpus(f):
          defs=quad+" fn make()->[Quad;16]{return ["+fields+"]}",
          want="".join(f"{2*i+3}\n" for i in range(16)))
 
+def borrow_corpus(f):
+    # Exact original independent 0.8 whole-local loan acceptance cases.
+    R='fn read(x:&Int)->Int{return *x}'
+    M='fn bump(x:&mut Int){*x+=1}'
+    P='struct P{x:Int y:Int}'
+    def case(label,body,defs,want=None,trap=False,repro=False,diag=None):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None and not trap:
+            f.reject(source,reason=diag)
+            STATS["borrow_rejections"]+=1
+        else:
+            f.program(source,(want or "").encode(),70 if trap else 0,repeat=repro)
+            STATS["borrow_trap_programs" if trap else "borrow_value_programs"]+=1
+            if trap: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/borrowing.xeo").read_text(),b"42\n52\nAda\n",repeat=True)
+    STATS["borrow_value_programs"]+=1
+    case('shared-read','let x=41\nio.println(read(&x))',R,'41\n',repro=True)
+    case('exclusive-update','var x=41\nbump(&mut x)\nio.println(x)',M,'42\n')
+    case('sequential-borrows','var x=40\nbump(&mut x)\nbump(&mut x)\nio.println(read(&x))',M+'\n'+R,'42\n')
+    case('same-shared','let x=21\nio.println(sum(&x,&x))','fn sum(a:&Int,b:&Int)->Int{return *a+*b}','42\n')
+    case('disjoint-mut','var a=3\nvar b=7\nswap(&mut a,&mut b)\nio.println(a)\nio.println(b)','fn swap(a:&mut Int,b:&mut Int){let tmp = *a; *a = *b; *b = tmp}','7\n3\n')
+    case('immutable-value-parameter','io.println(outer(42))',R+'\nfn outer(v:Int)->Int{return read(&v)}','42\n')
+    case('borrowed-string','let a="hello"\nio.println(get(&a))','fn get(v:&String)->String{return *v}','hello\n')
+    case('generic-read','let a="generic"\nio.println(get::<String>(&a))','fn get<T>(v:&T)->T{return *v}','generic\n')
+    case('nominal-read','let a=MeterId(77)\nio.println(unwrap(get(&a)))','type MeterId=distinct UInt64\nfn get(v:&MeterId)->MeterId{return *v}','77\n')
+    case('aggregate-read','let p=P(x:5,y:6)\nlet q=get(&p)\nio.println(q.y)',P+'\nfn get(p:&P)->P{return *p}','6\n')
+    case('aggregate-replace','var p=P(x:5,y:6)\nreplace(&mut p)\nio.println(p.x)\nio.println(p.y)',P+'\nfn replace(p:&mut P){*p=P(x:40,y:2)}','40\n2\n')
+    case('aggregate-snapshot','var p=P(x:5,y:6)\nshow(p,mutate(&mut p))\nio.println(p.x)',P+'\nfn mutate(p:&mut P)->Int{*p=P(x:9,y:7);return 1}\nfn show(p:P,x:Int){io.println(p.x)\nio.println(x)}','5\n1\n9\n')
+    case('nested-sequential','var a=3\nio.println(add(touch(&mut a),touch(&mut a)))\nio.println(a)','fn touch(v:&mut Int)->Int{*v+=1;return *v}\nfn add(a:Int,b:Int)->Int{return a+b}','9\n5\n')
+    case('scope-shadow','var n=1\nif true {var n=40\nbump(&mut n)\nio.println(n)}\nio.println(n)',M,'41\n1\n')
+    case('narrow-overflow','var b:UInt8=255\nbump(&mut b)','fn bump(b:&mut UInt8){*b+=1}',trap=True)
+    for name,body,defs in [
+        ('unborrowed-argument','let x=1\nread(x)',R),
+        ('exclusive-to-shared','var x=1\nread(&mut x)',R),
+        ('shared-to-exclusive','var x=1\nbump(&x)',M),
+        ('immutable-to-exclusive','let x=1\nbump(&mut x)',M),
+        ('wrong-pointee','let x="x"\nread(&x)',R),
+        ('borrow-value-binding','let x=1\nlet b=&x',''),
+        ('borrow-local-type','let x=1\nlet b:&Int=&x',''),
+        ('return-ref','let x=1\nf(&x)','fn f(x:&Int)->&Int{return x}'),
+        ('store-field','let a=1\nlet x=Bad(v:&a)','struct Bad{v:&Int}'),
+        ('store-generic','let a=1\nlet x=Optional<&Int>.Some(value:&a)',''),
+        ('temporary-borrow','read(&41)',R),
+        ('field-borrow','let p=P(x:1,y:2)\nread(&p.x)',P+'\n'+R),
+        ('nonref-deref','let x=1\nio.println(*x)',''),
+        ('reborrow','let x=1\nf(&x)',R+'\nfn f(x:&Int)->Int{return read(&x)}'),
+        ('forward','let x=1\nf(&x)',R+'\nfn f(x:&Int)->Int{return read(x)}'),
+        ('mutate-shared','var x=1\nf(&x)','fn f(x:&Int){*x=2}'),
+        ('ref-rebind','var x=1\nf(&mut x)','fn f(x:&mut Int){x=2}'),
+        ('same-exclusive','var x=1\nf(&mut x,&mut x)','fn f(a:&mut Int,b:&mut Int){}'),
+        ('mixed-loan','var x=1\nf(&x,&mut x)','fn f(a:&Int,b:&mut Int){}'),
+        ('mixed-loan-reverse','var x=1\nf(&mut x,&x)','fn f(a:&mut Int,b:&Int){}'),
+        ('read-before-exclusive','var x=1\nf(x,&mut x)','fn f(v:Int,b:&mut Int){}'),
+        ('read-after-exclusive','var x=1\nf(&mut x,x)','fn f(b:&mut Int,v:Int){}'),
+        ('nested-mutable-shared','var x=1\nf(&x,touch(&mut x))','fn f(a:&Int,b:Int){}\nfn touch(v:&mut Int)->Int{*v+=1;return *v}'),
+        ('nested-read-exclusive','var x=1\nf(&mut x,read(&x))',R+'\nfn f(a:&mut Int,b:Int){}'),
+        ('nominal-mismatch','let a=InvoiceId(1)\nf(&a)','type AccountId=distinct UInt64 type InvoiceId=distinct UInt64 fn f(a:&AccountId){}'),
+        ('out-of-scope','if true{let n=1}\nread(&n)',R),
+        ('borrow-reference-type-argument','let a=1\nf::<&Int>(&a)','fn f<T>(a:T){}'),
+        ('print-reference','let a=1\nf(&a)','fn f(a:&Int){io.println(a)}'),
+        ('compare-reference','let a=1\nf(&a)','fn f(a:&Int){let b=a==a}'),
+        ('aggregate-field-mutation','var p=P(x:1,y:2)\nf(&mut p)',P+'\nfn f(p:&mut P){(*p).x=8}'),
+    ]: case(name,body,defs)
+    # call_scoped_borrows_read_write_and_copy_native_values
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        struct Row{id:Id name:String}
+        enum State{Empty Found(row:Row)}
+        fn read<T>(p:&T)->T{return *p}
+        fn set<T>(p:&mut T,v:T){*p=v}
+        fn bump(p:&mut Int)->Int{*p+=1 return *p}
+        fn shared(a:&Int,b:&Int,c:Int)->Int{return *a+*b+c}
+        fn change(p:&mut Row){let old=*p; *p=Row(id:Id(9),name:old.name)}
+        fn state(p:&State)->String{match *p{Empty=>{return "empty"} Found(row)=>{return row.name}}}
+        fn many(a:&mut Int,b:&mut Int,c:&Int,d:Int,e:Int,f:Int){*a=*c+d; *b=e+f}
+        fn half(a:&mut Int,b:Int)->Int{*a=b/2 return *a}
+        fn plus(a:Int,b:Int)->Int{return a+b}
+        fn main(){
+            var n=1
+            io.println(bump(&mut n))
+            io.println(shared(&n,&n,n))
+            io.println(plus(bump(&mut n),read::<Int>(&n)))
+            var m=0
+            let k=3
+            many(&mut n,&mut m,&k,4,5,6)
+            io.println(n) io.println(m)
+            io.println(half(&mut m,12))
+            var row=Row(id:Id(42),name:"Ada")
+            let before=read::<Row>(&row)
+            change(&mut row)
+            io.println(unwrap(before.id))
+            io.println(unwrap(row.id))
+            io.println(row.name)
+            var s=State.Empty()
+            set::<State>(&mut s,State.Found(row:row))
+            io.println(state(&s))
+            let snapshot=read::<State>(&s)
+            set::<State>(&mut s,State.Empty())
+            match snapshot{Empty=>{io.println(false)} Found(r)=>{io.println(unwrap(r.id))}}
+            io.println(state(&s))
+        }''', b'2\n6\n6\n7\n11\n6\n42\n9\nAda\nAda\n9\nempty\n')
+    STATS["borrow_value_programs"]+=1
+    # aggregate_value_arguments_snapshot_before_later_mutation
+    f.program(r'''import std.io struct P{x:Int name:String}
+        fn change(p:&mut P)->Int{*p=P(x:99,name:"new") return 1}
+        fn show(p:P,n:Int){io.println(p.x) io.println(p.name) io.println(n)}
+        fn main(){var p=P(x:42,name:"old") show(p,change(&mut p)) io.println(p.x) io.println(p.name)}''', b'42\nold\n1\n99\nnew\n')
+    STATS["borrow_value_programs"]+=1
+
+    # Cross-stage interactions and full-width checked compound mutation.
+    case("borrow-copy-then-borrow-local",
+         "var p=P(x:1,y:2) io.println(copy(&p)) io.println(p.x)",
+         P+" fn local(p:&mut P){*p=P(x:99,y:88)} fn copy(p:&P)->Int{var q=*p local(&mut q) return q.x}",
+         want="99\n1\n")
+    case("disjoint-aggregate-assignment",
+         "var a=P(x:1,y:2) let b=P(x:3,y:4) set(&mut a,&b) io.println(a.x) io.println(a.y) io.println(b.x)",
+         P+" fn set(a:&mut P,b:&P){*a=*b}",want="3\n4\n3\n")
+    case("borrow-value-into-fixed-array",
+         "let a=P(x:10,y:20) let b=P(x:30,y:40) let rows:[P;2]=[copy(&a),copy(&b)] io.println(rows[1].y)",
+         P+" fn copy(a:&P)->P{return *a}",want="40\n")
+    case("nested-distinct-arguments",
+         "let a=3 var b=5 io.println(combine(&a,touch(&mut b))) io.println(b)",
+         "fn combine(a:&Int,b:Int)->Int{return *a+b} fn touch(a:&mut Int)->Int{*a+=1 return *a}",want="9\n6\n")
+    case("borrowed-nominal-string-and-bool",
+         'var a=Name("old") change(&mut a) io.println(unwrap(a)) var b=true toggle(&mut b) io.println(b)',
+         'type Name=distinct String fn change(a:&mut Name){*a=Name("new")} fn toggle(b:&mut Bool){*b=!*b}',
+         want="new\nfalse\n")
+    case("signed-min-trap",'var a:Int64=-9223372036854775808 io.println("before") fail(&mut a) io.println("after")',
+         "fn fail(a:&mut Int64){*a/=-1}",want="before\n",trap=True)
+    case("unsigned-max-trap",'var a:UInt64=18446744073709551615 io.println("before") fail(&mut a) io.println("after")',
+         "fn fail(a:&mut UInt64){*a+=1}",want="before\n",trap=True)
+    case("nested-shared-mutation-reverse","var x=1 f(touch(&mut x),&x)",
+         "fn f(a:Int,b:&Int){} fn touch(a:&mut Int)->Int{*a+=1 return *a}",diag="BORROW-003")
+    case("nested-exclusive-short-circuit","var x=1 f(&x,false && touch(&mut x)>0)",
+         "fn f(a:&Int,b:Bool){} fn touch(a:&mut Int)->Int{*a+=1 return *a}",diag="BORROW-003")
+    case("exclusive-field-read","var p=P(x:1,y:2) f(&mut p,p.x)",
+         P+" fn f(a:&mut P,b:Int){}",diag="BORROW-003")
+    case("exclusive-array-literal-read","var x=1 f(&mut x,[x,2])",
+         "fn f(a:&mut Int,b:[Int;2]){}",diag="BORROW-003")
+    case("exclusive-index-nested-read","var x=1 let a:[Int;2]=[2,3] f(&mut x,a[index(&x)])",
+         "fn f(a:&mut Int,b:Int){} fn index(a:&Int)->UInt64{return UInt64(*a)}",diag="BORROW-003")
+    case("exclusive-array-length-base","var x=1 f(&mut x,make(&x).len)",
+         "fn f(a:&mut Int,b:UInt64){} fn make(a:&Int)->[Int;2]{return [*a,2]}",diag="BORROW-003")
+    case("array-reference-denied","let a:[Int;2]=[1,2] f(&a)","fn f(a:&[Int;2]){}",diag="TYPE-016")
+    case("affine-reference-denied","let a=own(1) f(&a)","fn f(a:&Owned<Int>){}",diag="MOVE-001")
+    case("exception-reference-denied","let a=1 f(&a)",
+         "type Failure=distinct Int fn f(a:&Int){} fn bad() throws Failure{throw Failure(1)}",diag="EXC-004")
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -620,7 +768,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["aggregate_value_programs"]+=1
     aggregate_corpus(f)
     array_corpus(f)
-    for name in ("borrowing.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    borrow_corpus(f)
+    for name in ("ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -671,7 +820,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")

@@ -69,11 +69,22 @@ fn value(t: &Type) -> bool {
     }
 }
 
+// References are not values. Only an exact one-word parameter slot can
+// hold a compiler-generated call-scoped address; no arrays, owners, other
+// references or Unit pointees are admitted in this historical source subset.
+fn reference_type(t: &Type) -> bool {
+    matches!(t, Type::Reference { pointee, .. }
+        if value(pointee) && !matches!(pointee.as_ref(), Type::Array { .. }))
+}
+fn parameter(t: &Type) -> bool {
+    value(t) || reference_type(t)
+}
+
 // Every initialized word records its whole-value root and exact type. A
 // reference to an interior word cannot masquerade as a different local.
 type Slots = Vec<Option<(usize, Type)>>;
 fn slot_range(slot: usize, ty: &Type, limit: usize) -> Result<std::ops::Range<usize>> {
-    require(value(ty), "unsupported local representation")?;
+    require(parameter(ty), "unsupported local representation")?;
     let end = slot
         .checked_add(ty.words())
         .ok_or_else(|| unsupported("frame range overflow"))?;
@@ -103,6 +114,23 @@ fn read_slot(slots: &Slots, slot: usize, ty: &Type) -> Result<()> {
                 .is_some_and(|(root, actual)| *root == slot && actual == ty)
         }),
         "unavailable or mistyped local",
+    )
+}
+fn read_reference(slots: &Slots, slot: usize, expected: &Type, write: bool) -> Result<()> {
+    let ty = slots
+        .get(slot)
+        .and_then(Option::as_ref)
+        .map(|(_, t)| t)
+        .ok_or_else(|| unsupported("unavailable reference parameter"))?;
+    require(
+        reference_type(ty),
+        "dereference requires a reference parameter",
+    )?;
+    read_slot(slots, slot, ty)?;
+    require(
+        matches!(ty, Type::Reference { mutable, pointee }
+        if pointee.as_ref() == expected && (!write || *mutable)),
+        "reference pointee type or mutability mismatch",
     )
 }
 fn merge_slots(dst: &mut Slots, other: &Slots) {
@@ -162,8 +190,8 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             "arena and heap storage are unsupported",
         )?;
         require(
-            f.args.len() <= ABI_ARGS && f.args.iter().all(value),
-            "only up to six supported value arguments are admitted",
+            f.args.len() <= ABI_ARGS && f.args.iter().all(parameter),
+            "only up to six supported value or reference arguments are admitted",
         )?;
         require(
             f.result == Type::Unit || value(&f.result),
@@ -289,11 +317,47 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
                 "invalid call ABI",
             )?;
             for (arg, ty) in args.iter().zip(&f.args) {
-                validate_expr(p, slots, arg)?;
                 require(&arg.ty == ty, "invalid argument type")?;
+                if let Type::Reference { mutable, pointee } = ty {
+                    // Borrow is admitted only here, never as a first-class
+                    // expression. The frontend also checks var mutability
+                    // (not retained in resolved local-slot IR).
+                    let E::Borrow {
+                        slot,
+                        mutable: actual,
+                    } = arg.kind
+                    else {
+                        return Err(unsupported(
+                            "reference requires direct whole-local borrow argument",
+                        ));
+                    };
+                    require(
+                        actual == *mutable && reference_type(ty),
+                        "invalid borrow mutability or pointee",
+                    )?;
+                    read_slot(slots, slot, pointee)?;
+                } else {
+                    validate_expr(p, slots, arg)?;
+                }
+            }
+            // Repeat whole-call loan checks at target admission. References
+            // are never forwarded: a dereferenced parameter points into an
+            // older activation and cannot alias a current activation root.
+            for (i, arg) in args.iter().enumerate() {
+                if let E::Borrow { slot, mutable } = arg.kind {
+                    for (j, sibling) in args.iter().enumerate() {
+                        if i != j {
+                            require(
+                                !ir::conflicts_with_loan(sibling, slot, mutable),
+                                "overlapping whole-call reference loan",
+                            )?;
+                        }
+                    }
+                }
             }
             Ok(())
         }
+        E::Deref(slot) => read_reference(slots, *slot, &e.ty, false),
         E::Construct(fields) => validate_fields(p, slots, &e.ty, None, fields),
         E::EnumConstruct { tag, fields } => validate_fields(p, slots, &e.ty, Some(*tag), fields),
         E::Field(base, offset) => {
@@ -402,7 +466,7 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
             }
         }
         _ => Err(unsupported(
-            "unsupported expression (ownership, reference, arena, heap or other expression)",
+            "unsupported expression (escaping reference, ownership, arena, heap or other expression)",
         )),
     }
 }
@@ -417,7 +481,13 @@ fn validate_stmts(
         match stmt {
             S::Store(slot, e) => {
                 validate_expr(p, slots, e)?;
+                require(value(&e.ty), "only by-value local storage is supported")?;
                 set_slot(slots, *slot, &e.ty, false)?;
+            }
+            S::StoreRef(slot, e) => {
+                validate_expr(p, slots, e)?;
+                require(value(&e.ty), "reference store requires by-value pointee")?;
+                read_reference(slots, *slot, &e.ty, true)?;
             }
             S::Expr(e) => validate_expr(p, slots, e)?,
             S::Return(e) => {
@@ -488,7 +558,7 @@ fn validate_stmts(
             }
             _ => {
                 return Err(unsupported(
-                    "unsupported statement (effects, ownership or references)",
+                    "unsupported statement (effects, ownership or other unsupported forms)",
                 ));
             }
         }
@@ -771,6 +841,23 @@ impl Generator {
                     self.expr(e);
                     self.store_value(&e.ty, *slot, e.ty.words(), 0);
                 }
+                S::StoreRef(slot, e) => {
+                    // Evaluate the RHS first; only then load the immutable
+                    // pointer parameter. Nested calls cannot rebind it.
+                    self.expr(e);
+                    self.slot_address(*slot);
+                    self.emit("ldr x11, [x9]");
+                    if e.ty.aggregate() {
+                        // The source is a checked by-value expression in
+                        // this activation (deref copies to private scratch).
+                        for i in 0..e.ty.words() {
+                            self.emit(format!("ldr x10, [x0, #{}]", i * 8));
+                            self.emit(format!("str x10, [x11, #{}]", i * 8));
+                        }
+                    } else {
+                        self.emit("str x0, [x11]");
+                    }
+                }
                 S::Expr(e) => self.expr(e),
                 S::Return(e) => {
                     if let Some(e) = e {
@@ -910,6 +997,25 @@ impl Generator {
                 } else {
                     self.slot_address(*slot);
                     self.emit("ldr x0, [x9]");
+                }
+            }
+            E::Borrow { slot, .. } => {
+                let Type::Reference { pointee, .. } = &e.ty else {
+                    unreachable!("validated whole-local borrow")
+                };
+                self.frame_address("x0", *slot, pointee.words(), 0);
+            }
+            E::Deref(slot) => {
+                self.slot_address(*slot);
+                self.emit("ldr x0, [x9]");
+                if e.ty.aggregate() {
+                    // Never return the caller's pointer as a user value.
+                    // Aggregate deref captures a whole-value local snapshot.
+                    let temp = self.scratch(e.ty.words());
+                    self.copy_to_frame("x0", temp, e.ty.words(), 0, e.ty.words());
+                    self.frame_address("x0", temp, e.ty.words(), 0);
+                } else {
+                    self.emit("ldr x0, [x0]");
                 }
             }
             E::Construct(fields) | E::EnumConstruct { fields, .. } => {
@@ -1248,6 +1354,132 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_scoped_borrow_target_gate_rejects_malformed_reference_ir() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original = crate::check(
+            "fn update(a:&mut Int,b:&Int){*a=*b} fn main(){var a=1 let b=2 update(&mut a,&b)}",
+        )
+        .unwrap();
+        assert!(generate(&original).is_ok());
+        let main = original.main;
+        let update = original
+            .functions
+            .iter()
+            .position(|f| f.name == "update")
+            .unwrap();
+        for mutation in 0..10 {
+            let mut p = original.clone();
+            match mutation {
+                0..=4 => {
+                    let S::Expr(expr) = &mut p.functions[main].body[2] else {
+                        panic!()
+                    };
+                    let E::Call(_, args) = &mut expr.kind else {
+                        panic!()
+                    };
+                    let E::Borrow { slot: root, .. } = args[0].kind else {
+                        panic!()
+                    };
+                    match mutation {
+                        0 => {
+                            args[1].kind = E::Borrow {
+                                slot: root,
+                                mutable: false,
+                            }
+                        }
+                        1 => {
+                            args[0].kind = E::Borrow {
+                                slot: root,
+                                mutable: false,
+                            }
+                        }
+                        2 => {
+                            args[0].kind = E::Borrow {
+                                slot: usize::MAX,
+                                mutable: true,
+                            }
+                        }
+                        3 => args[0].kind = E::Local(root),
+                        4 => p.functions[main].body[2] = S::Store(2, args[0].clone()),
+                        _ => unreachable!(),
+                    }
+                }
+                5..=8 => {
+                    let S::StoreRef(slot, expr) = &mut p.functions[update].body[0] else {
+                        panic!()
+                    };
+                    match mutation {
+                        5 => *slot = 1, // shared parameter
+                        6 => {
+                            expr.ty = Type::BOOL;
+                            expr.kind = E::Bool(true);
+                        }
+                        7 => expr.kind = E::Deref(usize::MAX),
+                        8 => p.functions[update].body[0] = S::Store(0, expr.clone()),
+                        _ => unreachable!(),
+                    }
+                }
+                9 => p.functions[update].result = p.functions[update].args[0].clone(),
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        // Direct source root cannot be replaced with an interior word of a
+        // multiword aggregate; a local does not gain a new scalar identity.
+        let mut p=crate::check("struct Pair{a:Int b:Int} fn read(a:&Int)->Int{return *a} fn main(){let p=Pair(a:1,b:2) let n=3 let m=read(&n)}").unwrap();
+        let S::Store(_, expr) = &mut p.functions[p.main].body[2] else {
+            panic!()
+        };
+        let E::Call(_, args) = &mut expr.kind else {
+            panic!()
+        };
+        args[0].kind = E::Borrow {
+            slot: 1,
+            mutable: false,
+        };
+        rejected(&p);
+
+        // A nested sibling borrow is valid only when roots are disjoint.
+        // Mutating the resolved IR to borrow the exclusive outer root must
+        // be caught by the target's independent whole-call comparison.
+        let mut p=crate::check("fn get(a:&Int)->Int{return *a} fn set(a:&mut Int,b:Int){*a=b} fn main(){var a=1 let b=2 set(&mut a,get(&b))}").unwrap();
+        assert!(generate(&p).is_ok());
+        let S::Expr(expr) = &mut p.functions[p.main].body[2] else {
+            panic!()
+        };
+        let E::Call(_, args) = &mut expr.kind else {
+            panic!()
+        };
+        let E::Borrow { slot: root, .. } = args[0].kind else {
+            panic!()
+        };
+        let E::Call(_, nested) = &mut args[1].kind else {
+            panic!()
+        };
+        nested[0].kind = E::Borrow {
+            slot: root,
+            mutable: false,
+        };
+        rejected(&p);
+
+        let mut p =
+            crate::check("fn read(a:&Int)->Int{return *a} fn main(){let a=1 let b=read(&a)}")
+                .unwrap();
+        let f = p.functions.iter_mut().find(|f| f.name == "read").unwrap();
+        f.args[0] = Type::Reference {
+            mutable: false,
+            pointee: Box::new(Type::Array {
+                element: Box::new(Type::INT),
+                len: 2,
+            }),
+        };
+        rejected(&p);
+    }
 
     #[test]
     fn fixed_array_whitelist_checks_exact_shape_and_index_type() {
