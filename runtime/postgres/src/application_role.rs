@@ -50,7 +50,8 @@ pub(super) fn verify(
 ) -> Result<()> {
     verify_base(c, a)?;
     all_true(rows(c, TABLE, &[]).map_err(|_| Error::Begin)?, 4)?;
-    verify_reservations(c, outbox, delivery)
+    verify_reservations(c, outbox, delivery)?;
+    verify_version_markers(c, None)
 }
 fn verify_reservations(c: &Connection, outbox: bool, delivery: bool) -> Result<()> {
     let reserved=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_events')\0",&[]).map_err(|_|Error::Begin)?;
@@ -64,14 +65,47 @@ fn verify_reservations(c: &Connection, outbox: bool, delivery: bool) -> Result<(
     }
     Ok(())
 }
+/// Reserved persisted version marker inventory. Only the sealed exact
+/// versioned approval may name corresponding public constraints. Existing
+/// target catalog verification separately checks each constraint's definition.
+pub(super) fn verify_version_markers(
+    c: &Connection,
+    schema: Option<&xeo_compiler::db::Schema>,
+) -> Result<()> {
+    let actual=rows(c,b"SELECT n.nspname::text,r.relname::text,x.conname::text FROM pg_catalog.pg_constraint x JOIN pg_catalog.pg_class r ON r.oid=x.conrelid JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname='public' AND pg_catalog.left(x.conname::text,14)='__xeo_version_' ORDER BY n.nspname::text COLLATE \"C\",r.relname::text COLLATE \"C\",x.conname::text COLLATE \"C\"\0",&[]).map_err(|_|Error::Begin)?;
+    let mut expected = Vec::new();
+    if let Some(s) = schema {
+        for (t, m) in s.models().iter().enumerate() {
+            if let Some(key) = &m.version_key {
+                let f = m
+                    .fields
+                    .iter()
+                    .position(|col| &col.name == key)
+                    .ok_or(Error::Begin)?;
+                expected.push(vec![
+                    "public".to_owned(),
+                    m.table.clone(),
+                    format!("__xeo_version_{t}_{f}"),
+                ]);
+            }
+        }
+    }
+    expected.sort();
+    if actual != expected {
+        return Err(Error::Begin);
+    }
+    Ok(())
+}
 pub(super) fn verify_update(
     c: &Connection,
     a: &ApprovedLoopback,
     expected: &std::collections::BTreeSet<(String, String)>,
+    schema: &xeo_compiler::db::Schema,
 ) -> Result<()> {
     verify_base(c, a)?;
     all_true(rows(c, UPDATE_TABLE, &[]).map_err(|_| Error::Begin)?, 4)?;
     verify_reservations(c, false, false)?;
+    verify_version_markers(c, Some(schema))?;
     let actual=rows(c,b"SELECT n.nspname::text,c.relname::text,x.attname::text FROM pg_catalog.pg_attribute x JOIN pg_catalog.pg_class c ON c.oid=x.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND x.attnum>0 AND NOT x.attisdropped AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_column_privilege(CURRENT_USER,c.oid,x.attnum,'UPDATE') ORDER BY n.nspname::text COLLATE \"C\",c.relname::text COLLATE \"C\",x.attname::text COLLATE \"C\"\0",&[]).map_err(|_|Error::Begin)?;
     let expected = expected
         .iter()

@@ -1,0 +1,33 @@
+import std.db
+type RateId = distinct UUID
+type InvoiceId = distinct UUID
+@table("rates")
+model Rate {
+    @primary id: RateId
+    cents: UInt64
+}
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+}
+lookup obtain_rate(id:RateId) {
+    SELECT cents FROM Rate WHERE id=:id
+}
+insert add_invoice(id:InvoiceId,cents:UInt64) {
+    INSERT INTO Invoice(id,cents) VALUES(:id,:cents)
+}
+fn double(cents:UInt64)->UInt64
+    requires cents<=9223372036854775807
+    ensures result==cents+cents
+{
+    return cents+cents
+}
+fn main() {
+    transaction db verified plan {
+        db.insert(add_invoice,InvoiceId("0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"),UInt64(1))
+        let seed=db.lookupRequired(obtain_rate,RateId("07070707-0707-0707-0707-070707070707"))
+        let total=double(seed)
+        db.insert(add_invoice,InvoiceId("0c0c0c0c-0c0c-0c0c-0c0c-0c0c0c0c0c0c"),total)
+    }
+}

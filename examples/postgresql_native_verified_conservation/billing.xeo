@@ -1,0 +1,52 @@
+import std.db
+type InvoiceId = distinct UUID
+type InvoiceVersion = distinct UInt64
+type AuditId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+    @version version: InvoiceVersion
+}
+@table("audit")
+model Audit {
+    @primary id: AuditId
+    message: String
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+lookup obtain_version(id:InvoiceId) {
+    SELECT version FROM Invoice WHERE id=:id
+}
+insert add_audit(id:AuditId,message:String) {
+    INSERT INTO Audit(id,message) VALUES(:id,:message)
+}
+update revise_invoice(id:InvoiceId,expected:InvoiceVersion,cents:UInt64) {
+    UPDATE Invoice SET cents=:cents WHERE id=:id AND version=:expected
+}
+fn debit(cents:UInt64)->UInt64
+    requires cents>=10
+    ensures result==cents-10
+{
+    return cents-10
+}
+fn credit(cents:UInt64)->UInt64
+    requires cents<=18446744073709551605
+    ensures result==cents+10
+{
+    return cents+10
+}
+fn main() {
+    transaction db verified conservation plan {
+        db.insert(add_audit,AuditId("0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"),String("verified conservation"))
+        let oldA=db.lookupRequired(obtain_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"))
+        let versionA=db.lookupRequired(obtain_version,InvoiceId("07070707-0707-0707-0707-070707070707"))
+        let oldB=db.lookupRequired(obtain_invoice,InvoiceId("08080808-0808-0808-0808-080808080808"))
+        let versionB=db.lookupRequired(obtain_version,InvoiceId("08080808-0808-0808-0808-080808080808"))
+        let newA=debit(oldA)
+        db.update(revise_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"),versionA,newA)
+        let newB=credit(oldB)
+        db.update(revise_invoice,InvoiceId("08080808-0808-0808-0808-080808080808"),versionB,newB)
+    }
+}

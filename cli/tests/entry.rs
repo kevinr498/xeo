@@ -1765,3 +1765,291 @@ fn tenant_runtime_schema_v6_preserves_v5_ddl_and_replacement() {
     assert_eq!(fs::read(&schema).unwrap(), v5);
     assert_eq!(fs::read(&ddl).unwrap(), sql);
 }
+
+#[test]
+fn affine_contract_cli_evidence_and_real_callee_gate() {
+    let d = Dir::new();
+    let src = d.0.join("wide.xeo");
+    let good="import std.io fn double(x:UInt64)->UInt64 requires x<=9223372036854775807 ensures result==x+x{return x+x} fn main(){io.println(double(UInt64(9223372036854775807)))}";
+    fs::write(&src, good).unwrap();
+    for entry in ["check", "verify", "build"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let exe = d.0.join("build/wide");
+    let report = d.0.join("build/wide.verification.json");
+    let evidence = fs::read_to_string(&report).unwrap();
+    assert!(evidence.contains(r#""formal_verification":"affine_interval_typed_ir""#));
+    assert!(evidence.contains(r#""cardinality":"9223372036854775808""#));
+    assert!(evidence.contains(r#""result_max":"18446744073709551614""#));
+    let binary = fs::read(&exe).unwrap();
+    assert!(binary
+        .windows(b"XEO_CHECKED_CONTRACTS_V3\0".len())
+        .any(|w| w == b"XEO_CHECKED_CONTRACTS_V3\0"));
+    let out = Command::new(&exe).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"18446744073709551614\n");
+    let excluded = good.replace("UInt64(9223372036854775807)", "UInt64(9223372036854775808)");
+    fs::write(&src, excluded).unwrap();
+    let out = cmd().arg("run").arg(&src).output().unwrap();
+    assert_eq!(out.status.code(), Some(78));
+    assert!(out.stdout.is_empty());
+    let before = fs::read(&exe).unwrap();
+    let before_report = fs::read(&report).unwrap();
+    fs::write(
+        &src,
+        good.replace("x<=9223372036854775807", "x<=9223372036854775808"),
+    )
+    .unwrap();
+    for entry in ["check", "verify", "build", "run"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("VERIFY-002"));
+    }
+    assert_eq!(fs::read(&exe).unwrap(), before);
+    assert_eq!(fs::read(&report).unwrap(), before_report);
+}
+
+#[test]
+fn offline_verified_plan_source_bound_evidence_without_libpq() {
+    let d = Dir::new();
+    let src = d.0.join("verified-db.xeo");
+    let text = include_str!("../../examples/postgresql_native_verified/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    let source_hash = hash(&src);
+    assert!(out.contains(&format!("Source SHA-256: {source_hash}")));
+    let canonical = &out[out.find("xeo-db-calculation-proofs-v1\n").unwrap()..];
+    assert!(canonical.contains(&format!("source.sha256={source_hash}")));
+    let temp = d.0.join("proof");
+    fs::write(&temp, canonical).unwrap();
+    assert!(out.contains(&format!("Proof evidence SHA-256: {}", hash(&temp))));
+    assert!(!d.0.join("build").exists());
+    fs::write(
+        &src,
+        text.replace("ensures result==cents+cents", "ensures result==cents"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn verified_pair_offline_exact_independent_box() {
+    let d = Dir::new();
+    let src = d.0.join("pair.xeo");
+    let text = include_str!("../../examples/postgresql_native_verified_pair/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("affine\tsum\tfirst:UInt64,second:UInt64\tUInt64\ttrue\t0:9223372036854775807:9223372036854775808,0:9223372036854775807:9223372036854775808\t0:18446744073709551614"));
+    let before = out.clone();
+    fs::write(&src, text.replace("sum(first,second)", "sum(second,first)")).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_ne!(String::from_utf8(out.stdout).unwrap(), before);
+}
+
+#[test]
+fn verified_version_offline_proof_and_dataflow() {
+    let d = Dir::new();
+    let src = d.0.join("verified-version.xeo");
+    let text = include_str!("../../examples/postgresql_native_verified_version/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("affine\tdebit\tcents:UInt64\tUInt64\ttrue\t10:18446744073709551615:18446744073709551606\t0:18446744073709551605"));
+    fs::write(
+        &src,
+        text.replace("),expected,total", "),expected,UInt64(32)"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("CAS SET binding"));
+}
+
+#[test]
+fn strict_row_offline_provenance_source_binding() {
+    let d = Dir::new();
+    let src = d.0.join("row.xeo");
+    let text = include_str!("../../examples/postgresql_native_verified_row/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("row-cas\t4\tinvoices\tid\tInvoiceId\tversion\t3\t1\tcents\t2\tcents"));
+    fs::write(
+        &src,
+        text.replace(
+            "obtain_version,InvoiceId(\"07070707-0707-0707-0707-070707070707\")",
+            "obtain_version,InvoiceId(\"08080808-0808-0808-0808-080808080808\")",
+        ),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("same table and exact canonical primary key")
+    );
+}
+
+#[test]
+fn conservation_offline_math_evidence_and_refusal() {
+    let d = Dir::new();
+    let src = d.0.join("conservation.xeo");
+    let text = include_str!("../../examples/postgresql_native_verified_conservation/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("conservation\tinvoices\tcents\t6\t7\tdebit\tcredit\t1:-10\t1:10\t10:18446744073709551615\t0:18446744073709551605\t0:0"));
+    fs::write(&src, text.replace("cents+10", "cents+9")).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("conservation proof failed"));
+}
+
+#[test]
+fn checked_conservation_offline_binding_requirements() {
+    let d = Dir::new();
+    let src = d.0.join("checked.xeo");
+    let text =
+        include_str!("../../examples/postgresql_native_verified_conservation_checked/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("conservation-checked\t2\t3\t6\t3\t2\t8\t-10\t10:18446744073709551615"));
+    assert!(out.contains("conservation-checked\t4\t5\t7\t3\t2\t9\t10\t0:18446744073709551605"));
+    fs::write(
+        &src,
+        text.lines()
+            .filter(|l| !l.contains("let savedB="))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[cfg(feature = "libpq")]
+#[test]
+fn input_invalid_frame_rejected_before_ca_and_secret_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    let src = d.0.join("input.xeo");
+    fs::write(
+        &src,
+        include_str!("../../examples/postgresql_native_input/billing.xeo"),
+    )
+    .unwrap();
+    let manifest=format!("[security]\ndefault=\"deny\"\n[database.input_plan]\nport=1\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"audit:AuditId\",\"amount:UInt64\",\"memo:String\",\"active:Bool\",\"installments:UInt8\",\"adjustment:Int16\"]\n","a".repeat(64));
+    fs::write(d.0.join("xeo.toml"), manifest).unwrap();
+    let data = d.0.join("input.values");
+    let raw = b"xeo-db-inputs-v1\ninvoice\t6\nSECRET\n";
+    fs::write(&data, raw).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = cmd()
+        .args(["db", "run"])
+        .arg(&src)
+        .arg("--ca")
+        .arg(d.0.join("missing-ca"))
+        .arg("--secret-file")
+        .arg(d.0.join("missing-secret"))
+        .arg("--inputs")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid typed input value"), "{err}");
+    assert!(!err.contains("SECRET") && !err.contains("credential or CA"));
+    assert!(!fs::read_dir(&d.0).unwrap().flatten().any(|e| e
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".xeo-db-stage-")));
+}

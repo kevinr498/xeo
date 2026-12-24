@@ -307,13 +307,21 @@ fn finish(child: &mut ChildGuard, reply: &[u8]) -> Result<i32> {
     }
     Err(fail("native child did not finish"))
 }
+#[path = "input_values.rs"]
+mod input_values;
 pub fn run(args: &[OsString]) -> Result<i32> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(fail("native database broker requires Linux x86_64"));
     }
-    if args.len() != 5 || args[1] != "--ca" || args[3] != "--secret-file" {
+    let input_path = if args.len() == 7 && args[5] == "--inputs" {
+        Some(Path::new(&args[6]))
+    } else {
+        None
+    };
+    if !(args.len() == 5 || input_path.is_some()) || args[1] != "--ca" || args[3] != "--secret-file"
+    {
         return Err(fail(
-            "usage: xeo db run SOURCE.xeo --ca FILE --secret-file FILE",
+            "usage: xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE]",
         ));
     }
     let source = crate::policy::canonical_source(Path::new(&args[0]))?;
@@ -324,6 +332,171 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_input_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(input_path.ok_or_else(|| fail("input profile requires --inputs FILE"))?),
+        );
+    }
+    if input_path.is_some() {
+        return Err(fail(
+            "--inputs is permitted only for explicit input profile",
+        ));
+    }
+    if db::is_checked_conservation_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            None,
+        );
+    }
+    if db::is_verified_conservation_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            None,
+        );
+    }
+    if db::is_verified_row_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            None,
+        );
+    }
+    if db::is_verified_version_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
+    if db::is_verified_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
+    if db::is_version_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
+    if db::is_update_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        );
+    }
     if db::is_outbox_ordered_application(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
@@ -335,6 +508,13 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             Path::new(&args[4]),
             false,
             true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
         );
     }
     if db::is_tenant_ordered_application(&text)
@@ -348,6 +528,13 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             Path::new(&args[4]),
             true,
             false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
         );
     }
     if db::is_ordered_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
@@ -747,6 +934,7 @@ struct OrderedPolicy {
     identity: OrderedIdentity,
     ca_sha256: String,
     steps: Vec<(db::OrderedKind, String)>,
+    inputs: Vec<(String, String)>,
 }
 #[cfg(test)]
 fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
@@ -756,11 +944,163 @@ fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
 fn parse_ordered_policy_for(raw: &[u8], tenant: bool) -> Result<OrderedPolicy> {
     parse_ordered_policy_profile(raw, tenant, false)
 }
+#[cfg(test)]
 fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Result<OrderedPolicy> {
-    if tenant && outbox {
-        return Err(fail("mixed tenant/outbox profile unsupported"));
+    parse_ordered_policy_modes(raw, tenant, outbox, false)
+}
+#[cfg(test)]
+fn parse_ordered_policy_modes(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_version(raw, tenant, outbox, update, false)
+}
+#[cfg(test)]
+fn parse_ordered_policy_version(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_verified(raw, tenant, outbox, update, version, false)
+}
+#[cfg(test)]
+fn parse_ordered_policy_verified(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_row(raw, tenant, outbox, update, version, verified, false)
+}
+#[cfg(test)]
+fn parse_ordered_policy_row(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_conservation(
+        raw, tenant, outbox, update, version, verified, strict_row, false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_conservation(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_checked(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_checked(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        false,
+    )
+}
+fn parse_ordered_policy_input(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+) -> Result<OrderedPolicy> {
+    if usize::from(tenant) + usize::from(outbox) + usize::from(update) > 1 {
+        return Err(fail("mixed ordered profile unsupported"));
     }
-    let expected_table = if outbox {
+    if version && !update {
+        return Err(fail("version profile requires update"));
+    }
+    if verified && (tenant || outbox || (update != version)) {
+        return Err(fail(
+            "verified profile must be ordinary or explicitly versioned",
+        ));
+    }
+    if strict_row && !(verified && version && update && !tenant && !outbox) {
+        return Err(fail("strict row requires verified version authority"));
+    }
+    if conservation && !strict_row {
+        return Err(fail("conservation requires strict row authority"));
+    }
+    if checked && !conservation {
+        return Err(fail("checked conservation requires conservation authority"));
+    }
+    if input_profile
+        && (tenant
+            || outbox
+            || update
+            || version
+            || verified
+            || strict_row
+            || conservation
+            || checked)
+    {
+        return Err(fail("input profile must be ordinary"));
+    }
+    let expected_table = if input_profile {
+        "[database.input_plan]"
+    } else if checked {
+        "[database.verified_conservation_checked_plan]"
+    } else if conservation {
+        "[database.verified_conservation_plan]"
+    } else if strict_row {
+        "[database.verified_row_plan]"
+    } else if verified && version {
+        "[database.verified_version_plan]"
+    } else if verified {
+        "[database.verified_plan]"
+    } else if version {
+        "[database.version_plan]"
+    } else if update {
+        "[database.update_plan]"
+    } else if outbox {
         "[database.outbox_plan]"
     } else if tenant {
         "[database.tenant_plan]"
@@ -800,6 +1140,7 @@ fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Resul
         let approved_key = (section == "[security]" && k == "default")
             || (section == expected_table
                 && (matches!(k, "port" | "database" | "ca_sha256" | "steps")
+                    || (input_profile && k == "inputs")
                     || k == if tenant { "tenant_id" } else { "role" }));
         if !approved_key {
             return Err(fail("unknown ordered manifest key or mixed capability"));
@@ -808,7 +1149,10 @@ fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Resul
             return Err(fail("duplicate ordered manifest key"));
         }
     }
-    if tables.len() != 2 || fields.len() != 6 || fields.get("default") != Some(&"\"deny\"") {
+    if tables.len() != 2
+        || fields.len() != if input_profile { 7 } else { 6 }
+        || fields.get("default") != Some(&"\"deny\"")
+    {
         return Err(fail(
             "complete deny-by-default ordered-only manifest required",
         ));
@@ -859,6 +1203,7 @@ fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Resul
             "lookup" => db::OrderedKind::Lookup,
             "insert" => db::OrderedKind::Insert,
             "enqueue" if outbox => db::OrderedKind::Enqueue,
+            "update" if update => db::OrderedKind::Update,
             _ => return Err(fail("unknown ordered step kind")),
         };
         if n.is_empty()
@@ -872,24 +1217,61 @@ fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Resul
             return Err(fail("ordered step limit exceeded"));
         }
     }
-    if steps.len() < 2
-        || !steps.iter().any(|(k, _)| *k == db::OrderedKind::Insert)
-        || if outbox {
-            steps
+    let insert = steps.iter().any(|(k, _)| *k == db::OrderedKind::Insert);
+    let lookup = steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup);
+    let valid = if update {
+        steps.iter().any(|(k, _)| *k == db::OrderedKind::Update) && (insert || lookup)
+    } else if outbox {
+        insert
+            && steps
                 .iter()
                 .filter(|(k, _)| *k == db::OrderedKind::Enqueue)
                 .count()
-                != 1
-                || steps.last().map(|(k, _)| *k) != Some(db::OrderedKind::Enqueue)
-        } else {
-            !steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup)
-        }
-    {
-        return Err(fail(if outbox {
+                == 1
+            && steps.last().map(|(k, _)| *k) == Some(db::OrderedKind::Enqueue)
+    } else {
+        lookup && insert
+    };
+    if steps.len() < 2 || !valid {
+        return Err(fail(if update {
+            "update manifest requires UPDATE and another Lookup/INSERT"
+        } else if outbox {
             "outbox manifest requires business INSERT and exactly one final enqueue"
         } else {
             "ordered manifest must approve both kinds"
         }));
+    }
+    let mut inputs = Vec::new();
+    if input_profile {
+        let list = fields
+            .get("inputs")
+            .ok_or_else(|| fail("input signature required"))?
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .ok_or_else(|| fail("input signature list required"))?;
+        let mut seen = std::collections::BTreeSet::new();
+        for e in list.split(',') {
+            let e = e
+                .trim_matches([' ', '\t'])
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .ok_or_else(|| fail("input signature entry required"))?;
+            let (n, t) = e
+                .split_once(':')
+                .ok_or_else(|| fail("input signature requires name:type"))?;
+            let valid = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 63
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            };
+            if !valid(n) || !valid(t) || !seen.insert(n) || inputs.len() >= 16 {
+                return Err(fail("invalid input signature"));
+            }
+            inputs.push((n.into(), t.into()));
+        }
+        if inputs.is_empty() {
+            return Err(fail("nonempty input signature required"));
+        }
     }
     let identity = if tenant {
         let id = fields["tenant_id"]
@@ -928,6 +1310,7 @@ fn parse_ordered_policy_profile(raw: &[u8], tenant: bool, outbox: bool) -> Resul
         identity,
         ca_sha256,
         steps,
+        inputs,
     })
 }
 fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
@@ -1343,7 +1726,22 @@ fn run_ordered(
     ca_path: &Path,
     secret_path: &Path,
 ) -> Result<i32> {
-    run_ordered_profile(source, parent, text, ca_path, secret_path, false, false)
+    run_ordered_profile(
+        source,
+        parent,
+        text,
+        ca_path,
+        secret_path,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+    )
 }
 fn run_ordered_profile(
     source: &Path,
@@ -1353,8 +1751,32 @@ fn run_ordered_profile(
     secret_path: &Path,
     tenant: bool,
     outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_path: Option<&Path>,
 ) -> Result<i32> {
-    let app = if outbox {
+    let input_profile = input_path.is_some();
+    let app = if input_profile {
+        db::parse_input_ordered_application(text)
+    } else if checked {
+        db::parse_checked_conservation_ordered_application(text)
+    } else if conservation {
+        db::parse_verified_conservation_ordered_application(text)
+    } else if strict_row {
+        db::parse_verified_row_ordered_application(text)
+    } else if verified && version {
+        db::parse_verified_version_ordered_application(text)
+    } else if verified {
+        db::parse_verified_ordered_application(text)
+    } else if version {
+        db::parse_version_ordered_application(text)
+    } else if update {
+        db::parse_update_ordered_application(text)
+    } else if outbox {
         db::parse_outbox_ordered_application(text)
     } else if tenant {
         db::parse_tenant_ordered_application(text)
@@ -1364,7 +1786,18 @@ fn run_ordered_profile(
     .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let (_, raw) =
         crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
-    let policy = parse_ordered_policy_profile(&raw, tenant, outbox)?;
+    let policy = parse_ordered_policy_input(
+        &raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+    )?;
     if policy.steps.len() != app.steps().len()
         || policy
             .steps
@@ -1374,6 +1807,22 @@ fn run_ordered_profile(
     {
         return Err(fail("ordered step sequence differs from explicit approval"));
     }
+    if policy.inputs
+        != app
+            .inputs()
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.name()))
+            .collect::<Vec<_>>()
+    {
+        return Err(fail("input signature differs from explicit approval"));
+    }
+    // All input fields are validated before staging, CA/password access,
+    // native child construction or any database connection.
+    let input_values = if let Some(path) = input_path {
+        input_values::load(path, app.inputs())?
+    } else {
+        Vec::new()
+    };
     let static_args = app
         .steps()
         .iter()
@@ -1384,6 +1833,17 @@ fn run_ordered_profile(
                 .map(|(p, a)| match a {
                     db::OrderedArgument::Literal(v) => bind_write_value(&p.ty, v).map(Some),
                     db::OrderedArgument::Slot(_) => Ok(None),
+                    db::OrderedArgument::Input(i) => {
+                        let v = input_values
+                            .get(*i)
+                            .ok_or_else(|| fail("missing typed input binding"))?;
+                        if v.logical_type() != &p.ty {
+                            return Err(fail("input exact binding type mismatch"));
+                        }
+                        TypedValue::new(&p.ty, v.value().clone())
+                            .map(Some)
+                            .map_err(|_| fail("invalid input binding"))
+                    }
                     db::OrderedArgument::TenantAuthority => match &policy.identity {
                         OrderedIdentity::Tenant { uuid, .. } => {
                             TypedValue::new(&p.ty, Value::Uuid(*uuid))
@@ -1396,6 +1856,7 @@ fn run_ordered_profile(
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
+    drop(input_values);
     let stage = Stage::new(parent)?;
     let ca = stage.0.join("approved-ca");
     fs::write(&ca, snapshot(ca_path, 256 * 1024, false)?)
@@ -1410,9 +1871,88 @@ fn run_ordered_profile(
             db::OrderedKind::Lookup => xeo_postgres::StepSpec::Lookup(n),
             db::OrderedKind::Insert => xeo_postgres::StepSpec::Insert(n),
             db::OrderedKind::Enqueue => xeo_postgres::StepSpec::Enqueue(n),
+            db::OrderedKind::Update => xeo_postgres::StepSpec::Update(n),
         })
         .collect::<Vec<_>>();
     let approval = match &policy.identity {
+        OrderedIdentity::Role(role) if input_profile => ordered::Approval::Input(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if checked => ordered::Approval::CheckedConservation(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved verified version endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if conservation => ordered::Approval::VerifiedConservation(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved verified version endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if strict_row => ordered::Approval::VerifiedRow(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved verified version endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if verified && version => ordered::Approval::VerifiedVersion(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved verified version endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if verified => ordered::Approval::Verified(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved verified endpoint or plans"))?,
+            app.is_verified_pair(),
+        ),
+        OrderedIdentity::Role(role) if update => ordered::Approval::Update(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved update endpoint or plans"))?,
+        ),
         OrderedIdentity::Role(role) if outbox => ordered::Approval::Outbox(
             xeo_postgres::ApprovedTransactionPlan::new(
                 policy.port,
@@ -1475,12 +2015,30 @@ fn run_ordered_profile(
                     db::OrderedKind::Lookup => "lookup",
                     db::OrderedKind::Insert => "insert",
                     db::OrderedKind::Enqueue => "enqueue",
+                    db::OrderedKind::Update => "update",
                 }
             )
         })
         .collect::<Vec<_>>()
         .join(",");
+    let proof_sha = if verified {
+        let proof = super::verified_plan_evidence(&app, &digest(&source_file)?)?;
+        let file = stage.0.join("calculation.proofs");
+        fs::write(&file, proof).map_err(|_| fail("cannot stage checked calculation evidence"))?;
+        Some(digest(&file)?)
+    } else {
+        None
+    };
     let canonical=match &policy.identity{
+        OrderedIdentity::Role(role) if input_profile=>format!("xeo-db-broker-v18\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-input-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Role(role) if app.is_checked_conservation()=>format!("xeo-db-broker-v17\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-conservation-checked-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if app.is_verified_conservation()=>format!("xeo-db-broker-v16\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-conservation-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if app.is_verified_row()=>format!("xeo-db-broker-v15\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-row-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if app.is_verified_version()=>format!("xeo-db-broker-v14\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-version-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if app.is_verified_pair()=>format!("xeo-db-broker-v13\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-pair-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if verified=>format!("xeo-db-broker-v12\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
+        OrderedIdentity::Role(role) if version=>format!("xeo-db-broker-v11\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-version-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Role(role) if update=>format!("xeo-db-broker-v10\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-update-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role) if outbox=>format!("xeo-db-broker-v9\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-outbox-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role)=>format!("xeo-db-broker-v7\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-ordered-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Tenant{uuid,canonical}=>format!("xeo-db-broker-v8\nhost=127.0.0.1\nport={}\ndatabase={}\ntenant_id={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-tenant-native\n",policy.port,policy.database,canonical,xeo_postgres::AuthorizedTenant::new(*uuid).role_name(),policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?)
@@ -1488,6 +2046,10 @@ fn run_ordered_profile(
     let plan_file = stage.0.join("plan");
     fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage ordered plan"))?;
     let h = digest(&plan_file)?;
+    if let Some(proof) = proof_sha.as_ref() {
+        eprintln!("Verified native calculations: proof evidence SHA-256 {proof}; plan SHA-256 {h}; typed IR only, not a live database or native compiler correctness proof.");
+    }
+
     let mut fp = [0; 32];
     for (i, b) in fp.iter_mut().enumerate() {
         *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
@@ -1877,6 +2439,320 @@ mod outbox_policy_tests {
                 parse_ordered_policy_profile(bad.as_bytes(), false, true).is_err(),
                 "{bad}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod update_policy_tests {
+    use super::*;
+    #[test]
+    fn exact_update_manifest_and_no_profile_downgrade() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.update_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"updater\"\nca_sha256=\"{}\"\nsteps=[\"lookup:obtain_invoice\",\"update:revise_invoice\"]\n","a".repeat(64));
+        let p = parse_ordered_policy_modes(base.as_bytes(), false, false, true).unwrap();
+        assert_eq!(
+            p.steps,
+            vec![
+                (db::OrderedKind::Lookup, "obtain_invoice".into()),
+                (db::OrderedKind::Update, "revise_invoice".into())
+            ]
+        );
+        for (tenant, outbox) in [(false, false), (true, false), (false, true)] {
+            assert!(parse_ordered_policy_modes(base.as_bytes(), tenant, outbox, false).is_err());
+        }
+        for bad in [
+            base.replace("[database.update_plan]", "[database.plan]"),
+            base.replace("[database.update_plan]", "[database.outbox_plan]"),
+            base.replace("[database.update_plan]", "[database.tenant_plan]"),
+            base.replace("lookup:obtain_invoice", "update:revise_number"),
+            base.replace("update:revise_invoice", "insert:add_invoice"),
+            base.replace("lookup:obtain_invoice", "enqueue:publish_invoice"),
+            format!("{base}tenant_id=\"01234567-89ab-cdef-0123-456789abcdef\""),
+            format!("{base}[database.outbox_plan]\nrole=\"other\""),
+        ] {
+            assert!(
+                parse_ordered_policy_modes(bad.as_bytes(), false, false, true).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod version_policy_tests {
+    use super::*;
+    #[test]
+    fn exact_version_manifest_no_update_fallback() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.version_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"updater\"\nca_sha256=\"{}\"\nsteps=[\"lookup:obtain_version\",\"update:revise_invoice\"]\n","a".repeat(64));
+        let p = parse_ordered_policy_version(base.as_bytes(), false, false, true, true).unwrap();
+        assert_eq!(
+            p.steps,
+            vec![
+                (db::OrderedKind::Lookup, "obtain_version".into()),
+                (db::OrderedKind::Update, "revise_invoice".into())
+            ]
+        );
+        assert!(parse_ordered_policy_modes(base.as_bytes(), false, false, true).is_err());
+        for bad in [
+            base.replace("[database.version_plan]", "[database.update_plan]"),
+            base.replace("lookup:obtain_version", "update:revise_invoice"),
+            base.replace("update:revise_invoice", "insert:add_audit"),
+            format!("{base}[database.update_plan]\nrole=\"other\""),
+        ] {
+            assert!(
+                parse_ordered_policy_version(bad.as_bytes(), false, false, true, true).is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod verified_policy_tests {
+    use super::*;
+    #[test]
+    fn verified_manifest_is_distinct_and_closed() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.verified_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_rate\",\"insert:add_invoice\"]\n","a".repeat(64));
+        assert!(
+            parse_ordered_policy_verified(base.as_bytes(), false, false, false, false, true)
+                .is_ok()
+        );
+        assert!(parse_ordered_policy_version(base.as_bytes(), false, false, false, false).is_err());
+        for bad in [
+            base.replace("[database.verified_plan]", "[database.plan]"),
+            base.replace("lookup:obtain_rate", "update:revise_invoice"),
+            format!("{base}[database.plan]\nrole=\"other\""),
+        ] {
+            assert!(parse_ordered_policy_verified(
+                bad.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                true
+            )
+            .is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod verified_version_policy_tests {
+    use super::*;
+    #[test]
+    fn verified_version_policy_separate_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.verified_version_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"lookup:obtain_version\"]\n","a".repeat(64));
+        assert!(
+            parse_ordered_policy_verified(base.as_bytes(), false, false, true, true, true).is_ok()
+        );
+        for (update, version, verified) in [
+            (true, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            assert!(parse_ordered_policy_verified(
+                base.as_bytes(),
+                false,
+                false,
+                update,
+                version,
+                verified
+            )
+            .is_err());
+        }
+        for bad in [
+            base.replace(
+                "[database.verified_version_plan]",
+                "[database.version_plan]",
+            ),
+            base.replace("update:revise_invoice", "insert:add_audit"),
+            format!("{base}[database.verified_plan]\nrole=\"other\""),
+        ] {
+            assert!(
+                parse_ordered_policy_verified(bad.as_bytes(), false, false, true, true, true)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod verified_row_policy_tests {
+    use super::*;
+    #[test]
+    fn strict_row_separate_explicit_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.verified_row_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"lookup:obtain_version\"]\n","a".repeat(64));
+        assert!(
+            parse_ordered_policy_row(base.as_bytes(), false, false, true, true, true, true).is_ok()
+        );
+        assert!(
+            parse_ordered_policy_verified(base.as_bytes(), false, false, true, true, true).is_err()
+        );
+        for bad in [
+            base.replace(
+                "[database.verified_row_plan]",
+                "[database.verified_version_plan]",
+            ),
+            base.replace("update:revise_invoice", "insert:add_audit"),
+            format!("{base}[database.version_plan]\nrole=\"other\""),
+        ] {
+            assert!(
+                parse_ordered_policy_row(bad.as_bytes(), false, false, true, true, true, true)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod conservation_policy_tests {
+    use super::*;
+    #[test]
+    fn conservation_separate_exact_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.verified_conservation_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"update:revise_invoice\"]\n","a".repeat(64));
+        assert!(parse_ordered_policy_conservation(
+            base.as_bytes(),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_ok());
+        assert!(
+            parse_ordered_policy_row(base.as_bytes(), false, false, true, true, true, true)
+                .is_err()
+        );
+        for bad in [
+            base.replace(
+                "[database.verified_conservation_plan]",
+                "[database.verified_row_plan]",
+            ),
+            format!("{base}[database.verified_row_plan]\nrole=\"other\""),
+        ] {
+            assert!(parse_ordered_policy_conservation(
+                bad.as_bytes(),
+                false,
+                false,
+                true,
+                true,
+                true,
+                true,
+                true
+            )
+            .is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod checked_conservation_policy_tests {
+    use super::*;
+    #[test]
+    fn checked_conservation_separate_exact_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.verified_conservation_checked_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"update:revise_invoice\",\"lookup:obtain_invoice\",\"lookup:obtain_invoice\"]\n","a".repeat(64));
+        assert!(parse_ordered_policy_checked(
+            base.as_bytes(),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_ok());
+        assert!(parse_ordered_policy_conservation(
+            base.as_bytes(),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_err());
+        assert!(parse_ordered_policy_checked(
+            base.replace(
+                "[database.verified_conservation_checked_plan]",
+                "[database.verified_conservation_plan]"
+            )
+            .as_bytes(),
+            false,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod typed_input_policy_tests {
+    use super::*;
+    #[test]
+    fn input_manifest_exact_signature_separate_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"audit:AuditId\",\"amount:UInt64\"]\n","a".repeat(64));
+        let p = parse_ordered_policy_input(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            p.inputs,
+            [
+                ("invoice".into(), "InvoiceId".into()),
+                ("audit".into(), "AuditId".into()),
+                ("amount".into(), "UInt64".into())
+            ]
+        );
+        assert!(parse_ordered_policy_checked(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_err());
+        for bad in [
+            base.replace("[database.input_plan]", "[database.plan]"),
+            base.replace("audit:AuditId", "invoice:AuditId"),
+            base.replace("amount:UInt64", "amount:Optional<UInt64>"),
+            base.replace("lookup:obtain_invoice", "insert:add_invoice"),
+            format!("{base}[database.plan]\nrole=\"other\""),
+        ] {
+            assert!(parse_ordered_policy_input(
+                bad.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            )
+            .is_err());
         }
     }
 }

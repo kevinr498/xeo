@@ -1,0 +1,34 @@
+import std.db
+type InvoiceId = distinct UUID
+type InvoiceVersion = distinct UInt64
+type AuditId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+    @version version: InvoiceVersion
+}
+@table("audit")
+model Audit {
+    @primary id: AuditId
+    message: String
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+lookup obtain_version(id:InvoiceId) {
+    SELECT version FROM Invoice WHERE id=:id
+}
+insert add_audit(id:AuditId,message:String) {
+    INSERT INTO Audit(id,message) VALUES(:id,:message)
+}
+update revise_invoice(id:InvoiceId,expected:InvoiceVersion,cents:UInt64) {
+    UPDATE Invoice SET cents=:cents WHERE id=:id AND version=:expected
+}
+fn main() {
+    transaction db version plan {
+        let expected=db.lookupRequired(obtain_version,InvoiceId("07070707-0707-0707-0707-070707070707"))
+        db.update(revise_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"),expected,UInt64(84))
+        let saved=db.lookupRequired(obtain_version,InvoiceId("07070707-0707-0707-0707-070707070707"))
+    }
+}

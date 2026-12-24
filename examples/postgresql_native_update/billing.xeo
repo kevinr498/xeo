@@ -1,0 +1,33 @@
+import std.db
+type InvoiceId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+    installments: UInt8
+    @unique number: UInt8
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+insert add_invoice(id:InvoiceId,cents:UInt64,installments:UInt8,number:UInt8) {
+    INSERT INTO Invoice(id,cents,installments,number) VALUES(:id,:cents,:installments,:number)
+}
+update revise_invoice(id:InvoiceId,cents:UInt64) {
+    UPDATE Invoice SET cents=:cents WHERE id=:id
+}
+update revise_number(id:InvoiceId,number:UInt8) {
+    UPDATE Invoice SET number=:number WHERE id=:id
+}
+
+fn double(cents:UInt64)->UInt64 {
+    return cents+cents
+}
+fn main() {
+    transaction db update plan {
+        let seed=db.lookupRequired(obtain_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"))
+        let total=double(seed)
+        db.update(revise_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"),total)
+        let saved=db.lookupRequired(obtain_invoice,InvoiceId("07070707-0707-0707-0707-070707070707"))
+    }
+}

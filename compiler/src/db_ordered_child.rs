@@ -23,6 +23,8 @@ pub enum Status {
     Missing = 12,
     CatalogRefused = 13,
     TenantMismatch = 14,
+    VersionConflictOrMissing = 15,
+    RuntimeConservationMismatch = 16,
 }
 impl Status {
     pub fn exit_code(self) -> Option<i32> {
@@ -38,6 +40,8 @@ impl Status {
             Self::Missing => 92,
             Self::CatalogRefused => 93,
             Self::TenantMismatch => 94,
+            Self::VersionConflictOrMissing => 95,
+            Self::RuntimeConservationMismatch => 96,
             Self::Ack => return None,
         })
     }
@@ -57,6 +61,10 @@ impl Status {
                 "tenant catalog refused before application work; rollback confirmed"
             }
             Self::TenantMismatch => "tenant authority mismatch; rollback confirmed",
+            Self::VersionConflictOrMissing => "version conflict or missing row; rollback confirmed",
+            Self::RuntimeConservationMismatch => {
+                "runtime conservation validation mismatch; rollback confirmed"
+            }
         }
     }
 }
@@ -66,10 +74,37 @@ pub enum Profile {
     Ordered,
     Tenant,
     Outbox,
+    Update,
+    Version,
+    Verified,
+    VerifiedPair,
+    VerifiedVersion,
+    VerifiedRow,
+    VerifiedConservation,
+    CheckedConservation,
+    Input,
 }
 impl Profile {
     pub fn for_app(app: &OrderedApplication) -> Self {
-        if app.is_outbox() {
+        if app.is_input() {
+            Self::Input
+        } else if app.is_checked_conservation() {
+            Self::CheckedConservation
+        } else if app.is_verified_conservation() {
+            Self::VerifiedConservation
+        } else if app.is_verified_row() {
+            Self::VerifiedRow
+        } else if app.is_verified_version() {
+            Self::VerifiedVersion
+        } else if app.is_verified_pair() {
+            Self::VerifiedPair
+        } else if app.is_verified() {
+            Self::Verified
+        } else if app.is_version() {
+            Self::Version
+        } else if app.is_update() {
+            Self::Update
+        } else if app.is_outbox() {
             Self::Outbox
         } else if app.is_tenant() {
             Self::Tenant
@@ -82,6 +117,15 @@ impl Profile {
             Self::Ordered => b"XEOQ0007",
             Self::Tenant => b"XEOQ0008",
             Self::Outbox => b"XEOQ0009",
+            Self::Update => b"XEOQ0010",
+            Self::Version => b"XEOQ0011",
+            Self::Verified => b"XEOQ0012",
+            Self::VerifiedPair => b"XEOQ0013",
+            Self::VerifiedVersion => b"XEOQ0014",
+            Self::VerifiedRow => b"XEOQ0015",
+            Self::VerifiedConservation => b"XEOQ0016",
+            Self::CheckedConservation => b"XEOQ0017",
+            Self::Input => b"XEOQ0018",
         }
     }
     fn response_magic(self) -> &'static [u8; 8] {
@@ -89,6 +133,15 @@ impl Profile {
             Self::Ordered => b"XEOR0007",
             Self::Tenant => b"XEOR0008",
             Self::Outbox => b"XEOR0009",
+            Self::Update => b"XEOR0010",
+            Self::Version => b"XEOR0011",
+            Self::Verified => b"XEOR0012",
+            Self::VerifiedPair => b"XEOR0013",
+            Self::VerifiedVersion => b"XEOR0014",
+            Self::VerifiedRow => b"XEOR0015",
+            Self::VerifiedConservation => b"XEOR0016",
+            Self::CheckedConservation => b"XEOR0017",
+            Self::Input => b"XEOR0018",
         }
     }
 }
@@ -269,8 +322,12 @@ _start:
             OrderedAction::Calculate {
                 function,
                 input,
+                second,
                 output,
             } => {
+                if let Some(slot) = second {
+                    writeln!(s, "  mov rsi,[rip+.Lslots+{}]", slot * 8).unwrap();
+                }
                 writeln!(
                     s,
                     "  mov rdi,[rip+.Lslots+{}]\n  call .Lfn{} ",
@@ -299,8 +356,23 @@ _start:
                     }
                 }
                 s.push_str("  call .Lexchange\n");
+                let runtime_mismatch = if app.checked_conservation().is_some_and(|spec| {
+                    spec.legs().iter().any(|leg| {
+                        [
+                            leg.old_balance_step(),
+                            leg.old_version_step(),
+                            leg.cas_step(),
+                            leg.readback_step(),
+                        ]
+                        .contains(&(index + 1))
+                    })
+                }) {
+                    "  cmp r13,16\n  je .Lterminal_failure\n"
+                } else {
+                    ""
+                };
                 if step.kind() == OrderedKind::Lookup {
-                    writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n{mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                    writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n{mismatch}{runtime_mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                     let slot = step.result_slot().unwrap();
                     let Scalar::Integer(i) = app.slots()[slot].scalar else {
                         unreachable!()
@@ -308,7 +380,12 @@ _start:
                     canonical(&mut s, i, "r14");
                     writeln!(s, "  mov [rip+.Lslots+{}],r14", slot * 8).unwrap();
                 } else {
-                    writeln!(s,"  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lack{a}\n  cmp r13,4\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n{mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                    let conflict = if app.is_version() && step.kind() == OrderedKind::Update {
+                        "  cmp r13,15\n  je .Lterminal_failure\n"
+                    } else {
+                        ""
+                    };
+                    writeln!(s,"  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lack{a}\n  cmp r13,4\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n{mismatch}{conflict}{runtime_mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                 }
             }
         }
@@ -330,7 +407,13 @@ _start:
   je .Lterminal_status
   cmp r13,6
   je .Lterminal_status
-  jmp .Lprotocol_fail
+"#,
+    );
+    if app.is_checked_conservation() {
+        s.push_str("  cmp r13,16\n  je .Lterminal_status\n");
+    }
+    s.push_str(
+        r#"  jmp .Lprotocol_fail
 .Lterminal_failure:
   call .Lclose_request
 .Lterminal_status:
@@ -347,6 +430,12 @@ _start:
     if app.is_tenant() {
         s.push_str("  cmp r13,13\n  je .Lcatalog_refused\n  cmp r13,14\n  je .Ltenant_mismatch\n");
     }
+    if app.is_version() {
+        s.push_str("  cmp r13,15\n  je .Lversion_conflict\n");
+    }
+    if app.is_checked_conservation() {
+        s.push_str("  cmp r13,16\n  je .Lruntime_conservation_mismatch\n");
+    }
     s.push_str(
         r#"  lea edi,[r13+82]
   jmp .Lexit
@@ -360,6 +449,20 @@ _start:
     );
     if app.is_tenant() {
         s.push_str(".Lcatalog_refused:\n  mov edi,93\n  jmp .Lexit\n.Ltenant_mismatch:\n  mov edi,94\n  jmp .Lexit\n");
+    }
+    if app.is_version() {
+        s.push_str(".Lversion_conflict:\n  mov edi,95\n  jmp .Lexit\n");
+    }
+    if app.is_checked_conservation() {
+        s.push_str(".Lruntime_conservation_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
+    }
+    if app.is_verified()
+        && app
+            .calculations()
+            .iter()
+            .any(|h| h.proof().is_some_and(|p| p.has_requires))
+    {
+        s.push_str(".Lcontract_fail:\n  mov edi,78\n  jmp .Lexit\n");
     }
     s.push_str(
         r#".Larithmetic_fail:

@@ -147,6 +147,7 @@ pub struct Model {
     pub fields: Vec<Field>,
     /// Present only in compiler-checked tenant-scoped schema units.
     pub tenant_key: Option<String>,
+    pub version_key: Option<String>,
     pub outbox: bool,
     pub delivery: bool,
 }
@@ -241,6 +242,7 @@ pub struct Update {
     parameters: Vec<QueryParameter>,
     assignments: Vec<(String, usize)>,
     predicate: (String, usize),
+    version_predicate: Option<(String, usize)>,
 }
 impl Update {
     pub fn name(&self) -> &str {
@@ -261,15 +263,26 @@ impl Update {
     pub fn predicate(&self) -> &(String, usize) {
         &self.predicate
     }
+    pub fn version_predicate(&self) -> Option<&(String, usize)> {
+        self.version_predicate.as_ref()
+    }
     pub fn sql(&self) -> String {
-        let sets = self
+        let mut sets = self
             .assignments
             .iter()
             .map(|(f, p)| format!("{} = ${p}", quote(f)))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut condition = String::new();
+        if let Some((field, parameter)) = &self.version_predicate {
+            let q = quote(field);
+            sets.push_str(&format!(
+                ", {q} = {q} OPERATOR(pg_catalog.+) 1::pg_catalog.numeric"
+            ));
+            condition = format!(" AND {q} OPERATOR(pg_catalog.=) ${parameter}");
+        }
         format!(
-            "UPDATE {} SET {sets} WHERE {} OPERATOR(pg_catalog.=) ${}",
+            "UPDATE {} SET {sets} WHERE {} OPERATOR(pg_catalog.=) ${}{condition}",
             qtable(&self.table),
             quote(&self.predicate.0),
             self.predicate.1
@@ -283,6 +296,7 @@ struct RawUpdate {
     model: String,
     assignments: Vec<(String, String)>,
     predicate: (String, String),
+    version_predicate: Option<(String, String)>,
     span: Span,
 }
 #[derive(Debug)]
@@ -378,6 +392,7 @@ struct RawQuery {
 #[derive(Debug)]
 struct RawField {
     tenant_key: bool,
+    version: bool,
     name: String,
     ty: String,
     nullable: bool,
@@ -1049,6 +1064,12 @@ impl Parser {
         }
         self.keyword("WHERE")?;
         let predicate = binding(self)?;
+        let version_predicate = if matches!(&self.current().kind,T::Ident(n) if n == "AND") {
+            self.keyword("AND")?;
+            Some(binding(self)?)
+        } else {
+            None
+        };
         self.expect(&T::RBrace, "'}'")?;
         Ok(RawUpdate {
             name,
@@ -1056,6 +1077,7 @@ impl Parser {
             model,
             assignments,
             predicate,
+            version_predicate,
             span,
         })
     }
@@ -1134,7 +1156,7 @@ impl Parser {
                 ));
             }
             match a.as_str() {
-                "primary" | "unique" | "index" | "tenantKey" => {}
+                "primary" | "unique" | "index" | "tenantKey" | "version" => {}
                 "references" => {
                     self.expect(&T::LParen, "'('")?;
                     let (target, _) = self.ident()?;
@@ -1163,6 +1185,7 @@ impl Parser {
         }
         Ok(RawField {
             tenant_key: annotations.contains("tenantKey"),
+            version: annotations.contains("version"),
             name,
             ty,
             nullable,
@@ -1266,6 +1289,7 @@ fn resolve(
         let mut fields = Vec::new();
         let mut pk = 0;
         let mut tenant_key = None;
+        let mut version_key = None;
         for f in &m.fields {
             if !physical_name(&f.name)
                 || matches!(
@@ -1297,6 +1321,23 @@ fn resolve(
                     f.span.clone(),
                 ));
             };
+            if f.version {
+                if tenant_scoped
+                    || outboxes > 0
+                    || version_key.is_some()
+                    || f.nullable
+                    || f.primary
+                    || f.unique
+                    || f.index
+                    || f.reference.is_some()
+                    || f.tenant_key
+                    || ty.nominal.is_none()
+                    || ty.scalar != Scalar::from_name("UInt64").unwrap()
+                {
+                    return Err(err("DB-021", "@version requires one ordinary nonnullable distinct UInt64 field without other annotations", f.span.clone()));
+                }
+                version_key = Some(f.name.clone());
+            }
             if f.tenant_key {
                 if !tenant_scoped
                     || tenant_key.is_some()
@@ -1411,6 +1452,7 @@ fn resolve(
             table: m.table.clone(),
             fields,
             tenant_key,
+            version_key,
         });
     }
     if let Some(nominal) = tenant_nominal.as_ref() {
@@ -1741,6 +1783,18 @@ fn resolve(
     }
     inserts.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let versioned = models.iter().any(|m| m.version_key.is_some());
+    if versioned
+        && (raw_updates.is_empty()
+            || inserts.iter().any(|p| {
+                models
+                    .iter()
+                    .any(|m| m.name == p.model && m.version_key.is_some())
+            })
+            || !queries.is_empty())
+    {
+        return Err(err("DB-021", "versioned schema requires CAS updates, forbids read-only queries and INSERT into versioned models", 0..0));
+    }
     let mut updates = Vec::new();
     for raw in raw_updates {
         let fail = |s: String| err("DB-021", s, raw.span.clone());
@@ -1805,14 +1859,31 @@ fn resolve(
                 used.insert(i);
                 Ok((name.clone(), i + 1))
             };
+        if versioned && model.version_key.is_none() {
+            return Err(fail(
+                "versioned schema supports only version-checked updates".into(),
+            ));
+        }
         let mut assignments = Vec::new();
         for a in &raw.assignments {
+            if model.version_key.as_ref() == Some(&a.0) {
+                return Err(fail("version field cannot be caller assigned".into()));
+            }
             if !fields.insert(&a.0) {
                 return Err(fail("duplicate UPDATE SET target".into()));
             }
             assignments.push(bind(a, false)?);
         }
         let predicate = bind(&raw.predicate, true)?;
+        let version_predicate =
+            match (&model.version_key, &raw.version_predicate) {
+                (Some(key), Some(v)) if key == &v.0 => Some(bind(v, false)?),
+                (None, None) => None,
+                _ => return Err(fail(
+                    "versioned UPDATE requires exact second predicate on declared version field"
+                        .into(),
+                )),
+            };
         if used.len() != parameters.len() {
             return Err(fail("every UPDATE parameter must be used".into()));
         }
@@ -1823,6 +1894,7 @@ fn resolve(
             parameters,
             assignments,
             predicate,
+            version_predicate,
         });
     }
     updates.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1877,6 +1949,9 @@ const DELIVERY_DDL:&str=concat!(
 impl Schema {
     pub fn tenant_nominal(&self) -> Option<&str> {
         self.tenant_nominal.as_deref()
+    }
+    pub fn has_versions(&self) -> bool {
+        self.models.iter().any(|m| m.version_key.is_some())
     }
     pub fn has_updates(&self) -> bool {
         !self.updates.is_empty()
@@ -1942,7 +2017,15 @@ impl Schema {
                 if let Some(check) = col.ty.scalar.constraint(&name) {
                     parts.push(format!(
                         "  CONSTRAINT {} CHECK ({check})",
-                        generated("ck", t, f)
+                        generated(
+                            if m.version_key.as_ref() == Some(&col.name) {
+                                "version"
+                            } else {
+                                "ck"
+                            },
+                            t,
+                            f
+                        )
                     ));
                 }
             }
@@ -2034,6 +2117,8 @@ impl Schema {
             }
             let tenant_metadata = if let Some(key) = &m.tenant_key {
                 format!(", \"tenant_scoped\": true, \"tenant_key\": \"{key}\"")
+            } else if let Some(key) = &m.version_key {
+                format!(", \"version_key\": \"{key}\"")
             } else if m.delivery {
                 ", \"outbox\": true, \"outbox_delivery\": true".into()
             } else if m.outbox {
@@ -2254,11 +2339,14 @@ impl Schema {
                     format!("{{\"name\":\"{}\",\"position\":{},\"type\":\"{}\",\"nominal\":{nominal},\"underlying\":\"{}\",\"postgres_type\":\"{}\",\"postgres_oid\":{},\"integer_bounds\":{bounds},\"nullable\":false}}",p.name,i+1,p.ty.name(),p.ty.scalar.logical_name(),p.ty.scalar.postgres_type(),p.ty.scalar.postgres_oid())
                 }).collect::<Vec<_>>().join(",");
                 let bindings=q.assignments().iter().map(|(f,p)|format!("{{\"field\":\"{f}\",\"parameter_position\":{p}}}")).collect::<Vec<_>>().join(",");
-                let (field,pos)=q.predicate();let sql=q.sql().replace('"',"\\\"");
-                format!("    {{\"name\":\"{}\",\"model\":\"{}\",\"table\":\"{}\",\"sql\":\"{sql}\",\"parameters\":[{params}],\"assignments\":[{bindings}],\"primary_predicate\":{{\"field\":\"{field}\",\"parameter_position\":{pos}}},\"expected_affected_rows\":1,\"requires_transaction\":true,\"read_write_transaction_required\":true,\"required_capability\":\"Update\",\"execution_supported\":false}}",q.name(),q.model(),q.table())
+                let (field,pos)=q.predicate();let version=q.version_predicate().map(|(f,p)|format!(r#", "version_predicate":{{"field":"{f}","parameter_position":{p}}},"version_increment":1,"zero_rows":"VersionConflictOrMissing""#)).unwrap_or_default();let sql=q.sql().replace('"',"\\\"");
+                format!("    {{\"name\":\"{}\",\"model\":\"{}\",\"table\":\"{}\",\"sql\":\"{sql}\",\"parameters\":[{params}],\"assignments\":[{bindings}],\"primary_predicate\":{{\"field\":\"{field}\",\"parameter_position\":{pos}}}{version},\"expected_affected_rows\":1,\"requires_transaction\":true,\"read_write_transaction_required\":true,\"required_capability\":\"Update\",\"execution_supported\":false}}",q.name(),q.model(),q.table())
             }).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
+        }
+        if self.has_versions() {
+            json = json.replacen("xeo-postgresql-schema-v9", "xeo-postgresql-schema-v10", 1);
         }
         json.push_str("\n}\n");
         json
@@ -2277,10 +2365,14 @@ struct RawInvocation {
 }
 pub struct CheckedHandler {
     function: crate::ir::Function,
+    proof: Option<crate::verifier::Proof>,
 }
 impl CheckedHandler {
     pub fn name(&self) -> &str {
         &self.function.name
+    }
+    pub fn proof(&self) -> Option<&crate::verifier::Proof> {
+        self.proof.as_ref()
     }
     pub(crate) fn function(&self) -> &crate::ir::Function {
         &self.function
@@ -2570,6 +2662,7 @@ fn check_handler(
     }
     Ok(CheckedHandler {
         function: f.clone(),
+        proof: None,
     })
 }
 
@@ -3010,6 +3103,7 @@ fn check_rollback_handler(
     }
     Ok(CheckedHandler {
         function: f.clone(),
+        proof: None,
     })
 }
 
@@ -3227,10 +3321,11 @@ pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
         .collect::<Result<Vec<_>>>()?;
     let calculation = check_calculation(
         &schema,
-        &q.projection()[0].ty,
+        std::slice::from_ref(&q.projection()[0].ty),
         &plan.parameters().last().unwrap().ty,
         calc,
         instances,
+        false,
     )?;
     Ok(MixedApplication {
         schema,
@@ -3241,10 +3336,11 @@ pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
 }
 fn check_calculation(
     schema: &Schema,
-    input: &LogicalType,
+    inputs: &[LogicalType],
     output: &LogicalType,
     f: crate::ast::Function,
     instances: Vec<crate::ast::GenericInstance>,
+    verified: bool,
 ) -> Result<CheckedHandler> {
     use crate::{
         ast, ir,
@@ -3267,7 +3363,7 @@ fn check_calculation(
             Type::Primitive(Primitive::Integer(i))
         })
     };
-    let input = convert(input)?;
+    let inputs = inputs.iter().map(convert).collect::<Result<Vec<_>>>()?;
     let output = convert(output)?;
     if !logical_name(&f.name)
         || schema.nominals.contains_key(&f.name)
@@ -3275,12 +3371,19 @@ fn check_calculation(
         || schema.lookups.iter().any(|q| q.name() == f.name)
         || schema.inserts.iter().any(|q| q.name() == f.name)
         || schema.enqueues.iter().any(|q| q.name() == f.name)
-        || f.args.len() != 1
-        || f.args[0].borrow.is_some()
+        || schema.updates.iter().any(|q| q.name() == f.name)
+        || f.args.len() != inputs.len()
+        || !(1..=if verified { 2 } else { 1 }).contains(&f.args.len())
+        || f.args.iter().any(|p| p.borrow.is_some())
         || !f.type_params.is_empty()
         || !f.throws.is_empty()
-        || f.requires.is_some()
-        || f.ensures.is_some()
+        || (verified
+            && (f.ensures.is_none()
+                || inputs
+                    .iter()
+                    .any(|p| !matches!(p, Type::Primitive(Primitive::Integer(_))))
+                || !matches!(output, Type::Primitive(Primitive::Integer(_)))))
+        || (!verified && (f.requires.is_some() || f.ensures.is_some()))
     {
         return Err(invalid());
     }
@@ -3331,17 +3434,17 @@ fn check_calculation(
     let program = crate::sema::lower(&crate::specialize::expand(ast)?)?;
     if program.stdout
         || program.listener.is_some()
-        || !program.proofs.is_empty()
+        || program.proofs.len() != usize::from(verified)
         || program.functions.len() != 2
         || program.main != 1
     {
         return Err(invalid());
     }
     let f = &program.functions[0];
-    if f.args != [input]
+    if f.args != inputs
         || f.result != output
         || !f.throws.is_empty()
-        || f.requires.is_some()
+        || (!verified && f.requires.is_some())
         || !f.arena_slots.is_empty()
     {
         return Err(invalid());
@@ -3380,8 +3483,23 @@ fn check_calculation(
     if !body(&f.body) {
         return Err(invalid());
     }
+    let proof = program.proofs.first().cloned();
+    if let Some(p) = &proof {
+        if p.function != f.name
+            || p.parameters.len() != f.args.len()
+            || p.parameters
+                .iter()
+                .zip(&f.args)
+                .any(|((_, ty), actual)| ty != actual)
+            || p.return_type != f.result
+            || p.has_requires != f.requires.is_some()
+        {
+            return Err(invalid());
+        }
+    }
     Ok(CheckedHandler {
         function: f.clone(),
+        proof,
     })
 }
 
@@ -3395,11 +3513,14 @@ pub enum OrderedKind {
     Lookup,
     Insert,
     Enqueue,
+    Update,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderedArgument {
     /// Host-only tenant authorization; no runtime child value.
     TenantAuthority,
+    /// Host-only external typed input; never received from native words.
+    Input(usize),
     Literal(WriteValue),
     Slot(usize),
 }
@@ -3433,12 +3554,21 @@ pub enum OrderedAction {
     Calculate {
         function: usize,
         input: usize,
+        second: Option<usize>,
         output: usize,
     },
 }
+mod row;
+pub use row::{CheckedConservationLeg, CheckedConservationSpec};
 pub struct OrderedApplication {
     tenant: bool,
     outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    row_evidence: Vec<row::Evidence>,
+    conservation: Option<row::ConservationEvidence>,
+    inputs: Vec<QueryParameter>,
     schema: Schema,
     steps: Vec<OrderedStep>,
     actions: Vec<OrderedAction>,
@@ -3446,11 +3576,134 @@ pub struct OrderedApplication {
     calculations: Vec<CheckedHandler>,
 }
 impl OrderedApplication {
+    pub fn is_input(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+    pub fn inputs(&self) -> &[QueryParameter] {
+        &self.inputs
+    }
     pub fn is_tenant(&self) -> bool {
         self.tenant
     }
     pub fn is_outbox(&self) -> bool {
         self.outbox
+    }
+    pub fn is_update(&self) -> bool {
+        self.update
+    }
+    pub fn is_version(&self) -> bool {
+        self.version
+    }
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+    pub fn checked_conservation(&self) -> Option<&CheckedConservationSpec> {
+        self.conservation.as_ref().and_then(|c| c.checked())
+    }
+    pub fn is_checked_conservation(&self) -> bool {
+        self.checked_conservation().is_some()
+    }
+    pub fn is_verified_conservation(&self) -> bool {
+        self.conservation.is_some()
+    }
+    pub fn is_verified_row(&self) -> bool {
+        !self.row_evidence.is_empty()
+    }
+    pub fn is_verified_version(&self) -> bool {
+        self.verified && self.version
+    }
+    pub fn is_verified_pair(&self) -> bool {
+        self.verified
+            && self
+                .calculations
+                .iter()
+                .any(|f| f.function().args.len() == 2)
+    }
+    /// Evidence from the same immutable typed-IR verification used for native
+    /// generation. Host binds this canonical byte sequence to exact source.
+    pub fn canonical_proofs(&self) -> Option<Vec<u8>> {
+        if !self.verified {
+            return None;
+        }
+        let mut text = String::from("xeo-db-calculation-proofs-v1\nmodel=checked-typed-ir\n");
+        use std::fmt::Write;
+        for handler in &self.calculations {
+            let p = handler.proof().expect("sealed verified calculation proof");
+            let param = p
+                .parameters
+                .iter()
+                .map(|(n, t)| format!("{n}:{t}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(a) = &p.affine {
+                let bounds = a
+                    .intervals
+                    .iter()
+                    .map(|(lo, hi)| format!("{lo}:{hi}:{}", hi - lo + 1))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                writeln!(
+                    text,
+                    "affine\t{}\t{}\t{}\t{}\t{}\t{}:{}\t{}",
+                    p.function,
+                    param,
+                    p.return_type,
+                    p.has_requires,
+                    bounds,
+                    a.result_range.0,
+                    a.result_range.1,
+                    p.expression_nodes
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    text,
+                    "finite\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    p.function,
+                    param,
+                    p.return_type,
+                    p.has_requires,
+                    p.valuations,
+                    p.admitted,
+                    p.excluded,
+                    p.requires_evaluated_nodes,
+                    p.expression_nodes,
+                    p.evaluated_nodes
+                )
+                .unwrap();
+            }
+        }
+        for row in &self.row_evidence {
+            text.push_str(&row.canonical());
+        }
+        if let Some(proof) = &self.conservation {
+            text.push_str(&proof.canonical());
+        }
+        Some(text.into_bytes())
+    }
+    /// A failed native requires gate can occur only between two DB phases,
+    /// after an actual calculation with a checked precondition.
+    pub fn phase_can_fail_precondition(&self, step: usize) -> bool {
+        if !self.verified {
+            return false;
+        }
+        let mut possible = false;
+        for action in &self.actions {
+            match *action {
+                OrderedAction::Database(i) => {
+                    if i + 1 == step {
+                        return possible;
+                    }
+                    possible = false;
+                }
+                OrderedAction::Calculate { function, .. } => {
+                    possible |= self.calculations[function]
+                        .proof()
+                        .is_some_and(|p| p.has_requires);
+                }
+            }
+        }
+        step == self.steps.len() + 1 && possible
     }
     pub fn schema(&self) -> &Schema {
         &self.schema
@@ -3479,13 +3732,38 @@ impl OrderedApplication {
             field(o, t.name().as_bytes());
             field(o, t.scalar.logical_name().as_bytes());
         }
-        let mut o = if self.outbox {
+        let mut o = if self.is_input() {
+            b"xeo-ordered-arguments-v12\0".to_vec()
+        } else if self.is_checked_conservation() {
+            b"xeo-ordered-arguments-v11\0".to_vec()
+        } else if self.is_verified_conservation() {
+            b"xeo-ordered-arguments-v10\0".to_vec()
+        } else if self.is_verified_row() {
+            b"xeo-ordered-arguments-v9\0".to_vec()
+        } else if self.is_verified_version() {
+            b"xeo-ordered-arguments-v8\0".to_vec()
+        } else if self.is_verified_pair() {
+            b"xeo-ordered-arguments-v7\0".to_vec()
+        } else if self.verified {
+            b"xeo-ordered-arguments-v6\0".to_vec()
+        } else if self.version {
+            b"xeo-ordered-arguments-v5\0".to_vec()
+        } else if self.update {
+            b"xeo-ordered-arguments-v4\0".to_vec()
+        } else if self.outbox {
             b"xeo-ordered-arguments-v3\0".to_vec()
         } else if self.tenant {
             b"xeo-ordered-arguments-v2\0".to_vec()
         } else {
             b"xeo-ordered-arguments-v1\0".to_vec()
         };
+        if self.is_input() {
+            number(&mut o, self.inputs.len());
+            for parameter in &self.inputs {
+                field(&mut o, parameter.name.as_bytes());
+                ty(&mut o, &parameter.ty);
+            }
+        }
         number(&mut o, self.slots.len());
         for t in &self.slots {
             ty(&mut o, t)
@@ -3500,6 +3778,7 @@ impl OrderedApplication {
                 OrderedKind::Lookup => 0,
                 OrderedKind::Insert => 1,
                 OrderedKind::Enqueue => 2,
+                OrderedKind::Update => 3,
             });
             field(&mut o, step.name.as_bytes());
             number(&mut o, step.result_slot.unwrap_or(u32::MAX as usize));
@@ -3508,6 +3787,10 @@ impl OrderedApplication {
                 ty(&mut o, &parameter.ty);
                 match arg {
                     OrderedArgument::TenantAuthority => o.push(5),
+                    OrderedArgument::Input(index) => {
+                        o.push(6);
+                        number(&mut o, *index);
+                    }
                     OrderedArgument::Slot(n) => {
                         o.push(4);
                         number(&mut o, *n)
@@ -3543,17 +3826,25 @@ impl OrderedApplication {
                 OrderedAction::Calculate {
                     function,
                     input,
+                    second,
                     output,
                 } => {
                     o.push(1);
                     number(&mut o, function);
                     number(&mut o, input);
+                    if self.is_verified_version() || self.is_verified_pair() {
+                        number(&mut o, second.unwrap_or(u32::MAX as usize));
+                    }
                     number(&mut o, output)
                 }
             }
         }
         o
     }
+}
+pub fn is_input_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}]if a=="transaction"&&b=="db"&&c=="input"&&d=="plan")))
 }
 pub fn is_ordered_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
@@ -3566,6 +3857,34 @@ pub fn is_tenant_ordered_application(source: &str) -> Result<bool> {
 pub fn is_outbox_ordered_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
     Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="outbox"&&d=="plan")))
+}
+pub fn is_update_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="update"&&d=="plan")))
+}
+pub fn is_version_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="version"&&d=="plan")))
+}
+pub fn is_verified_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="verified"&&d=="plan")))
+}
+pub fn is_verified_version_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(5).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..}]if a=="transaction"&&b=="db"&&c=="verified"&&d=="version"&&e=="plan")))
+}
+pub fn is_verified_row_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(5).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..}]if a=="transaction"&&b=="db"&&c=="verified"&&d=="row"&&e=="plan")))
+}
+pub fn is_verified_conservation_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(5).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..}]if a=="transaction"&&b=="db"&&c=="verified"&&d=="conservation"&&e=="plan")))
+}
+pub fn is_checked_conservation_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(6).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..},Token{kind:T::Ident(f),..}]if a=="transaction"&&b=="db"&&c=="verified"&&d=="conservation"&&e=="checked"&&f=="plan")))
 }
 fn ordered_literal(
     (name, v): (String, RawWriteValue),
@@ -3605,15 +3924,72 @@ fn ordered_literal(
     Ok(v)
 }
 pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
-    parse_ordered_profile(source, false, false)
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, false,
+    )
 }
 pub fn parse_tenant_ordered_application(source: &str) -> Result<OrderedApplication> {
-    parse_ordered_profile(source, true, false)
+    parse_ordered_profile(
+        source, true, false, false, false, false, false, false, false, false,
+    )
 }
 pub fn parse_outbox_ordered_application(source: &str) -> Result<OrderedApplication> {
-    parse_ordered_profile(source, false, true)
+    parse_ordered_profile(
+        source, false, true, false, false, false, false, false, false, false,
+    )
 }
-fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<OrderedApplication> {
+pub fn parse_update_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, false, false, false, false, false, false,
+    )
+}
+pub fn parse_version_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, true, false, false, false, false, false,
+    )
+}
+pub fn parse_verified_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, true, false, false, false, false,
+    )
+}
+pub fn parse_verified_version_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, true, true, false, false, false, false,
+    )
+}
+pub fn parse_verified_row_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, true, true, true, false, false, false,
+    )
+}
+pub fn parse_verified_conservation_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, true, true, true, true, false, false,
+    )
+}
+pub fn parse_checked_conservation_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, true, true, true, true, true, true, false,
+    )
+}
+pub fn parse_input_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, true,
+    )
+}
+fn parse_ordered_profile(
+    source: &str,
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+) -> Result<OrderedApplication> {
     let tokens = lex_bounded(source)?;
     let bad = |m: &str| err("DB-017", m, 0..0);
     if !schema_tokens(&tokens) {
@@ -3629,19 +4005,87 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
             "authorizedTenant is reserved for exact tenant plan bind positions",
         ));
     }
-    let mut st = tokens[..first].to_vec();
+    // Input declarations are a closed suffix of offline schema declarations,
+    // not part of schema generation or an arbitrary runtime global namespace.
+    let mut input_start = first;
+    if input_profile {
+        let mut depth = 0usize;
+        for i in 4..first {
+            match tokens[i].kind {
+                T::LBrace | T::LParen => depth += 1,
+                T::RBrace | T::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0
+                && matches!(&tokens[i].kind,T::Ident(n) if n=="input")
+                && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(T::Ident(_)))
+                && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(T::Colon))
+            {
+                input_start = i;
+                break;
+            }
+        }
+        if input_start == first {
+            return Err(bad(
+                "input profile requires explicit typed input declarations after schema",
+            ));
+        }
+    }
+    let mut st = tokens[..input_start].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
-    if schema.has_updates() || schema.has_outbox() != outbox || schema.is_tenant_scoped() != tenant
+    if schema.has_versions() != version
+        || schema.has_updates() != update
+        || schema.has_outbox() != outbox
+        || schema.is_tenant_scoped() != tenant
     {
         return Err(bad(
-            "schema requires matching explicit tenant, outbox or ordinary plan",
+            "schema requires matching explicit tenant, outbox, update or ordinary plan",
         ));
     }
     if !schema.queries.is_empty() {
         return Err(bad(
             "read-only query declarations forbidden in ordered mixed application",
         ));
+    }
+    let mut inputs = Vec::<QueryParameter>::new();
+    if input_profile {
+        let mut declarations = Parser {
+            tokens: tokens.clone(),
+            i: input_start,
+        };
+        let mut seen = BTreeSet::new();
+        while declarations.i < first {
+            declarations.keyword("input")?;
+            let name = declarations.ident()?.0;
+            if !logical_name(&name) || !seen.insert(name.clone()) || inputs.len() >= MAX_PARAMS {
+                return Err(bad(
+                    "invalid, duplicate, or excessive typed input declaration",
+                ));
+            }
+            declarations.expect(&T::Colon, "':'")?;
+            let name_type = declarations.ident()?.0;
+            let ty = if let Some(scalar) = Scalar::from_name(&name_type) {
+                LogicalType {
+                    nominal: None,
+                    scalar,
+                }
+            } else if let Some(scalar) = schema.nominals.get(&name_type) {
+                LogicalType {
+                    nominal: Some(name_type),
+                    scalar: scalar.clone(),
+                }
+            } else {
+                return Err(bad(
+                    "input must use an exact declared nonnullable scalar type",
+                ));
+            };
+            inputs.push(QueryParameter { name, ty });
+            declarations.eat(&T::Semi);
+        }
+        if declarations.i != first || inputs.is_empty() {
+            return Err(bad("invalid typed input declaration section"));
+        }
     }
     let resolve_integer = |n: &str| -> Result<LogicalType> {
         let ty = if let Some(scalar) = Scalar::from_name(n) {
@@ -3663,7 +4107,7 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
         Ok(ty)
     };
     let mut p = Parser { tokens, i: first };
-    let mut functions = Vec::<(CheckedHandler, LogicalType, LogicalType)>::new();
+    let mut functions = Vec::<(CheckedHandler, Vec<LogicalType>, LogicalType)>::new();
     while p.current().kind == T::Fn
         && !matches!(p.tokens.get(p.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
     {
@@ -3676,12 +4120,20 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
                 "authorizedTenant cannot occur in a calculation declaration or body",
             ));
         }
-        if f.args.len() != 1 || functions.iter().any(|(h, _, _)| h.name() == f.name) {
-            return Err(bad("unique calculation with one parameter required"));
+        if !(1..=if verified { 2 } else { 1 }).contains(&f.args.len())
+            || functions.iter().any(|(h, _, _)| h.name() == f.name)
+        {
+            return Err(bad(
+                "unique calculation with supported parameter arity required",
+            ));
         }
-        let input = resolve_integer(&f.args[0].ty.name)?;
+        let input = f
+            .args
+            .iter()
+            .map(|p| resolve_integer(&p.ty.name))
+            .collect::<Result<Vec<_>>>()?;
         let output = resolve_integer(&f.result.name)?;
-        let calculation = check_calculation(&schema, &input, &output, f, instances)?;
+        let calculation = check_calculation(&schema, &input, &output, f, instances, verified)?;
         functions.push((calculation, input, output));
         p.i = end;
         p.eat(&T::Semi);
@@ -3693,10 +4145,28 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
     p.expect(&T::LBrace, "'{'")?;
     p.keyword("transaction")?;
     p.keyword("db")?;
-    if tenant {
+    if input_profile {
+        p.keyword("input")?;
+    } else if tenant {
         p.keyword("tenant")?;
     } else if outbox {
         p.keyword("outbox")?;
+    } else if verified {
+        p.keyword("verified")?;
+        if conservation {
+            p.keyword("conservation")?;
+            if checked {
+                p.keyword("checked")?;
+            }
+        } else if strict_row {
+            p.keyword("row")?;
+        } else if version {
+            p.keyword("version")?;
+        }
+    } else if version {
+        p.keyword("version")?;
+    } else if update {
+        p.keyword("update")?;
     }
     p.keyword("plan")?;
     p.expect(&T::LBrace, "'{'")?;
@@ -3705,10 +4175,12 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
     let mut slots = Vec::<LogicalType>::new();
     let mut names = BTreeMap::<String, usize>::new();
     let mut used = BTreeSet::new();
+    let mut used_inputs = BTreeSet::new();
     let mut total = 0usize;
     let mut found_lookup = false;
     let mut found_insert = false;
     let mut found_enqueue = false;
+    let mut found_update = false;
     while !p.eat(&T::RBrace) {
         if found_enqueue {
             return Err(bad("enqueue must be the exact final outbox action"));
@@ -3718,7 +4190,11 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
         }
         let binding = if p.eat(&T::Let) {
             let n = p.ident()?.0;
-            if !logical_name(&n) || names.contains_key(&n) || (tenant && n == "authorizedTenant") {
+            if !logical_name(&n)
+                || names.contains_key(&n)
+                || (tenant && n == "authorizedTenant")
+                || (input_profile && n == "input")
+            {
                 return Err(bad("unique immutable slot name required"));
             }
             p.expect(&T::Eq, "'='")?;
@@ -3768,6 +4244,11 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
                             q.tenant_parameter(),
                         )
                     }
+                    ("update",None) if update=>{
+                        let q=schema.updates.iter().find(|q|q.name()==name).ok_or_else(||bad("unknown sealed UPDATE plan"))?;
+                        found_update=true;
+                        (OrderedKind::Update,q.parameters().to_vec(),None,None)
+                    }
                     ("enqueue",None) if outbox=>{
                         let q=schema.enqueues.iter().find(|q|q.name()==name).ok_or_else(||bad("unknown sealed enqueue plan"))?;
                         found_enqueue=true;
@@ -3795,7 +4276,23 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
                     if tenant && marker(p.current()) {
                         return Err(bad("authorizedTenant only allowed at compiler-recorded tenant bind position"));
                     }
-                    if matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::LParen)) {
+                    if input_profile
+                        && matches!(&p.current().kind,T::Ident(n) if n=="input")
+                        && matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::Dot))
+                    {
+                        p.keyword("input")?;
+                        p.expect(&T::Dot, "'.'")?;
+                        let name = p.ident()?.0;
+                        let i = inputs
+                            .iter()
+                            .position(|p| p.name == name)
+                            .ok_or_else(|| bad("unknown typed input name"))?;
+                        if inputs[i].ty != param.ty {
+                            return Err(bad("input exact logical parameter type mismatch"));
+                        }
+                        used_inputs.insert(i);
+                        arguments.push(OrderedArgument::Input(i));
+                    } else if matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::LParen)) {
                         arguments.push(OrderedArgument::Literal(ordered_literal(
                             p.mixed_value()?,
                             &param.ty,
@@ -3840,19 +4337,37 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
                 .ok_or_else(|| bad("unknown sealed calculation"))?;
             p.expect(&T::LParen, "'('")?;
             let name = p.ident()?.0;
+            let second_name = if functions[index].1.len() == 2 {
+                p.expect(&T::Comma, "','")?;
+                Some(p.ident()?.0)
+            } else {
+                None
+            };
             p.expect(&T::RParen, "')'")?;
             let input = *names
                 .get(&name)
                 .ok_or_else(|| bad("undefined calculation input slot"))?;
-            if slots[input] != functions[index].1 {
+            if slots[input] != functions[index].1[0] {
                 return Err(bad("calculation exact input nominal type mismatch"));
             }
+            let second = if let Some(name) = second_name {
+                let slot = *names
+                    .get(&name)
+                    .ok_or_else(|| bad("undefined second calculation input slot"))?;
+                if slots[slot] != functions[index].1[1] {
+                    return Err(bad("second calculation exact input type mismatch"));
+                }
+                Some(slot)
+            } else {
+                None
+            };
             let output = slots.len();
             slots.push(functions[index].2.clone());
             names.insert(binding, output);
             actions.push(OrderedAction::Calculate {
                 function: index,
                 input,
+                second,
                 output,
             });
             used.insert(index);
@@ -3861,26 +4376,77 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
     }
     p.expect(&T::RBrace, "'}'")?;
     p.expect(&T::Eof, "end of source")?;
-    if steps.len() < 2
-        || !found_insert
-        || if outbox {
-            !found_enqueue
-        } else {
-            !found_lookup || found_enqueue
-        }
-    {
-        return Err(bad(if outbox {
+    let valid = if update {
+        found_update && (found_lookup || found_insert) && !found_enqueue
+    } else if outbox {
+        found_insert && found_enqueue && !found_update
+    } else {
+        found_lookup && found_insert && !found_enqueue && !found_update
+    };
+    if steps.len() < 2 || !valid {
+        return Err(bad(if update {
+            "update plan requires UPDATE and another Lookup/INSERT"
+        } else if outbox {
             "outbox plan requires business INSERT and exactly one final enqueue"
         } else {
             "ordered plan requires both lookup and INSERT"
         }));
     }
+    if input_profile && used_inputs.len() != inputs.len() {
+        return Err(bad(
+            "every typed input must be used in an approved bind position",
+        ));
+    }
+    if verified && functions.is_empty() {
+        return Err(bad(
+            "verified plan requires at least one proved calculation",
+        ));
+    }
     if used.len() != functions.len() {
         return Err(bad("unused calculation declaration"));
     }
+    if verified && version {
+        let calculated = actions
+            .iter()
+            .filter_map(|a| match a {
+                OrderedAction::Calculate { output, .. } => Some(*output),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let uses_verified_set=steps.iter().filter(|s|s.kind()==OrderedKind::Update).any(|s|{
+            let p=schema.updates.iter().find(|p|p.name()==s.name()).expect("checked UPDATE");
+            p.assignments().iter().any(|(_,position)|matches!(s.arguments().get(position-1),Some(OrderedArgument::Slot(slot)) if calculated.contains(slot)))
+        });
+        if !uses_verified_set {
+            return Err(bad("verified version plan requires a verified calculation output slot consumed by a CAS SET binding"));
+        }
+    }
+    let row_evidence = if strict_row {
+        row::check(&schema, &steps, &actions, &slots, &functions)?
+    } else {
+        Vec::new()
+    };
+    let conservation_evidence = if conservation {
+        Some(row::conservation(
+            &schema,
+            &steps,
+            &actions,
+            &functions,
+            &row_evidence,
+            checked,
+        )?)
+    } else {
+        None
+    };
     Ok(OrderedApplication {
         tenant,
         outbox,
+        update,
+        version,
+        verified,
+        row_evidence,
+        conservation: conservation_evidence,
+        inputs,
         schema,
         steps,
         actions,

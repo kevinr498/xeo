@@ -1,6 +1,6 @@
 # Roadmap and feature status
 
-## Current status (0.47 experimental bootstrap)
+## Current status (0.58 experimental bootstrap)
 
 This table records the implemented Rust source subset as described in [bootstrap.md](bootstrap.md) (0.1) and [numeric-nominal.md](numeric-nominal.md) (0.2) and [structs.md](structs.md) (0.3) and [enums-match.md](enums-match.md) (0.4) and [optional-result.md](optional-result.md) (0.5) and [generic-functions.md](generic-functions.md) (0.6) and [generic-aggregates.md](generic-aggregates.md) (0.7) and [stack-borrows.md](stack-borrows.md) (0.8) and [affine-values.md](affine-values.md) (0.9) and [native-arena.md](native-arena.md) (0.10) and [typed-exceptions.md](typed-exceptions.md) (0.11) and [finally.md](finally.md) (0.12) and [exceptional-cleanup.md](exceptional-cleanup.md) (0.13) and [capability-manifest.md](capability-manifest.md) (0.14) and [loopback-listener.md](loopback-listener.md) (0.15) and [http-loopback.md](http-loopback.md) (0.16) and [embedded-html.md](embedded-html.md) (0.17) and [sequential-html.md](sequential-html.md) (0.18) and [embedded-site.md](embedded-site.md) (0.19) and [finite-postconditions.md](finite-postconditions.md) (0.20) and [finite-preconditions.md](finite-preconditions.md) (0.21) and [postgresql-schema.md](postgresql-schema.md) (0.22) and [postgresql-queries.md](postgresql-queries.md) (0.23) and [postgresql-runtime.md](postgresql-runtime.md) (0.24 host-only runtime) and [postgresql-native-assertion.md](postgresql-native-assertion.md) (0.25 brokered native DB assertion) and [postgresql-native-handler.md](postgresql-native-handler.md) (0.26 native Optional handler) and [postgresql-write-pair.md](postgresql-write-pair.md) (0.27 atomic trusted-host write pair) and [postgresql-native-transaction.md](postgresql-native-transaction.md) (0.28 explicit native transaction) and [postgresql-rollback-handler.md](postgresql-rollback-handler.md) (0.29 typed rollback catch) and [postgresql-owned-transaction.md](postgresql-owned-transaction.md) (0.30 host owned rollback-only), versus long-term scope. The compiler increments passed actual native numeric, finite aggregate, enum/match, built-in generic tagged values and integrity-trap tests; independent release acceptance and exact measurements are recorded separately. **Targeted** is not implemented or tested. **Implemented** indicates actual feature logic. **Tested** requires reproducible successful and negative test evidence; **formally verified** requires exact proof report meeting assumptions; **experimental** is usable subset without production assurance. Planned features remain explicit. Unsupported constructs must fail at compiler diagnostics and unsupported security targets must fail before application code.
 
@@ -70,6 +70,14 @@ This table records the implemented Rust source subset as described in [bootstrap
 
 0.47 adds closed ordinary primary-key UPDATE declarations and separately authorized owned host scopes requiring exact approved UPDATE column grants. Actual read-your-write, prior insertion rollback on missing key, unique collision rollback and serializable conflict verified; native/tenant/outbox UPDATE and optimistic version remain planned. See [UPDATE](postgresql-update.md).
 
+0.48 compiles distinct native ordered UPDATE profiles through v10 typed broker, actual native lookup/checked integer computation into UPDATE/lookup and real one-row/rollback/serialization failures. Prior v7/v8/v9 artifact encodings remain unchanged. See [native UPDATE](postgresql-native-update.md).
+
+0.49 adds explicit versioned ordinary update metadata with exact PK+expected version compare, compiler-generated checked increment, live persisted marker and typed stale-or-missing rollback. Real CAS, maximum-value overflow, unmarked denial and serializable conflict tested; native CAS remains planned. See [version](postgresql-version.md).
+
+0.50 native distinct version profile uses exact typed nominal expected-version slot and sealed CAS update through v11 broker; real stale/missing status95, maximum CHECK, child loss and serializable conflict passed. Prior profile artifact bytes retained. See [native CAS](postgresql-native-version.md).
+
+0.51 expands mandatory verification to symbolic exact affine ranges for narrow pure wide primitive-integer functions, exact nonempty admitted intervals and checked intermediates with source-bound v3 evidence, real 64-bit native boundary tests, and byte-identical legacy finite-only artifacts. No SMT or live DB/native backend formal proof. See [affine verification](affine-contracts.md).
+
 ## Major phases
 
 1. **Language foundations** — stabilize grammar and semantics, threat model/TCB, type/ownership/capability/exception/verification designs, Rust workspace, native backend, actual hello binary, positive/negative tests, reproducibility and actual size. Prefer a compact independent bootstrap over unnecessary complexity, then evaluate Cranelift/LLVM/LLD.
@@ -109,3 +117,17 @@ This table records the implemented Rust source subset as described in [bootstrap
 Every increment supplies runnable examples, automated positive/negative tests, documented supported features, reproducible build instructions and incremental commit history; if tests unavailable, say exactly what was not verified. Do not introduce fake checks, silently accept syntax, hide target limitations, report unverifiable properties as proven, or disable security for speed. Benchmarks and technical tests do not substitute for independent production security review. Full scope is multi-stage engineering, not a claim of completed language based on a prototype.
 
 The 0.14 stdout-only manifest grants an explicit ceiling; source import is also required, and native policy is exit-only or fd1 write/exit. Broader networking, filesystem, package/dependency capabilities remain planned.
+
+0.52 connects the checked calculation proof to a dedicated native ordered PostgreSQL plan with exact source-and-proof digests, mandatory callee precondition gates, and rollback before confirmed precondition error. The database engine and concurrent invariants are outside that mathematical proof. See [verified native plans](postgresql-native-verified.md).
+
+0.53 extends explicit verified plans to two independent typed input slots with exact affine admitted domains; preserves single-input v12 behavior and separates pair wire/argument encoding. See [verified pairs](postgresql-native-verified-pair.md).
+
+0.54 composes checked calculation proof and native optimistic CAS with direct verified output-to-SET dataflow, distinct protocol and exact ordinary scoped role and live marker. No proof of lookup/CAS row identity or global DB invariants. See [verified CAS](postgresql-native-verified-version.md).
+
+0.55 adds strict same-row provenance through static exact canonical PK observations and actual verified calculation-to-CAS lineage; every calculation output contributes via the checked return ancestry to an actual CAS SET. See [strict verified row](postgresql-native-verified-row.md). No mathematical dependence or global DB proof claim.
+
+0.56 proves conservation of two modeled balances on exact independent admitted domains by composing the checked affine return forms, and binds each result to its actual distinct-row CAS. Existing actual serializable transaction enforcement is a separate boundary. See [verified conservation](postgresql-native-verified-conservation.md).
+
+0.57 independently cross-checks the actual native CAS bindings and actual final balance readbacks against the proved mathematical transfer before commit. See [runtime-checked conservation](postgresql-native-verified-conservation-checked.md).
+
+0.58 adds reusable ordinary native database plans with exact source/manifest typed runtime input declarations, protected input snapshots and trusted host-only parameter data. See [typed input](postgresql-native-input.md).

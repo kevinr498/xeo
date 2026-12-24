@@ -391,7 +391,12 @@ pub(super) fn verify_table(
                 _=>None
             };
             if let Some(check) = check {
-                constraints.insert(format!("__xeo_ck_{t}_{f}"), ("c".into(), check));
+                let kind = if m.version_key.as_ref() == Some(&col.name) {
+                    "version"
+                } else {
+                    "ck"
+                };
+                constraints.insert(format!("__xeo_{kind}_{t}_{f}"), ("c".into(), check));
             }
         }
     }

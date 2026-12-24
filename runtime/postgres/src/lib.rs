@@ -270,6 +270,7 @@ pub enum MixedFailure {
     InsertStatement(WriteReason),
     UpdateBinding(Error),
     UpdateStatement(WriteReason),
+    VersionConflictOrMissing,
     SerializationFailure,
     TenantMismatch,
     OutOfOrder,
@@ -527,6 +528,9 @@ impl ApprovedUpdatePlan {
                     for (field, _) in p.assignments() {
                         columns.insert((p.table().to_owned(), field.clone()));
                     }
+                    if let Some((field, _)) = p.version_predicate() {
+                        columns.insert((p.table().to_owned(), field.clone()));
+                    }
                     PlanStep::Update(p.clone())
                 }
                 StepSpec::Enqueue(_) => return Err(PlanApprovalError::Configuration),
@@ -544,6 +548,9 @@ impl ApprovedUpdatePlan {
             steps,
             update_columns: columns,
         })
+    }
+    pub fn is_versioned(&self) -> bool {
+        self.schema.has_versions()
     }
     pub fn len(&self) -> usize {
         self.steps.len()

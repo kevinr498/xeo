@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.47
+# Xeo language specification — draft 0.58
 
 **Secure by design. Correct by construction.**
 
@@ -55,6 +55,10 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.45 separate outbox typed claim/acknowledgement](postgresql-outbox-delivery.md)
 - [Implemented 0.46 native sealed transactional outbox](postgresql-native-outbox.md)
 - [Implemented 0.47 sealed typed PostgreSQL UPDATE](postgresql-update.md)
+- [Implemented 0.48 native typed UPDATE plan](postgresql-native-update.md)
+- [Implemented 0.49 sealed optimistic version UPDATE](postgresql-version.md)
+- [Implemented 0.50 native optimistic CAS](postgresql-native-version.md)
+- [Implemented 0.51 symbolic checked affine integer contracts](affine-contracts.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)
@@ -81,3 +85,17 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 3. Ownership, deterministic cleanup, checked arithmetic, typed exceptions and proof obligations are language properties, not opt-in framework conventions.
 4. Native, modular standard library, no separately installed general-purpose runtime for supported native binaries; existing audited protocol and crypto implementations are legitimate implementation components.
 5. Truthful diagnostics, independent validation, reproducible artifact manifests, no unvalidated throughput or safety guarantees.
+
+- [Implemented 0.52 native verified database calculation plans](postgresql-native-verified.md)
+
+- [Implemented 0.53 two-input native verified calculation plans](postgresql-native-verified-pair.md)
+
+- [Implemented 0.54 native verified version CAS](postgresql-native-verified-version.md)
+
+- [Implemented 0.55 strict native verified row provenance](postgresql-native-verified-row.md)
+
+- [Implemented 0.56 bounded two-row verified conservation](postgresql-native-verified-conservation.md)
+
+- [Implemented 0.57 runtime-checked native conservation](postgresql-native-verified-conservation-checked.md)
+
+- [Implemented 0.58 native typed external input bindings](postgresql-native-input.md)

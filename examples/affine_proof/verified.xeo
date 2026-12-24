@@ -1,0 +1,17 @@
+import std.io
+fn double(x: UInt64) -> UInt64
+    requires x <= 9223372036854775807
+    ensures result == x + x
+{
+    return x + x
+}
+fn difference(a: Int32, b: Int32) -> Int32
+    requires a >= -100000 && a <= 100000 && b >= -100000 && b <= 100000
+    ensures result == a - b && result >= -200000 && result <= 200000
+{
+    return a - b
+}
+fn main() {
+    io.println(double(UInt64(9223372036854775807)))
+    io.println(difference(Int32(-100000), Int32(100000)))
+}

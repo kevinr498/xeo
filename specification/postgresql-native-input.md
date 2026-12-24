@@ -1,0 +1,21 @@
+# Native typed external input (0.58 experimental)
+
+A new explicit ordinary non-tenant `transaction db input plan` allows a single checked source to execute with different validated per-invocation values. This bounded profile supports approved ordered Lookup and INSERT, at least one of each, without raw SQL, dynamic identifiers, ambient authority, UPDATE/versioned mutation, tenant, outbox or verified calculation/conservation profiles.
+
+Source declares 1–16 distinct nonnullable scalar inputs after schema/statement declarations and before the native functions and main. Each declaration must be used and have an exact statically declared UUID, String, Bool or integer logical type, including supported nominal identities. A reserved `input.name` operand is accepted only at a matching sealed SQL parameter position. No input becomes a SQL statement, alters structural names, creates a dynamic query or is an untrusted execution string. Native calculations can continue to use typed actual integer lookup results; direct external values remain broker-host-only in this slice.
+
+The protected exact manifest `[database.input_plan]` authorizes the same restricted role, database, endpoint, CA fingerprint and exact ordered approved statement steps, as well as the ordered exact input signature. The dedicated v18 protocol and v12 canonical arguments bind the source, schema, signatures and host-only input operand positions. The structural plan digest does not hash raw runtime input values, lengths, or secret input content. Native child words in host-only input positions must be zero. The trusted broker injects the immutable exact `TypedValue` at the authorized parameter positions; the PostgreSQL parameter interface transmits these values separately from executable SQL instructions. No raw runtime values are persisted in build artifacts or intentionally logged.
+
+The user explicitly supplies a protected file:
+
+```sh
+xeo db run SOURCE.xeo --ca FILE --secret-file FILE --inputs FILE
+```
+
+The initial experimental input frame is exact length-delimited bytes, not a dynamic record or SQL string. The header is `xeo-db-inputs-v1` followed by LF. Each declared input in canonical declaration order encodes its exact name, TAB, canonical decimal byte length, LF, that number of value bytes, and LF. The file is bounded to 16 KiB, regular, owner-private, single-link and stable; symlinks and unauthorized modes are rejected. String is bounded to 4096 UTF-8 bytes, may be empty or contain newline/tab data, and must not contain NUL. Integers have canonical checked decimal representation and exact declared width; UUID must be canonical lowercase, Bool exact true/false. No extra, duplicate, missing or unknown fields or trailing bytes. Input validation before credentials, DB, stage or native child rejects malformed data with redacted diagnostics. A caller cannot declare their own logical types by modifying the data file.
+
+See [complete tracked example](../examples/postgresql_native_input/billing.xeo): insert invoice with typed input values, read back its amount in the same native transaction and insert an audit with that actual readback. Both statements and the lookup execute under the approved transaction and role. Duplicate or other failed mutation rolls back prior successful steps; no hidden retry. Incorrect/unknown transaction outcomes remain distinct.
+
+This is a narrow native per-invocation data binding capability, not general user authentication, password/secret semantics for ordinary input, dynamic application SQL, external effects, verified-input provenance or a complete production ORM. Host process and server configuration/administration remain within documented trust boundaries.
+
+File protection checks require stable trusted parent filesystem context, with no group/other permissions (0600 is recommended rather than the only accepted owner-only mode). Raw input buffering is best-effort wiped; typed copies and PostgreSQL/server memory and logging are outside a guaranteed zeroization boundary. Inputs are ordinary validated data, not automatic secret types. An integer subsequently observed through an approved lookup may enter the native child as checked typed data; the original raw external file does not.

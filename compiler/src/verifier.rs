@@ -8,6 +8,9 @@ use crate::{
     types::{Integer, Primitive, Type},
 };
 
+mod affine;
+pub use affine::AffineEvidence;
+
 pub const MAX_OBLIGATIONS: usize = 32;
 pub const MAX_MODEL_NODES: usize = 16_777_216;
 #[derive(Debug, Clone)]
@@ -22,6 +25,7 @@ pub struct Proof {
     pub requires_evaluated_nodes: usize,
     pub expression_nodes: usize,
     pub evaluated_nodes: usize,
+    pub affine: Option<AffineEvidence>,
 }
 #[derive(Default)]
 pub struct Budget {
@@ -55,15 +59,22 @@ fn unsupported(f: &ast::Function, msg: &str) -> Diagnostic {
     Diagnostic::new("VERIFY-001", format!("{}: {msg}", f.name), f.span.clone())
 }
 pub fn validate_signature(f: &ast::Function, args: &[Type], ret: &Type) -> Result<()> {
+    let finite_signature = args.iter().all(finite) && finite(ret);
+    let affine_signature = !args.is_empty()
+        && args.iter().all(|t| t.integer().is_some())
+        && ret.integer().is_some()
+        && args
+            .iter()
+            .all(|t| matches!(t, Type::Primitive(Primitive::Integer(_))))
+        && matches!(ret, Type::Primitive(Primitive::Integer(_)));
     if f.args.len() > 2
-        || args.iter().any(|t| !finite(t))
-        || !finite(ret)
+        || !(finite_signature || affine_signature)
         || f.args.iter().any(|p| p.name == "result")
         || !f.type_params.is_empty()
         || !f.throws.is_empty()
         || f.name == "main"
     {
-        return Err(unsupported(f,"finite ensures requires 0..2 by-value Bool/Int8/UInt8 parameters and a result in those types, non-generic, non-throwing, and no parameter named result"));
+        return Err(unsupported(f,"ensures requires finite Bool/8-bit signature or 1..2 primitive integer parameters and primitive integer result for affine proof, non-generic, non-throwing, and no parameter named result"));
     }
     Ok(())
 }
@@ -203,6 +214,9 @@ pub fn verify(
     budget: &mut Budget,
 ) -> Result<Proof> {
     validate_signature(f, args, ret)?;
+    if !(args.iter().all(finite) && finite(ret)) {
+        return affine::verify(f, args, ret, body, pre, post, budget);
+    }
     let mut locals = args.to_vec();
     locals.push(ret.clone());
     let pre_nodes = pre
@@ -336,5 +350,6 @@ pub fn verify(
         requires_evaluated_nodes: pre_steps,
         expression_nodes: n,
         evaluated_nodes: steps,
+        affine: None,
     })
 }

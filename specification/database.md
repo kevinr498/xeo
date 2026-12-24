@@ -274,3 +274,23 @@ Test actual PostgreSQL version matrix in isolated test DB; migration drift/locki
 **0.46 status:** [Native sealed outbox producer](postgresql-native-outbox.md) uses explicit ordinary transaction outbox plan, distinct v9 manifest/IPC, exact typed final enqueue after native business read/INSERT/checked integer work. Real duplicate and native child loss after both writes prior to commit rolled back; opted-in v8 ledger stays untouched. No external sends, native dispatcher, tenant outbox or dynamic event payload claim.
 
 **0.47 status:** [Compiler-sealed ordinary primary-key UPDATE](postgresql-update.md) binds exact non-PK SET values and PK identity through a separate restricted host role with exact approved effective column grants. Actual one-row update, read-own-write, zero-row/unique/SQLSTATE40001 rollback-only verified, no automatic retry. Native, tenant and outbox-aware UPDATE or general optimistic concurrency remain planned.
+
+**0.48 status:** [Native sealed UPDATE](postgresql-native-update.md) integrates exact primary-key UPDATE and checked native business dataflow through separate v10 broker and actual narrow column authorization. Native read-own-write, zero/unique failure, late trap/child loss and real 40001 rollback verified. No native optimistic version, tenant/outbox UPDATE or arbitrary expressions yet.
+
+**0.49 status:** [Sealed optimistic version UPDATE](postgresql-version.md) requires exact typed PK+expected version, compiler-generated checked increment and persisted live marker; actual stale/missing conflict rollback, width overflow, narrow grants and SSI verified. No global monotonicity proof against privileged external writers, native/tenant/outbox CAS or auto-retry yet.
+
+**0.50 status:** [Native version CAS](postgresql-native-version.md) binds exact expected-version nominal slots to compiler-generated checked increments through separate v11 approval and actual marker/role/catalog gate. Actual native stale/missing rollback, maximum overflow, child loss and serializable conflict verified; no implicit retry, versioned-model INSERT or generalized database proof.
+
+See [0.52 verified native calculation plans](postgresql-native-verified.md) for the dedicated bounded transaction profile with sealed calculation proof evidence.
+
+See [0.53 verified pair plans](postgresql-native-verified-pair.md) for two-operand checked native calculations with distinct protocol encoding.
+
+See [0.54 native verified version CAS](postgresql-native-verified-version.md) for composition of sealed pure arithmetic proof and optimistic version updates.
+
+See [0.55 strict native verified row provenance](postgresql-native-verified-row.md) for exact same-row version and calculation lineage.
+
+See [0.56 verified conservation](postgresql-native-verified-conservation.md) for the narrow two-row mathematical transfer model and actual transactional enforcement.
+
+See [0.57 runtime-checked verified conservation](postgresql-native-verified-conservation-checked.md) for independent pre-bind and post-mutation readback checks.
+
+See [0.58 native typed external input](postgresql-native-input.md) for parameter-only binding of independently supplied runtime values.

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db verify-plan SOURCE.xeo  (offline checked calculation evidence)\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE for input plan]  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -21,7 +21,105 @@ pub fn entry(compiler: bool) -> i32 {
 mod broker;
 #[path = "migration.rs"]
 mod migration;
+/// Canonical source-bound proof evidence used identically by offline review
+/// and the trusted broker. Neither accepts an editable evidence file.
+fn verified_plan_evidence(
+    app: &xeo_compiler::db::OrderedApplication,
+    source_sha: &str,
+) -> Result<Vec<u8>, String> {
+    if source_sha.len() != 64
+        || !source_sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err("error[DB-017]: invalid source digest".into());
+    }
+    let proof = app
+        .canonical_proofs()
+        .ok_or("error[DB-017]: missing verified plan proof")?;
+    let header = b"xeo-db-calculation-proofs-v1\n";
+    let rest = proof
+        .strip_prefix(header)
+        .ok_or("error[DB-017]: invalid sealed proof format")?;
+    let mut evidence = header.to_vec();
+    evidence.extend_from_slice(format!("source.sha256={source_sha}\n").as_bytes());
+    evidence.extend_from_slice(rest);
+    Ok(evidence)
+}
+fn digest_bytes(bytes: &[u8]) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "error[DB-017]: cannot hash evidence")?;
+    child
+        .stdin
+        .take()
+        .ok_or("error[DB-017]: missing digest pipe")?
+        .write_all(bytes)
+        .map_err(|_| "error[DB-017]: cannot hash evidence")?;
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "error[DB-017]: cannot hash evidence")?;
+    let hash = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        .ok_or("error[DB-017]: invalid evidence digest")?;
+    if !output.status.success() {
+        return Err("error[DB-017]: evidence digest failed".into());
+    }
+    Ok(hash.into())
+}
+fn verify_plan(args: &[OsString]) -> Result<i32, String> {
+    if args.len() != 1 {
+        return Err("usage: xeo db verify-plan SOURCE.xeo".into());
+    }
+    let source = crate::policy::canonical_source(Path::new(&args[0]))?;
+    if source.extension().and_then(|s| s.to_str()) != Some("xeo") {
+        return Err("error[DB-017]: expected Xeo source".into());
+    }
+    let text = crate::policy::read_source(&source)?;
+    let app = if xeo_compiler::db::is_checked_conservation_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_checked_conservation_ordered_application(&text)
+    } else if xeo_compiler::db::is_verified_conservation_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_verified_conservation_ordered_application(&text)
+    } else if xeo_compiler::db::is_verified_row_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_verified_row_ordered_application(&text)
+    } else if xeo_compiler::db::is_verified_version_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_verified_version_ordered_application(&text)
+    } else {
+        xeo_compiler::db::parse_verified_ordered_application(&text)
+    }
+    .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let sha = digest_bytes(text.as_bytes())?;
+    let evidence = verified_plan_evidence(&app, &sha)?;
+    let proof_sha = digest_bytes(&evidence)?;
+    print!("Verified calculation contracts over checked typed IR only; no database connection or native compiler correctness proof.\nSource SHA-256: {sha}\nProof evidence SHA-256: {proof_sha}\n{}",std::str::from_utf8(&evidence).map_err(|_|"error[DB-017]: invalid evidence text")?);
+    Ok(0)
+}
 fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    if !compiler
+        && args.first().is_some_and(|a| a == "db")
+        && args.get(1).is_some_and(|a| a == "verify-plan")
+    {
+        return verify_plan(&args[2..]);
+    }
     if !compiler
         && args.first().is_some_and(|a| a == "db")
         && args.get(1).is_some_and(|a| a == "migrate" || a == "status")
@@ -194,16 +292,31 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             println!("No finite postconditions declared; general formal verification unsupported.");
         } else {
             for proof in &ir.proofs {
+                if let Some(a) = &proof.affine {
+                    let intervals = proof
+                        .parameters
+                        .iter()
+                        .zip(&a.intervals)
+                        .map(|((name, _), (lo, hi))| format!("{name}=[{lo},{hi}]"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("  {}: VERIFIED affine typed IR postcondition (exact admitted box {intervals}; return range [{},{}]; symbolic, not enumerated)",proof.function,a.result_range.0,a.result_range.1);
+                    continue;
+                }
                 if proof.has_requires {
                     println!("  {}: VERIFIED finite typed IR conditional postcondition ({} valuations: {} admitted, {} excluded; {} evaluated nodes; mandatory native precondition gate)",proof.function,proof.valuations,proof.admitted,proof.excluded,proof.evaluated_nodes);
                     continue;
                 }
                 println!("  {}: VERIFIED finite typed IR postcondition ({} valuations, {} evaluated nodes)",proof.function,proof.valuations,proof.evaluated_nodes);
             }
-            println!(
-                "{} finite postcondition(s) verified; no native compiler correctness proof.",
-                ir.proofs.len()
-            );
+            if ir.proofs.iter().any(|p| p.affine.is_some()) {
+                println!("{} checked contract(s) verified over typed IR; no native compiler correctness proof.",ir.proofs.len());
+            } else {
+                println!(
+                    "{} finite postcondition(s) verified; no native compiler correctness proof.",
+                    ir.proofs.len()
+                );
+            }
         }
         return Ok(0);
     }
@@ -382,11 +495,16 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let mut proof_sha = None;
     let mut proof_evidence = None;
     let conditional_proofs = ir.proofs.iter().any(|p| p.has_requires);
+    let affine_proofs = ir.proofs.iter().any(|p| p.affine.is_some());
     if !ir.proofs.is_empty() {
         let version = if conditional_proofs { 2 } else { 1 };
-        let mut canonical = format!(
-            "xeo-finite-model-v{version}\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
-        );
+        let mut canonical = if affine_proofs {
+            format!(
+                "xeo-checked-contracts-v3\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+            )
+        } else {
+            format!("xeo-finite-model-v{version}\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n")
+        };
         for proof in &ir.proofs {
             let param_text = proof
                 .parameters
@@ -394,7 +512,43 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 .map(|(n, t)| format!("{n}:{t}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            if conditional_proofs {
+            if let Some(a) = &proof.affine {
+                let intervals = a
+                    .intervals
+                    .iter()
+                    .map(|(lo, hi)| format!("{lo}:{hi}:{}", hi - lo + 1))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                canonical.push_str(&format!(
+                    "affine\t{}\t{}\t{}\t{}\t{}\t{}:{}\t{}\n",
+                    proof.function,
+                    param_text,
+                    proof.return_type,
+                    proof.has_requires,
+                    intervals,
+                    a.result_range.0,
+                    a.result_range.1,
+                    proof.expression_nodes
+                ));
+                let params=proof.parameters.iter().zip(&a.intervals).map(|((n,t),(lo,hi))|format!(r#"{{"name":"{n}","type":"{t}","min":"{lo}","max":"{hi}","cardinality":"{}"}}"#,hi-lo+1)).collect::<Vec<_>>().join(",");
+                proof_rows.push(format!(r#"{{"function":"{}","algorithm":"checked_affine_integer_box_v1","parameters":[{params}],"return_type":"{}","has_requires":{},"result_min":"{}","result_max":"{}","expression_nodes":{},"enumerated":false,"property":"all admitted integer inputs return normally and satisfy checked affine comparisons"}}"#,proof.function,proof.return_type,proof.has_requires,a.result_range.0,a.result_range.1,proof.expression_nodes));
+                continue;
+            }
+            if affine_proofs {
+                canonical.push_str(&format!(
+                    "finite\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    proof.function,
+                    param_text,
+                    proof.return_type,
+                    proof.has_requires,
+                    proof.valuations,
+                    proof.admitted,
+                    proof.excluded,
+                    proof.requires_evaluated_nodes,
+                    proof.expression_nodes,
+                    proof.evaluated_nodes
+                ));
+            } else if conditional_proofs {
                 canonical.push_str(&format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     proof.function,
@@ -425,7 +579,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 .map(|(n, t)| format!("{{\"name\": \"{n}\", \"type\": \"{t}\"}}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if conditional_proofs {
+            if affine_proofs {
+                proof_rows.push(format!(r#"{{"function":"{}","algorithm":"finite_exhaustive_typed_ir","parameters":[{params}],"return_type":"{}","has_requires":{},"valuations":{},"admitted":{},"excluded":{},"requires_evaluated_nodes":{},"expression_nodes":{},"evaluated_nodes":{},"enumerated":true}}"#,proof.function,proof.return_type,proof.has_requires,proof.valuations,proof.admitted,proof.excluded,proof.requires_evaluated_nodes,proof.expression_nodes,proof.evaluated_nodes));
+            } else if conditional_proofs {
                 let property = if proof.has_requires {
                     "precondition total over full finite domain; admitted inputs return normally and satisfy ensures; excluded inputs outside body/postcondition proof domain"
                 } else {
@@ -560,7 +716,19 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
-        if conditional_proofs {
+        if affine_proofs {
+            let model = if ir.proofs.iter().any(|p| p.affine.is_none()) {
+                "mixed_finite_affine_typed_ir"
+            } else {
+                "affine_interval_typed_ir"
+            };
+            format!(
+                r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","proof_evidence_sha256":"{proof_sha}","formal_verification":"{model}","obligation_count":{},"precondition_failure_exit":78,"proven_properties":[{}],"static_checks_performed":["typed IR structure","total parameter/literal interval bounds","nonempty admitted box","checked i128 affine coefficient and endpoint operations","every intermediate integer width","affine comparison extrema"],"assumptions":["closed checked typed IR; exact integer box reasoning, not sampling or enumeration for affine obligations","precondition gate at native callee entry rejects excluded inputs","compiler lowering and native backend trusted, not independently proven"],"unsupported":["nonlinear variable products, division/remainder, calls, branches or arbitrary preconditions in affine proofs","SMT, proof of generated machine code or compiler correctness","live database, concurrency or external effects"]}}
+"#,
+                ir.proofs.len(),
+                proof_rows.join(",")
+            )
+        } else if conditional_proofs {
             let admitted = ir.proofs.iter().map(|p| p.admitted).sum::<usize>();
             let excluded = ir.proofs.iter().map(|p| p.excluded).sum::<usize>();
             let pre_visits = ir
@@ -601,7 +769,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     };
     let proof_provenance = proof_sha
         .as_ref()
-        .map(|p| format!("  \"finite_proof_evidence_sha256\": \"{p}\",\n"))
+        .map(|p| {
+            if affine_proofs {
+                format!("  \"contract_proof_evidence_sha256\": \"{p}\",\n")
+            } else {
+                format!("  \"finite_proof_evidence_sha256\": \"{p}\",\n")
+            }
+        })
         .unwrap_or_default();
     let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.22.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let mut sidecars = vec![
@@ -636,7 +810,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
-    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
     Ok(0)
 }
 // Offline schema artifact publication: validate complete model before staging,
@@ -708,7 +882,8 @@ fn generate_schema_artifacts(
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v6\"")
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v7\"")
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v8\"")
-                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v9\""))
+                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v9\"")
+                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v10\""))
             || !matching_schema_report(&old, &ddl_hash, &schema_hash)
         {
             return Err("error[DB-006]: existing outputs are not a matching generated schema artifact set; refusing overwrite".into());

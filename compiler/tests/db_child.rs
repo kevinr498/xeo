@@ -1254,6 +1254,7 @@ fn ordered_plan_immutable_slots_exact_types_and_bounds() {
         Act::Calculate {
             function: 0,
             input: 0,
+            second: None,
             output: 1
         }
     );
@@ -1920,4 +1921,1412 @@ fn actual_native_outbox_v9_protocol_commit_failure_trap_and_sandbox() {
         .spawn()
         .unwrap();
     assert_eq!(c.wait_with_output().unwrap().status.signal(), Some(31));
+}
+
+const NATIVE_UPDATE: &str = include_str!("../../examples/postgresql_native_update/billing.xeo");
+#[test]
+fn native_update_exact_profile_types_and_order() {
+    use db::{OrderedArgument as A, OrderedKind as K};
+    let a = db::parse_update_ordered_application(NATIVE_UPDATE).unwrap();
+    assert!(a.is_update() && !a.is_outbox() && !a.is_tenant());
+    assert!(a.schema().has_updates());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Lookup, K::Update, K::Lookup]
+    );
+    assert_eq!(a.steps()[1].arguments()[1], A::Slot(1));
+    assert!(matches!(a.steps()[1].arguments()[0], A::Literal(_)));
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v4\0"));
+    assert!(db::is_update_ordered_application(NATIVE_UPDATE).unwrap());
+    assert!(!db::is_ordered_application(NATIVE_UPDATE).unwrap());
+    assert!(db::parse_ordered_application(NATIVE_UPDATE).is_err());
+    assert!(db::parse_outbox_ordered_application(NATIVE_UPDATE).is_err());
+    assert!(db::parse_tenant_ordered_application(NATIVE_UPDATE).is_err());
+    for (from, to) in [
+        ("transaction db update plan", "transaction db plan"),
+        ("transaction db update plan", "transaction db tenant plan"),
+        ("db.update(revise_invoice", "db.insert(revise_invoice"),
+        ("db.update(revise_invoice", "let x=db.update(revise_invoice"),
+        ("db.update(revise_invoice", "db.update(add_invoice"),
+        (
+            "db.update(revise_invoice,InvoiceId",
+            "db.update(revise_invoice,UUID",
+        ),
+        ("070707070707\"),total", "070707070707\"),UInt8(1)"),
+        ("070707070707\"),total", "070707070707\"),saved"),
+        (
+            "db.update(revise_invoice,InvoiceId(\"07070707-0707-0707-0707-070707070707\"),total)",
+            "",
+        ),
+        ("let seed=db.lookupRequired", "let seed=db.execute"),
+        ("return cents+cents", "return String(\"bad\")"),
+    ] {
+        let bad = NATIVE_UPDATE.replace(from, to);
+        assert_ne!(bad, NATIVE_UPDATE);
+        assert!(
+            db::parse_update_ordered_application(&bad).is_err(),
+            "accepted {from}->{to}"
+        );
+    }
+    let prefix = &NATIVE_UPDATE[..NATIVE_UPDATE.find("fn double").unwrap()];
+    let pair=format!("{prefix} fn main(){{transaction db update plan{{db.insert(add_invoice,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\"),UInt64(42),UInt8(1),UInt8(11));db.update(revise_invoice,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\"),UInt64(84))}}}}");
+    assert_eq!(
+        db::parse_update_ordered_application(&pair)
+            .unwrap()
+            .steps()
+            .len(),
+        2
+    );
+}
+#[test]
+fn actual_native_update_v10_dynamic_word_and_fail_closed() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x63; 32];
+    let a = db::parse_update_ordered_application(NATIVE_UPDATE).unwrap();
+    let asm = w::generate(&a, &fp);
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let mut dynword = z;
+    dynword[1] = 84;
+    let flow = [
+        (0, z, S::Ack, 0),
+        (1, z, S::Ack, 42),
+        (2, dynword, S::Ack, 0),
+        (3, z, S::Ack, 84),
+        (4, z, S::Committed, 0),
+    ];
+    let run = |steps: &[(usize, [u64; w::WORDS], S, u64)], want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, words, status, reply) in steps {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Update, &fp, *step, *words));
+            assert_eq!(&b[..8], b"XEOQ0010");
+            if *step == 4 {
+                assert_eq!(out.read(&mut [0]).unwrap(), 0)
+            }
+            input
+                .write_all(&w::response_for(P::Update, &fp, *step, *status, *reply))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(&flow, 0);
+    run(&[flow[0], flow[1], (2, dynword, S::InsertFailed, 0)], 86);
+    run(&[flow[0], flow[1], (2, dynword, S::Serialization, 0)], 91);
+    run(&[flow[0], (1, z, S::Ack, u64::MAX)], 70);
+    run(&[flow[0], flow[1], flow[2], (3, z, S::Missing, 0)], 92);
+    run(
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            (4, z, S::CommitUnknown, 0),
+        ],
+        88,
+    );
+    let mut mask = [false; w::WORDS];
+    mask[1] = true;
+    assert_eq!(
+        w::parse_request_for(
+            P::Update,
+            &fp,
+            2,
+            &w::request_for(P::Update, &fp, 2, dynword),
+            &mask
+        ),
+        Some(dynword)
+    );
+    for p in [P::Ordered, P::Tenant, P::Outbox] {
+        assert!(w::parse_request_for(
+            P::Update,
+            &fp,
+            2,
+            &w::request_for(p, &fp, 2, dynword),
+            &mask
+        )
+        .is_none());
+    }
+    let mut bad = dynword;
+    bad[0] = 1;
+    assert!(w::parse_request_for(
+        P::Update,
+        &fp,
+        2,
+        &w::request_for(P::Update, &fp, 2, bad),
+        &mask
+    )
+    .is_none());
+    let (_d, y) = compile(&asm.replace(
+        ".Lsandboxed:",
+        ".Lsandboxed:\n  mov eax,41\n  xor edi,edi\n  syscall",
+    ));
+    let c = Command::new(y)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(c.wait_with_output().unwrap().status.signal(), Some(31));
+}
+
+const NATIVE_VERSION: &str = include_str!("../../examples/postgresql_native_version/billing.xeo");
+#[test]
+fn native_version_exact_profile_and_nominal_slot() {
+    use db::{OrderedArgument as A, OrderedKind as K};
+    let a = db::parse_version_ordered_application(NATIVE_VERSION).unwrap();
+    assert!(a.is_version() && a.is_update() && !a.is_tenant() && !a.is_outbox());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Lookup, K::Update, K::Lookup]
+    );
+    assert_eq!(a.steps()[1].arguments()[1], A::Slot(0));
+    assert!(matches!(a.steps()[1].arguments()[2], A::Literal(_)));
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v5\0"));
+    assert!(db::is_version_ordered_application(NATIVE_VERSION).unwrap());
+    assert!(db::parse_update_ordered_application(
+        &NATIVE_VERSION.replace("db version plan", "db update plan")
+    )
+    .is_err());
+    assert!(db::parse_version_ordered_application(
+        &NATIVE_VERSION
+            .replace("@version version", "version")
+            .replace(
+                "SET cents=:cents WHERE id=:id AND version=:expected",
+                "SET cents=:cents, version=:expected WHERE id=:id"
+            )
+    )
+    .is_err());
+    for (a, b) in [
+        ("),expected,UInt64(84)", "),UInt64(0),UInt64(84)"),
+        ("),expected,UInt64(84)", "),saved,UInt64(84)"),
+        ("),expected,UInt64(84)", "),expected,InvoiceVersion(84)"),
+        (" AND version=:expected", ""),
+        ("SET cents=:cents", "SET cents=:cents,version=:expected"),
+        ("db.update(revise_invoice", "db.insert(revise_invoice"),
+    ] {
+        let bad = NATIVE_VERSION.replace(a, b);
+        assert_ne!(bad, NATIVE_VERSION);
+        assert!(
+            db::parse_version_ordered_application(&bad).is_err(),
+            "{a}->{b}"
+        );
+    }
+}
+#[test]
+fn actual_native_version_v11_slot_and_conflict_receipt() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x65; 32];
+    let a = db::parse_version_ordered_application(NATIVE_VERSION).unwrap();
+    let asm = w::generate(&a, &fp);
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let mut dynamic = z;
+    dynamic[1] = u64::MAX - 1;
+    let flow = [
+        (0, z, S::Ack, 0),
+        (1, z, S::Ack, u64::MAX - 1),
+        (2, dynamic, S::Ack, 0),
+        (3, z, S::Ack, u64::MAX),
+        (4, z, S::Committed, 0),
+    ];
+    let run = |steps: &[(usize, [u64; w::WORDS], S, u64)], want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, words, status, reply) in steps {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Version, &fp, *step, *words));
+            assert_eq!(&b[..8], b"XEOQ0011");
+            if *step == 4 {
+                assert_eq!(out.read(&mut [0]).unwrap(), 0)
+            }
+            input
+                .write_all(&w::response_for(P::Version, &fp, *step, *status, *reply))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(&flow, 0);
+    for (status, want) in [
+        (S::VersionConflictOrMissing, 95),
+        (S::InsertFailed, 86),
+        (S::Serialization, 91),
+        (S::RollbackUnconfirmed, 87),
+    ] {
+        run(&[flow[0], flow[1], (2, dynamic, status, 0)], want);
+    }
+    run(
+        &[
+            flow[0],
+            flow[1],
+            flow[2],
+            flow[3],
+            (4, z, S::CommitUnknown, 0),
+        ],
+        88,
+    );
+    let mut mask = [false; w::WORDS];
+    mask[1] = true;
+    assert_eq!(
+        w::parse_request_for(
+            P::Version,
+            &fp,
+            2,
+            &w::request_for(P::Version, &fp, 2, dynamic),
+            &mask
+        ),
+        Some(dynamic)
+    );
+    for p in [P::Ordered, P::Tenant, P::Outbox, P::Update] {
+        assert!(w::parse_request_for(
+            P::Version,
+            &fp,
+            2,
+            &w::request_for(p, &fp, 2, dynamic),
+            &mask
+        )
+        .is_none());
+    }
+    dynamic[0] = 1;
+    assert!(w::parse_request_for(
+        P::Version,
+        &fp,
+        2,
+        &w::request_for(P::Version, &fp, 2, dynamic),
+        &mask
+    )
+    .is_none());
+}
+
+const NATIVE_VERIFIED: &str = include_str!("../../examples/postgresql_native_verified/billing.xeo");
+#[test]
+fn native_verified_requires_every_calculation_and_exact_profile() {
+    use db::OrderedKind as K;
+    let a = db::parse_verified_ordered_application(NATIVE_VERIFIED).unwrap();
+    assert!(a.is_verified() && !a.is_update() && !a.is_tenant() && !a.is_outbox());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Insert, K::Lookup, K::Insert]
+    );
+    assert_eq!(a.calculations().len(), 1);
+    let proof = a.calculations()[0].proof().unwrap();
+    assert!(proof.has_requires);
+    assert_eq!(
+        proof.affine.as_ref().unwrap().result_range,
+        (0, 18446744073709551614)
+    );
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v6\0"));
+    let evidence = String::from_utf8(a.canonical_proofs().unwrap()).unwrap();
+    assert!(evidence.contains("affine\tdouble\tcents:UInt64\tUInt64\ttrue\t0:9223372036854775807:9223372036854775808\t0:18446744073709551614"));
+    assert!(a.phase_can_fail_precondition(3));
+    for n in [0, 1, 2, 4, 5] {
+        assert!(!a.phase_can_fail_precondition(n))
+    }
+    for (from, to) in [
+        ("transaction db verified plan", "transaction db plan"),
+        ("ensures result==cents+cents", ""),
+        ("ensures result==cents+cents", "ensures result==cents"),
+        ("cents<=9223372036854775807", "cents<=9223372036854775808"),
+        ("cents<=9223372036854775807", "cents<0"),
+        ("return cents+cents", "return cents*cents"),
+        ("let total=double(seed)", "let total=double(missing)"),
+    ] {
+        let bad = NATIVE_VERIFIED.replace(from, to);
+        assert_ne!(bad, NATIVE_VERIFIED);
+        assert!(
+            db::parse_verified_ordered_application(&bad).is_err(),
+            "{from}->{to}"
+        );
+    }
+    assert!(db::parse_ordered_application(
+        &NATIVE_VERIFIED.replace("transaction db verified plan", "transaction db plan")
+    )
+    .is_err());
+}
+#[test]
+fn actual_native_verified_v12_gate_and_request() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x66; 32];
+    let a = db::parse_verified_ordered_application(NATIVE_VERIFIED).unwrap();
+    let asm = w::generate(&a, &fp);
+    assert!(asm.contains(".Lcontract_fail:"));
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let mut dynamic = z;
+    dynamic[1] = 84;
+    let run = |seed: u64, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, words, status, reply) in
+            [(0, z, S::Ack, 0), (1, z, S::Ack, 0), (2, z, S::Ack, seed)]
+        {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Verified, &fp, step, words));
+            input
+                .write_all(&w::response_for(P::Verified, &fp, step, status, reply))
+                .unwrap();
+        }
+        if want == 0 {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Verified, &fp, 3, dynamic));
+            input
+                .write_all(&w::response_for(P::Verified, &fp, 3, S::Ack, 0))
+                .unwrap();
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Verified, &fp, 4, z));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::response_for(P::Verified, &fp, 4, S::Committed, 0))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(42, 0);
+    run(9223372036854775808, 78);
+    assert!(w::parse_request_for(
+        P::Verified,
+        &fp,
+        1,
+        &w::request_for(P::Ordered, &fp, 1, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
+}
+
+const NATIVE_VERIFIED_PAIR: &str =
+    include_str!("../../examples/postgresql_native_verified_pair/billing.xeo");
+#[test]
+fn verified_pair_exact_operands_boxes_and_domains() {
+    use db::{OrderedAction as A, OrderedKind as K};
+    let a = db::parse_verified_ordered_application(NATIVE_VERIFIED_PAIR).unwrap();
+    assert!(a.is_verified_pair() && a.is_verified());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Insert, K::Lookup, K::Lookup, K::Insert]
+    );
+    let p = a.calculations()[0].proof().unwrap();
+    assert_eq!(p.parameters.len(), 2);
+    assert_eq!(
+        p.affine.as_ref().unwrap().intervals,
+        [(0, 9223372036854775807); 2]
+    );
+    assert_eq!(
+        p.affine.as_ref().unwrap().result_range,
+        (0, 18446744073709551614)
+    );
+    assert!(a.actions().contains(&A::Calculate {
+        function: 0,
+        input: 0,
+        second: Some(1),
+        output: 2
+    }));
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v7\0"));
+    let single = db::parse_verified_ordered_application(NATIVE_VERIFIED).unwrap();
+    assert!(!single.is_verified_pair());
+    assert!(single
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v6\0"));
+    let swapped = db::parse_verified_ordered_application(
+        &NATIVE_VERIFIED_PAIR.replace("sum(first,second)", "sum(second,first)"),
+    )
+    .unwrap();
+    assert_ne!(a.canonical_arguments(), swapped.canonical_arguments());
+    assert!(a.phase_can_fail_precondition(4));
+    for n in [0, 1, 2, 3, 5] {
+        assert!(!a.phase_can_fail_precondition(n));
+    }
+    for (from, to) in [
+        ("sum(first,second)", "sum(first)"),
+        ("sum(first,second)", "sum(first,second,first)"),
+        ("sum(first,second)", "sum(first,missing)"),
+        ("sum(first,second)", "sum(first,UInt64(2))"),
+        ("second:UInt64", "second:UInt32"),
+        (" && second<=9223372036854775807", ""),
+        (
+            "first<=9223372036854775807 && second<=9223372036854775807",
+            "first<=second",
+        ),
+        ("ensures result==first+second", "ensures result==first"),
+        ("transaction db verified plan", "transaction db plan"),
+    ] {
+        let bad = NATIVE_VERIFIED_PAIR.replace(from, to);
+        assert_ne!(bad, NATIVE_VERIFIED_PAIR);
+        assert!(
+            db::parse_verified_ordered_application(&bad).is_err(),
+            "{from}->{to}"
+        );
+    }
+}
+#[test]
+fn actual_native_verified_pair_v13_two_registers_both_guards() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x67; 32];
+    let a = db::parse_verified_ordered_application(NATIVE_VERIFIED_PAIR).unwrap();
+    let asm = w::generate(&a, &fp);
+    assert!(asm.contains("mov rsi,[rip+.Lslots+8]"));
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let run = |first: u64, second: u64, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, reply) in [(0, 0), (1, 0), (2, first), (3, second)] {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedPair, &fp, step, z));
+            input
+                .write_all(&w::response_for(P::VerifiedPair, &fp, step, S::Ack, reply))
+                .unwrap();
+        }
+        if want == 0 {
+            let mut dynamic = z;
+            dynamic[1] = first + second;
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedPair, &fp, 4, dynamic));
+            input
+                .write_all(&w::response_for(P::VerifiedPair, &fp, 4, S::Ack, 0))
+                .unwrap();
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedPair, &fp, 5, z));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::response_for(P::VerifiedPair, &fp, 5, S::Committed, 0))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(42, 43, 0);
+    run(u64::MAX / 2, u64::MAX / 2, 0);
+    run(u64::MAX / 2 + 1, 1, 78);
+    run(1, u64::MAX / 2 + 1, 78);
+    assert!(w::parse_request_for(
+        P::VerifiedPair,
+        &fp,
+        2,
+        &w::request_for(P::Verified, &fp, 2, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
+}
+
+const NATIVE_VERIFIED_VERSION: &str =
+    include_str!("../../examples/postgresql_native_verified_version/billing.xeo");
+#[test]
+fn verified_version_requires_actual_proved_cas_set_and_exact_profile() {
+    use db::{OrderedArgument as A, OrderedKind as K};
+    let a = db::parse_verified_version_ordered_application(NATIVE_VERIFIED_VERSION).unwrap();
+    assert!(
+        a.is_verified_version()
+            && a.is_version()
+            && a.is_update()
+            && a.is_verified()
+            && !a.is_tenant()
+            && !a.is_outbox()
+    );
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [K::Insert, K::Lookup, K::Lookup, K::Update, K::Lookup]
+    );
+    assert_eq!(a.steps()[3].arguments()[1], A::Slot(1));
+    assert_eq!(a.steps()[3].arguments()[2], A::Slot(2));
+    let p = a.calculations()[0].proof().unwrap();
+    assert_eq!(
+        p.affine.as_ref().unwrap().intervals,
+        [(10, u64::MAX as i128)]
+    );
+    assert_eq!(
+        p.affine.as_ref().unwrap().result_range,
+        (0, (u64::MAX - 10) as i128)
+    );
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v8\0"));
+    assert!(a.phase_can_fail_precondition(4));
+    for n in [0, 1, 2, 3, 5, 6] {
+        assert!(!a.phase_can_fail_precondition(n))
+    }
+    for (from, to) in [
+        (
+            "transaction db verified version plan",
+            "transaction db version plan",
+        ),
+        (
+            "transaction db verified version plan",
+            "transaction db verified plan",
+        ),
+        ("ensures result==cents-10", ""),
+        ("ensures result==cents-10", "ensures result==cents"),
+        ("requires cents>=10", "requires cents>=0"),
+        ("),expected,total", "),expected,UInt64(32)"),
+        ("),expected,total", "),expected,cents"),
+        ("),expected,total", "),UInt64(0),total"),
+        (" AND version=:expected", ""),
+        ("SET cents=:cents", "SET cents=:cents,version=:expected"),
+    ] {
+        let bad = NATIVE_VERIFIED_VERSION.replace(from, to);
+        assert_ne!(bad, NATIVE_VERIFIED_VERSION);
+        assert!(
+            db::parse_verified_version_ordered_application(&bad).is_err(),
+            "{from}->{to}"
+        );
+    }
+    assert!(
+        db::parse_version_ordered_application(&NATIVE_VERIFIED_VERSION.replace(
+            "transaction db verified version plan",
+            "transaction db version plan"
+        ))
+        .is_err()
+    );
+}
+#[test]
+fn actual_native_verified_version_v14_gate_cas_and_commit_ambiguity() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x68; 32];
+    let a = db::parse_verified_version_ordered_application(NATIVE_VERIFIED_VERSION).unwrap();
+    let asm = w::generate(&a, &fp);
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let run = |cents: u64, version: u64, outcome: S, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, reply) in [(0, 0), (1, 0), (2, cents), (3, version)] {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedVersion, &fp, step, z));
+            input
+                .write_all(&w::response_for(
+                    P::VerifiedVersion,
+                    &fp,
+                    step,
+                    S::Ack,
+                    reply,
+                ))
+                .unwrap();
+        }
+        if want != 78 {
+            let mut dynamic = z;
+            dynamic[1] = version;
+            dynamic[2] = cents - 10;
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedVersion, &fp, 4, dynamic));
+            let status = if matches!(outcome, S::Committed | S::CommitUnknown) {
+                S::Ack
+            } else {
+                outcome
+            };
+            input
+                .write_all(&w::response_for(P::VerifiedVersion, &fp, 4, status, 0))
+                .unwrap();
+            if status == S::Ack {
+                out.read_exact(&mut b).unwrap();
+                assert_eq!(b, w::request_for(P::VerifiedVersion, &fp, 5, z));
+                input
+                    .write_all(&w::response_for(
+                        P::VerifiedVersion,
+                        &fp,
+                        5,
+                        S::Ack,
+                        version + 1,
+                    ))
+                    .unwrap();
+                out.read_exact(&mut b).unwrap();
+                assert_eq!(b, w::request_for(P::VerifiedVersion, &fp, 6, z));
+                assert_eq!(out.read(&mut [0]).unwrap(), 0);
+                input
+                    .write_all(&w::response_for(P::VerifiedVersion, &fp, 6, outcome, 0))
+                    .unwrap();
+            }
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(42, 0, S::Committed, 0);
+    run(9, 0, S::Ack, 78);
+    run(42, 0, S::VersionConflictOrMissing, 95);
+    run(42, u64::MAX, S::InsertFailed, 86);
+    run(42, 0, S::Serialization, 91);
+    run(42, 0, S::CommitUnknown, 88);
+    for profile in [P::Verified, P::VerifiedPair, P::Version] {
+        assert!(w::parse_request_for(
+            P::VerifiedVersion,
+            &fp,
+            2,
+            &w::request_for(profile, &fp, 2, z),
+            &[false; w::WORDS]
+        )
+        .is_none());
+    }
+}
+
+const NATIVE_VERIFIED_ROW: &str =
+    include_str!("../../examples/postgresql_native_verified_row/billing.xeo");
+#[test]
+fn strict_row_same_key_field_version_and_consumed_lineage() {
+    const ID7: &str = "07070707-0707-0707-0707-070707070707";
+    const ID8: &str = "08080808-0808-0808-0808-080808080808";
+    let a = db::parse_verified_row_ordered_application(NATIVE_VERIFIED_ROW).unwrap();
+    assert!(a.is_verified_row() && a.is_verified_version() && a.is_verified());
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v9\0"));
+    let evidence = String::from_utf8(a.canonical_proofs().unwrap()).unwrap();
+    assert!(
+        evidence.contains("row-cas\t4\tinvoices\tid\tInvoiceId\tversion\t3\t1\tcents\t2\tcents\n")
+    );
+    let change = |prefix: &str| {
+        NATIVE_VERIFIED_ROW.replace(
+            &format!("{prefix}InvoiceId(\"{ID7}\""),
+            &format!("{prefix}InvoiceId(\"{ID8}\""),
+        )
+    };
+    for bad in [
+        change("let cents=db.lookupRequired(obtain_invoice,"),
+        change("let expected=db.lookupRequired(obtain_version,"),
+        change("db.update(revise_invoice,"),
+        NATIVE_VERIFIED_ROW.replace("),expected,total", "),InvoiceVersion(0),total"),
+        NATIVE_VERIFIED_ROW.replace("),expected,total", "),expected,cents"),
+        NATIVE_VERIFIED_ROW.replace("),expected,total", "),expected,UInt64(32)"),
+        NATIVE_VERIFIED_ROW
+            .replace("return cents-10", "return 0")
+            .replace("ensures result==cents-10", "ensures result==0"),
+        NATIVE_VERIFIED_ROW.replace(
+            "let total=debit(cents)",
+            "let unused=debit(cents) let total=debit(cents)",
+        ),
+        NATIVE_VERIFIED_ROW.replace(
+            "transaction db verified row plan",
+            "transaction db verified version plan",
+        ),
+    ] {
+        assert!(
+            db::parse_verified_row_ordered_application(&bad).is_err(),
+            "accepted {bad}"
+        );
+    }
+    // Same row, but a different observed field is not provenance for cents.
+    let wrong_field = NATIVE_VERIFIED_ROW
+        .replace("    cents: UInt64", "    cents: UInt64\n    fee: UInt64")
+        .replace("SELECT cents FROM Invoice", "SELECT fee FROM Invoice");
+    assert!(db::parse_verified_row_ordered_application(&wrong_field).is_err());
+    // Same row through a recursive proven calculation chain is allowed.
+    let chain = NATIVE_VERIFIED_ROW.replace(
+        "let total=debit(cents)",
+        "let intermediate=debit(cents) let total=debit(intermediate)",
+    );
+    let c = db::parse_verified_row_ordered_application(&chain).unwrap();
+    assert!(String::from_utf8(c.canonical_proofs().unwrap())
+        .unwrap()
+        .contains("row-cas\t4\tinvoices\tid\tInvoiceId\tversion\t3\t1\tcents\t3\tcents"));
+    // Explicitly repeated CAS on same row, even with new lookup, is denied.
+    let repeated=NATIVE_VERIFIED_ROW.replace("let saved=db.lookupRequired(obtain_version,InvoiceId(\"07070707-0707-0707-0707-070707070707\"))","let saved=db.lookupRequired(obtain_version,InvoiceId(\"07070707-0707-0707-0707-070707070707\")) db.update(revise_invoice,InvoiceId(\"07070707-0707-0707-0707-070707070707\"),saved,total)");
+    assert!(db::parse_verified_row_ordered_application(&repeated)
+        .err()
+        .unwrap()
+        .message
+        .contains("at most one CAS"));
+    // Same primitive integer key across canonical Int and Int64 constructors.
+    let numeric = NATIVE_VERIFIED_ROW
+        .replace(
+            "type InvoiceId = distinct UUID",
+            "type UnusedId = distinct UUID",
+        )
+        .replace("id: InvoiceId", "id: Int")
+        .replace("id:InvoiceId", "id:Int")
+        .replace(&format!("InvoiceId(\"{ID7}\")"), "Int(7)");
+    assert!(db::parse_verified_row_ordered_application(
+        &numeric.replace("obtain_version,Int(7)", "obtain_version,Int64(7)")
+    )
+    .is_ok());
+    assert!(db::parse_verified_row_ordered_application(
+        &numeric.replace("obtain_version,Int(7)", "obtain_version,Int64(8)")
+    )
+    .is_err());
+}
+#[test]
+fn strict_row_pair_inputs_and_direct_return_dependencies() {
+    let two=NATIVE_VERIFIED_ROW.replace("    cents: UInt64","    cents: UInt64\n    fee: UInt64")
+        .replace("fn debit(cents:UInt64)->UInt64","lookup obtain_fee(id:InvoiceId){SELECT fee FROM Invoice WHERE id=:id}\nfn debit(cents:UInt64,fee:UInt64)->UInt64")
+        .replace("requires cents>=10","requires cents>=10 && fee<=10")
+        .replace("result==cents-10","result==cents-10+fee")
+        .replace("return cents-10","return cents-10+fee")
+        .replace("let total=debit(cents)","let fee=db.lookupRequired(obtain_fee,InvoiceId(\"07070707-0707-0707-0707-070707070707\")) let total=debit(cents,fee)");
+    let a = db::parse_verified_row_ordered_application(&two).unwrap();
+    assert!(a.is_verified_pair());
+    assert!(String::from_utf8(a.canonical_proofs().unwrap())
+        .unwrap()
+        .contains("\tcents,fee\n"));
+    let foreign = two.replace(
+        "obtain_fee,InvoiceId(\"07070707-0707-0707-0707-070707070707\")",
+        "obtain_fee,InvoiceId(\"08080808-0808-0808-0808-080808080808\")",
+    );
+    assert!(db::parse_verified_row_ordered_application(&foreign).is_err());
+    // Parameter present and used in requires is not enough if only fee is
+    // returned: the checked return expression must read the assigned cents.
+    let unused = two
+        .replace("result==cents-10+fee", "result==fee")
+        .replace("return cents-10+fee", "return fee");
+    assert!(db::parse_verified_row_ordered_application(&unused).is_err());
+}
+
+#[test]
+fn actual_native_verified_row_v15_gate_cas_and_commit_ambiguity() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x68; 32];
+    let a = db::parse_verified_row_ordered_application(NATIVE_VERIFIED_ROW).unwrap();
+    let asm = w::generate(&a, &fp);
+    let (_d, x) = compile(&asm);
+    let z = [0; w::WORDS];
+    let run = |cents: u64, version: u64, outcome: S, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for (step, reply) in [(0, 0), (1, 0), (2, cents), (3, version)] {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedRow, &fp, step, z));
+            input
+                .write_all(&w::response_for(P::VerifiedRow, &fp, step, S::Ack, reply))
+                .unwrap();
+        }
+        if want != 78 {
+            let mut dynamic = z;
+            dynamic[1] = version;
+            dynamic[2] = cents - 10;
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedRow, &fp, 4, dynamic));
+            let status = if matches!(outcome, S::Committed | S::CommitUnknown) {
+                S::Ack
+            } else {
+                outcome
+            };
+            input
+                .write_all(&w::response_for(P::VerifiedRow, &fp, 4, status, 0))
+                .unwrap();
+            if status == S::Ack {
+                out.read_exact(&mut b).unwrap();
+                assert_eq!(b, w::request_for(P::VerifiedRow, &fp, 5, z));
+                input
+                    .write_all(&w::response_for(
+                        P::VerifiedRow,
+                        &fp,
+                        5,
+                        S::Ack,
+                        version + 1,
+                    ))
+                    .unwrap();
+                out.read_exact(&mut b).unwrap();
+                assert_eq!(b, w::request_for(P::VerifiedRow, &fp, 6, z));
+                assert_eq!(out.read(&mut [0]).unwrap(), 0);
+                input
+                    .write_all(&w::response_for(P::VerifiedRow, &fp, 6, outcome, 0))
+                    .unwrap();
+            }
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(42, 0, S::Committed, 0);
+    run(9, 0, S::Ack, 78);
+    run(42, 0, S::VersionConflictOrMissing, 95);
+    run(42, u64::MAX, S::InsertFailed, 86);
+    run(42, 0, S::Serialization, 91);
+    run(42, 0, S::CommitUnknown, 88);
+    for profile in [P::Verified, P::VerifiedPair, P::Version, P::VerifiedVersion] {
+        assert!(w::parse_request_for(
+            P::VerifiedRow,
+            &fp,
+            2,
+            &w::request_for(profile, &fp, 2, z),
+            &[false; w::WORDS]
+        )
+        .is_none());
+    }
+}
+
+#[test]
+fn strict_row_rejects_cross_table_unique_key_and_normalized_repeat() {
+    let other=NATIVE_VERIFIED_ROW.replace("lookup obtain_invoice", "@table(\"other_invoices\") model OtherInvoice { @primary id:InvoiceId cents:UInt64 @version version:InvoiceVersion } lookup other_cents(id:InvoiceId){SELECT cents FROM OtherInvoice WHERE id=:id} lookup other_version(id:InvoiceId){SELECT version FROM OtherInvoice WHERE id=:id} lookup obtain_invoice");
+    assert!(db::parse_verified_row_ordered_application(&other.replace(
+        "let cents=db.lookupRequired(obtain_invoice,",
+        "let cents=db.lookupRequired(other_cents,"
+    ))
+    .is_err());
+    assert!(db::parse_verified_row_ordered_application(&other.replace(
+        "let expected=db.lookupRequired(obtain_version,",
+        "let expected=db.lookupRequired(other_version,"
+    ))
+    .is_err());
+    let unique = NATIVE_VERIFIED_ROW
+        .replace(
+            "    cents: UInt64",
+            "    cents: UInt64\n    @unique alias: InvoiceId",
+        )
+        .replace(
+            "SELECT cents FROM Invoice WHERE id=:id",
+            "SELECT cents FROM Invoice WHERE alias=:id",
+        );
+    assert!(db::parse_verified_row_ordered_application(&unique)
+        .err()
+        .unwrap()
+        .message
+        .contains("exact primary key"));
+    let numeric = NATIVE_VERIFIED_ROW
+        .replace(
+            "type InvoiceId = distinct UUID",
+            "type UnusedId = distinct UUID",
+        )
+        .replace("id: InvoiceId", "id: Int")
+        .replace("id:InvoiceId", "id:Int")
+        .replace(
+            "InvoiceId(\"07070707-0707-0707-0707-070707070707\")",
+            "Int(7)",
+        );
+    let repeated=numeric.replace("let saved=db.lookupRequired(obtain_version,Int(7))","let saved=db.lookupRequired(obtain_version,Int64(7)) db.update(revise_invoice,Int64(7),saved,total)");
+    assert!(db::parse_verified_row_ordered_application(&repeated)
+        .err()
+        .unwrap()
+        .message
+        .contains("at most one CAS"));
+}
+
+const NATIVE_CONSERVATION: &str =
+    include_str!("../../examples/postgresql_native_verified_conservation/billing.xeo");
+#[test]
+fn conservation_exact_composed_affine_and_order() {
+    use db::OrderedKind as K;
+    let a = db::parse_verified_conservation_ordered_application(NATIVE_CONSERVATION).unwrap();
+    assert!(a.is_verified_conservation() && a.is_verified_row() && a.is_verified_version());
+    assert_eq!(
+        a.steps().iter().map(|s| s.kind()).collect::<Vec<_>>(),
+        [
+            K::Insert,
+            K::Lookup,
+            K::Lookup,
+            K::Lookup,
+            K::Lookup,
+            K::Update,
+            K::Update
+        ]
+    );
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v10\0"));
+    let proof = String::from_utf8(a.canonical_proofs().unwrap()).unwrap();
+    assert!(proof.contains("conservation\tinvoices\tcents\t6\t7\tdebit\tcredit\t1:-10\t1:10\t10:18446744073709551615\t0:18446744073709551605\t0:0\n"));
+    assert!(a.phase_can_fail_precondition(6) && a.phase_can_fail_precondition(7));
+    for n in [0, 1, 2, 3, 4, 5, 8] {
+        assert!(!a.phase_can_fail_precondition(n))
+    }
+    let no_audit = NATIVE_CONSERVATION
+        .lines()
+        .filter(|l| !l.contains("db.insert(add_audit"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        db::parse_verified_conservation_ordered_application(&no_audit)
+            .unwrap()
+            .steps()
+            .len(),
+        6
+    );
+    let wrong_delta = NATIVE_CONSERVATION
+        .replace("result==cents+10", "result==cents+9")
+        .replace("return cents+10", "return cents+9");
+    assert!(
+        db::parse_verified_conservation_ordered_application(&wrong_delta)
+            .err()
+            .unwrap()
+            .message
+            .contains("conservation proof failed")
+    );
+    // A singleton box can hide a coefficient !=1 in endpoint samples.
+    // Exact coefficient check must still refuse a non-fixed delta.
+    let wrong_coefficient = NATIVE_CONSERVATION
+        .replace("cents<=18446744073709551605", "cents==0")
+        .replace("result==cents+10", "result==cents*2+10")
+        .replace("return cents+10", "return cents*2+10");
+    assert!(
+        db::parse_verified_conservation_ordered_application(&wrong_coefficient)
+            .err()
+            .unwrap()
+            .message
+            .contains("coefficients")
+    );
+    let zero = NATIVE_CONSERVATION
+        .replace("cents-10", "cents-0")
+        .replace("cents+10", "cents+0");
+    assert!(db::parse_verified_conservation_ordered_application(&zero).is_err());
+    let a_line = NATIVE_CONSERVATION
+        .lines()
+        .find(|l| l.contains("let newA="))
+        .unwrap();
+    let cas_a = NATIVE_CONSERVATION
+        .lines()
+        .find(|l| l.contains("versionA,newA"))
+        .unwrap();
+    let moved = NATIVE_CONSERVATION
+        .replace(&format!("{a_line}\n{cas_a}\n"), "")
+        .replace(
+            "        let oldB=",
+            &format!("{a_line}\n{cas_a}\n        let oldB="),
+        );
+    assert!(db::parse_verified_conservation_ordered_application(&moved).is_err());
+    for (from, to) in [
+        (
+            "transaction db verified conservation plan",
+            "transaction db verified row plan",
+        ),
+        (
+            "08080808-0808-0808-0808-080808080808",
+            "07070707-0707-0707-0707-070707070707",
+        ),
+        ("let newB=credit(oldB)", "let newB=credit(newA)"),
+        (
+            "let newB=credit(oldB)",
+            "let tmp=credit(oldB) let newB=credit(tmp)",
+        ),
+        ("@table(\"audit\")", "@table(\"other\")"),
+        ("),versionB,newB", "),versionB,UInt64(68)"),
+        ("ensures result==cents+10", "ensures result==cents"),
+    ] {
+        let bad = NATIVE_CONSERVATION.replace(from, to);
+        assert_ne!(bad, NATIVE_CONSERVATION);
+        assert!(
+            db::parse_verified_conservation_ordered_application(&bad).is_err(),
+            "{from}->{to}"
+        );
+    }
+}
+#[test]
+fn actual_native_conservation_v16_gate_after_first_cas() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x69; 32];
+    let a = db::parse_verified_conservation_ordered_application(NATIVE_CONSERVATION).unwrap();
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    let z = [0; w::WORDS];
+    let run = |old_a: u64, old_b: u64, outcome: S, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        let mut exchange = |step: usize, words: [u64; w::WORDS], status: S, reply: u64| {
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::VerifiedConservation, &fp, step, words));
+            if step == 8 {
+                assert_eq!(out.read(&mut [0]).unwrap(), 0)
+            }
+            input
+                .write_all(&w::response_for(
+                    P::VerifiedConservation,
+                    &fp,
+                    step,
+                    status,
+                    reply,
+                ))
+                .unwrap();
+        };
+        for (step, value) in [(0, 0), (1, 0), (2, old_a), (3, 0), (4, old_b), (5, 0)] {
+            exchange(step, z, S::Ack, value)
+        }
+        if old_a >= 10 {
+            let mut debit = z;
+            debit[2] = old_a - 10;
+            exchange(6, debit, S::Ack, 0);
+            if old_b <= u64::MAX - 10 {
+                let mut credit = z;
+                credit[2] = old_b + 10;
+                let second = if matches!(outcome, S::Committed | S::CommitUnknown) {
+                    S::Ack
+                } else {
+                    outcome
+                };
+                exchange(7, credit, second, 0);
+                if second == S::Ack {
+                    exchange(8, z, outcome, 0);
+                }
+            }
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(42, 58, S::Committed, 0);
+    run(9, 58, S::Ack, 78);
+    run(42, u64::MAX, S::Ack, 78);
+    run(42, 58, S::VersionConflictOrMissing, 95);
+    run(42, 58, S::Serialization, 91);
+    run(42, 58, S::CommitUnknown, 88);
+    // Valid mathematical sum exceeds UInt64 maximum; proof remains exact.
+    run(u64::MAX, u64::MAX - 10, S::Committed, 0);
+    assert!(w::parse_request_for(
+        P::VerifiedConservation,
+        &fp,
+        2,
+        &w::request_for(P::VerifiedRow, &fp, 2, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
+}
+
+const NATIVE_CHECKED_CONSERVATION: &str =
+    include_str!("../../examples/postgresql_native_verified_conservation_checked/billing.xeo");
+#[test]
+fn checked_conservation_exact_final_row_readback_and_sealed_positions() {
+    let a =
+        db::parse_checked_conservation_ordered_application(NATIVE_CHECKED_CONSERVATION).unwrap();
+    assert!(a.is_checked_conservation() && a.is_verified_conservation());
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v11\0"));
+    let l = a.checked_conservation().unwrap().legs();
+    assert_eq!(
+        (
+            l[0].old_balance_step(),
+            l[0].old_version_step(),
+            l[0].cas_step(),
+            l[0].set_parameter(),
+            l[0].version_parameter(),
+            l[0].readback_step(),
+            l[0].delta()
+        ),
+        (2, 3, 6, 2, 1, 8, -10)
+    );
+    assert_eq!(
+        (
+            l[1].old_balance_step(),
+            l[1].old_version_step(),
+            l[1].cas_step(),
+            l[1].set_parameter(),
+            l[1].version_parameter(),
+            l[1].readback_step(),
+            l[1].delta()
+        ),
+        (4, 5, 7, 2, 1, 9, 10)
+    );
+    let evidence = String::from_utf8(a.canonical_proofs().unwrap()).unwrap();
+    assert!(
+        evidence.contains("conservation-checked\t2\t3\t6\t3\t2\t8\t-10\t10:18446744073709551615")
+    );
+    let saved_a = NATIVE_CHECKED_CONSERVATION
+        .lines()
+        .find(|l| l.contains("let savedA="))
+        .unwrap();
+    let saved_b = NATIVE_CHECKED_CONSERVATION
+        .lines()
+        .find(|l| l.contains("let savedB="))
+        .unwrap();
+    for bad in [
+        NATIVE_CHECKED_CONSERVATION.replace(saved_a,""),
+        NATIVE_CHECKED_CONSERVATION.replace(saved_b,""),
+        NATIVE_CHECKED_CONSERVATION.replace(saved_a,&saved_a.replace("07070707-0707-0707-0707-070707070707","08080808-0808-0808-0808-080808080808")),
+        NATIVE_CHECKED_CONSERVATION.replace(saved_a,&saved_a.replace("obtain_invoice","obtain_version")),
+        NATIVE_CHECKED_CONSERVATION.replace(saved_a,"").replace("        let newB=",&format!("{saved_a}\n        let newB=")),
+        NATIVE_CHECKED_CONSERVATION.replace("transaction db verified conservation checked plan","transaction db verified conservation plan"),
+        NATIVE_CHECKED_CONSERVATION.replace(saved_b,&format!("{saved_b}\n        let another=db.lookupRequired(obtain_invoice,InvoiceId(\"08080808-0808-0808-0808-080808080808\"))"))
+    ] {assert!(db::parse_checked_conservation_ordered_application(&bad).is_err(),"accepted {bad}");}
+}
+#[test]
+fn actual_native_checked_conservation_v17_readback_and_mismatch_receipts() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x70; 32];
+    let a =
+        db::parse_checked_conservation_ordered_application(NATIVE_CHECKED_CONSERVATION).unwrap();
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    let z = [0; w::WORDS];
+    let run = |mismatch_step: Option<usize>, want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        for step in 0..=10 {
+            let mut words = z;
+            if step == 6 {
+                words[1] = 3;
+                words[2] = 32;
+            }
+            if step == 7 {
+                words[1] = 4;
+                words[2] = 68;
+            }
+            let mut b = [0; w::REQUEST_BYTES];
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::CheckedConservation, &fp, step, words));
+            if step == 10 {
+                assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            }
+            if mismatch_step == Some(step) {
+                input
+                    .write_all(&w::response_for(
+                        P::CheckedConservation,
+                        &fp,
+                        step,
+                        S::RuntimeConservationMismatch,
+                        0,
+                    ))
+                    .unwrap();
+                break;
+            }
+            let reply = match step {
+                2 => 42,
+                3 => 3,
+                4 => 58,
+                5 => 4,
+                8 => 32,
+                9 => 68,
+                _ => 0,
+            };
+            let status = if step == 10 { S::Committed } else { S::Ack };
+            input
+                .write_all(&w::response_for(
+                    P::CheckedConservation,
+                    &fp,
+                    step,
+                    status,
+                    reply,
+                ))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        out.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    run(None, 0);
+    run(Some(0), 81);
+    run(Some(1), 81);
+    for step in [2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        run(Some(step), 96);
+    }
+    assert!(w::parse_request_for(
+        P::CheckedConservation,
+        &fp,
+        2,
+        &w::request_for(P::VerifiedConservation, &fp, 2, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
+}
+
+const NATIVE_INPUT: &str = include_str!("../../examples/postgresql_native_input/billing.xeo");
+#[test]
+fn input_profile_exact_signature_use_and_type() {
+    use db::OrderedArgument as A;
+    let a = db::parse_input_ordered_application(NATIVE_INPUT).unwrap();
+    assert!(a.is_input() && !a.is_verified() && !a.is_update() && !a.is_tenant() && !a.is_outbox());
+    assert_eq!(
+        a.inputs()
+            .iter()
+            .map(|p| format!("{}:{}", p.name, p.ty.name()))
+            .collect::<Vec<_>>(),
+        [
+            "invoice:InvoiceId",
+            "audit:AuditId",
+            "amount:UInt64",
+            "memo:String",
+            "active:Bool",
+            "installments:UInt8",
+            "adjustment:Int16"
+        ]
+    );
+    assert_eq!(
+        a.steps()[0].arguments(),
+        [
+            A::Input(0),
+            A::Input(2),
+            A::Input(3),
+            A::Input(4),
+            A::Input(5),
+            A::Input(6)
+        ]
+    );
+    assert_eq!(a.steps()[1].arguments(), [A::Input(0)]);
+    assert_eq!(
+        a.steps()[2].arguments(),
+        [A::Input(1), A::Input(0), A::Slot(0)]
+    );
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v12\0"));
+    for (from, to) in [
+        ("transaction db input plan", "transaction db plan"),
+        ("input invoice:InvoiceId", "input invoice:AuditId"),
+        ("input amount:UInt64", "input amount:UInt8"),
+        ("input memo:String", "input memo:Optional<String>"),
+        ("input audit:AuditId", "input invoice:AuditId"),
+        ("input.memo", "String(\"literal\")"),
+        ("input.active", "input.unknown"),
+        ("input.amount", "input.installments"),
+        ("input.invoice,input.amount", "input.audit,input.amount"),
+        ("let observed=", "let input="),
+    ] {
+        let bad = NATIVE_INPUT.replace(from, to);
+        assert_ne!(bad, NATIVE_INPUT);
+        assert!(
+            db::parse_input_ordered_application(&bad).is_err(),
+            "{from}->{to}"
+        );
+    }
+    assert!(db::parse_ordered_application(
+        &NATIVE_INPUT.replace("transaction db input plan", "transaction db plan")
+    )
+    .is_err());
+}
+#[test]
+fn actual_native_input_v18_host_only_words_and_prior_lookup() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x72; 32];
+    let a = db::parse_input_ordered_application(NATIVE_INPUT).unwrap();
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    let z = [0; w::WORDS];
+    let mut expected = z;
+    expected[2] = u64::MAX;
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    for (step, words, status, reply) in [
+        (0, z, S::Ack, 0),
+        (1, z, S::Ack, 0),
+        (2, z, S::Ack, u64::MAX),
+        (3, expected, S::Ack, 0),
+        (4, z, S::Committed, 0),
+    ] {
+        let mut b = [0; w::REQUEST_BYTES];
+        out.read_exact(&mut b).unwrap();
+        assert_eq!(b, w::request_for(P::Input, &fp, step, words));
+        if step == 4 {
+            assert_eq!(out.read(&mut [0]).unwrap(), 0)
+        }
+        input
+            .write_all(&w::response_for(P::Input, &fp, step, status, reply))
+            .unwrap();
+    }
+    drop(input);
+    assert!(c.wait().unwrap().success());
+    let mut bad = z;
+    bad[1] = 42;
+    assert!(w::parse_request_for(
+        P::Input,
+        &fp,
+        1,
+        &w::request_for(P::Input, &fp, 1, bad),
+        &[false; w::WORDS]
+    )
+    .is_none());
+    let mut mask = [false; w::WORDS];
+    mask[2] = true;
+    expected[0] = 1;
+    assert!(w::parse_request_for(
+        P::Input,
+        &fp,
+        3,
+        &w::request_for(P::Input, &fp, 3, expected),
+        &mask
+    )
+    .is_none());
+    assert!(w::parse_request_for(
+        P::Input,
+        &fp,
+        0,
+        &w::request_for(P::Ordered, &fp, 0, z),
+        &[false; w::WORDS]
+    )
+    .is_none());
 }

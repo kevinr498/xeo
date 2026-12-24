@@ -387,7 +387,11 @@ impl Connection {
         }
         Ok(())
     }
-    fn update_mixed(&self, bound: &BoundInsert) -> std::result::Result<(), MixedFailure> {
+    fn update_mixed(
+        &self,
+        bound: &BoundInsert,
+        versioned: bool,
+    ) -> std::result::Result<(), MixedFailure> {
         if self.status() != PQTRANS_INTRANS {
             return Err(MixedFailure::UpdateStatement(WriteReason::Other));
         }
@@ -416,6 +420,12 @@ impl Connection {
             } else {
                 MixedFailure::UpdateStatement(classify_sqlstate(sqlstate))
             });
+        }
+        if versioned
+            && equal(unsafe { PQcmdStatus(p) }, b"UPDATE 0")
+            && equal(unsafe { PQcmdTuples(p) }, b"0")
+        {
+            return Err(MixedFailure::VersionConflictOrMissing);
         }
         if !equal(unsafe { PQcmdStatus(p) }, b"UPDATE 1") || !equal(unsafe { PQcmdTuples(p) }, b"1")
         {
@@ -1392,7 +1402,12 @@ pub fn begin_update_plan(
         _ => unreachable!("private begin errors"),
     })?;
     let guard = (|| {
-        application_role::verify_update(&c, &approved.endpoint, &approved.update_columns)?;
+        application_role::verify_update(
+            &c,
+            &approved.endpoint,
+            &approved.update_columns,
+            &approved.schema,
+        )?;
         for (t, m) in approved.schema.models().iter().enumerate() {
             let select = approved
                 .steps
@@ -1585,7 +1600,7 @@ impl OwnedTransactionPlan {
         self.checked_step(StepKind::Update, |c, step| match step {
             PlanStep::Update(p) => bind_sealed_insert(p.parameters(), p.sql(), params)
                 .map_err(MixedFailure::UpdateBinding)
-                .and_then(|b| c.update_mixed(&b)),
+                .and_then(|b| c.update_mixed(&b, p.version_predicate().is_some())),
             _ => Err(MixedFailure::OutOfOrder),
         })
     }
