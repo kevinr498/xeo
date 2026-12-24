@@ -1,0 +1,72 @@
+name: Linux AArch64 console preview (real kernel)
+
+# Preview branch only; never publish, deploy, or trigger on PR/untrusted forks.
+# No private-repository runner usage is requested.
+on:
+  push:
+    branches: [arm64-preview]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-preview-native
+  cancel-in-progress: true
+
+jobs:
+  native-arm64:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/arm64-preview'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      LC_ALL: C
+    steps:
+      - name: Checkout exact preview revision
+        # Official actions/checkout v4.2.2, immutable release commit.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify native host and toolchain
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ARCH}" = ARM64
+          test "$(uname -m)" = aarch64
+          test "$(uname -s)" = Linux
+          grep -Eq '^CPU architecture|^Features' /proc/cpuinfo
+          if grep -Eq 'GenuineIntel|AuthenticAMD' /proc/cpuinfo; then
+            echo 'Host kernel CPU evidence is not native AArch64' >&2
+            exit 1
+          fi
+          git rev-parse HEAD
+          uname -a
+          if ! command -v as >/dev/null || ! command -v ld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends binutils
+          fi
+          as --version
+          as --version | grep -q aarch64
+          ld -V
+          ld -V | grep -q aarch64linux
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup run 1.100.1 rustc --version | tee rust-toolchain-evidence.log
+          grep -q '^rustc 1\.100\.1 ' rust-toolchain-evidence.log
+      - name: Build exact preview compiler and validate native ELF guards
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 build --locked --offline -p xeo-cli
+          cargo +1.100.1 test --locked --offline -p xeo-compiler --lib aarch64 -- --nocapture
+          cargo +1.100.1 test --locked --offline -p xeo-cli --bin xeo arm64 -- --nocapture
+      - name: Real ARM64 kernel syscall and startup enforcement
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cargo +1.100.1 test --locked --offline -p xeo-compiler --test aarch64_native -- --nocapture
+      - name: Native CLI and checked scalar oracle (no emulation)
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          python3 validation/arm64_console_acceptance.py --mode native --xeo target/debug/xeo --xeoc target/debug/xeoc

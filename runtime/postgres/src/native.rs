@@ -1382,6 +1382,215 @@ pub fn begin_transaction_plan(
         },
     })
 }
+/// Move-only owned read-only scope, no mutation or general SQL methods.
+pub struct ReadTransactionPlan(OwnedTransactionPlan);
+impl ReadTransactionPlan {
+    pub fn read_next(&mut self, params: &[TypedValue]) -> PlanResult<TypedValue> {
+        self.0.checked_step(StepKind::Lookup, |c, step| match step {
+            PlanStep::Read(q) => required_read_query(c, q, params),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    pub fn read_optional_next(&mut self, params: &[TypedValue]) -> PlanResult<Option<TypedValue>> {
+        self.0.checked_step(StepKind::Lookup, |c, step| match step {
+            PlanStep::ReadOptional(q) => optional_read_query(c, q, params),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    pub fn read_record_next(
+        &mut self,
+        params: &[TypedValue],
+    ) -> PlanResult<Vec<(String, TypedValue)>> {
+        self.0.checked_step(StepKind::Lookup, |c, step| match step {
+            PlanStep::ReadRecord(q) => required_record_query(c, q, params),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    /// Required single row; each nullable field alone may contain SQL NULL.
+    pub fn read_nullable_record_next(
+        &mut self,
+        params: &[TypedValue],
+    ) -> PlanResult<Vec<(String, Option<TypedValue>)>> {
+        self.0.checked_step(StepKind::Lookup, |c, step| match step {
+            PlanStep::ReadNullableRecord(q) => required_nullable_record_query(c, q, params),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    pub fn completed(&self) -> usize {
+        self.0.completed()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn rollback_status(&self) -> Option<RollbackCertainty> {
+        self.0.rollback_status()
+    }
+    pub fn commit(self) -> PlanResult<PlanReceipt> {
+        self.0.commit()
+    }
+    pub fn rollback(self) -> PlanResult<RollbackReceipt> {
+        self.0.rollback()
+    }
+}
+fn required_read_query(
+    c: &Connection,
+    q: &Query,
+    params: &[TypedValue],
+) -> std::result::Result<TypedValue, MixedFailure> {
+    optional_read_query(c, q, params)?.ok_or(MixedFailure::RequiredRowMissing)
+}
+fn required_record_query(
+    c: &Connection,
+    q: &Query,
+    params: &[TypedValue],
+) -> std::result::Result<Vec<(String, TypedValue)>, MixedFailure> {
+    if params.len() != q.parameters.len() {
+        return Err(MixedFailure::LookupBinding(Error::ParameterCount));
+    }
+    for (p, w) in params.iter().zip(&q.parameters) {
+        if p.ty != w.ty {
+            return Err(MixedFailure::LookupBinding(Error::ParameterType));
+        }
+        if !p.value.fits(&w.ty) {
+            return Err(MixedFailure::LookupBinding(Error::ParameterValue));
+        }
+    }
+    let mut rows = c.query_mixed(&q.sql(), &q.parameters, &q.projection, true, params)?;
+    let row = rows.pop().ok_or(MixedFailure::RequiredRowMissing)?;
+    if row.len() != q.projection.len() {
+        return Err(MixedFailure::LookupResult(Error::Decode));
+    }
+    row.into_iter()
+        .zip(&q.projection)
+        .map(|(c, p)| {
+            let v = c.value.ok_or(MixedFailure::LookupResult(Error::Decode))?;
+            Ok((
+                p.name.clone(),
+                TypedValue::new(&c.ty, v).map_err(MixedFailure::LookupResult)?,
+            ))
+        })
+        .collect()
+}
+fn required_nullable_record_query(
+    c: &Connection,
+    q: &Query,
+    params: &[TypedValue],
+) -> std::result::Result<Vec<(String, Option<TypedValue>)>, MixedFailure> {
+    if params.len() != q.parameters.len() {
+        return Err(MixedFailure::LookupBinding(Error::ParameterCount));
+    }
+    for (p, w) in params.iter().zip(&q.parameters) {
+        if p.ty != w.ty {
+            return Err(MixedFailure::LookupBinding(Error::ParameterType));
+        }
+        if !p.value.fits(&w.ty) {
+            return Err(MixedFailure::LookupBinding(Error::ParameterValue));
+        }
+    }
+    let mut rows = c.query_mixed(&q.sql(), &q.parameters, &q.projection, true, params)?;
+    let row = rows.pop().ok_or(MixedFailure::RequiredRowMissing)?;
+    if row.len() != q.projection.len() {
+        return Err(MixedFailure::LookupResult(Error::Decode));
+    }
+    row.into_iter()
+        .zip(&q.projection)
+        .map(|(c, p)| {
+            let v = match c.value {
+                Some(v) => Some(TypedValue::new(&c.ty, v).map_err(MixedFailure::LookupResult)?),
+                None if p.nullable => None,
+                None => return Err(MixedFailure::LookupResult(Error::Decode)),
+            };
+            Ok((p.name.clone(), v))
+        })
+        .collect()
+}
+fn optional_read_query(
+    c: &Connection,
+    q: &Query,
+    params: &[TypedValue],
+) -> std::result::Result<Option<TypedValue>, MixedFailure> {
+    if params.len() != q.parameters.len() {
+        return Err(MixedFailure::LookupBinding(Error::ParameterCount));
+    }
+    for (p, w) in params.iter().zip(&q.parameters) {
+        if p.ty != w.ty {
+            return Err(MixedFailure::LookupBinding(Error::ParameterType));
+        }
+        if !p.value.fits(&w.ty) {
+            return Err(MixedFailure::LookupBinding(Error::ParameterValue));
+        }
+    }
+    let mut rows = c.query_mixed(&q.sql(), &q.parameters, &q.projection, true, params)?;
+    let Some(row) = rows.pop() else {
+        return Ok(None);
+    };
+    let cell = row
+        .into_iter()
+        .next()
+        .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+    let value = cell
+        .value
+        .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+    TypedValue::new(&cell.ty, value)
+        .map(Some)
+        .map_err(MixedFailure::LookupResult)
+}
+pub fn begin_read_plan(
+    approved: &ApprovedReadPlan,
+    password: &Password,
+) -> PlanResult<ReadTransactionPlan> {
+    let c = Connection::connect_mode(&approved.endpoint, password, "xeo-experimental-read-plan")
+        .map_err(PlanError::Connect)?;
+    let mut begun = false;
+    let guard = (|| {
+        c.command(
+            b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY\0",
+            b"BEGIN",
+        )?;
+        begun = true;
+        if c.status() != PQTRANS_INTRANS {
+            return Err(Error::Begin);
+        }
+        c.transaction_mode(b"on")?;
+        c.check_setting(b"SHOW transaction_isolation\0", b"repeatable read")?;
+        application_role::verify_read(&c, &approved.endpoint)?;
+        for (t, m) in approved.schema.models().iter().enumerate() {
+            if !approved.steps.iter().any(
+                |s| matches!(s,PlanStep::Read(q)|PlanStep::ReadOptional(q)|PlanStep::ReadRecord(q)|PlanStep::ReadNullableRecord(q) if q.table==m.table),
+            ) {
+                continue;
+            }
+            lock_outbox_target(&c, &m.table, false)?;
+            tenant_catalog::verify_table(
+                &c,
+                &approved.schema,
+                t,
+                m,
+                true,
+                false,
+                tenant_catalog::CatalogMode::ReadBusiness,
+            )
+            .map_err(|_| Error::Begin)?;
+        }
+        Ok::<(), Error>(())
+    })();
+    if guard.is_err() {
+        return Err(PlanError::Begin {
+            cleanup_confirmed: c.rollback(begun).is_ok(),
+        });
+    }
+    Ok(ReadTransactionPlan(OwnedTransactionPlan {
+        steps: approved.steps.clone(),
+        tenant: None,
+        state: PlanState::Active {
+            connection: PlanConnection::Direct(c),
+            completed: 0,
+        },
+    }))
+}
 /// Separate ordinary UPDATE authority; actual Serializable transaction and
 /// exact live column grants/catalog before exposing a mutable handle.
 pub fn begin_update_plan(

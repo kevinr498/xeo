@@ -1,0 +1,162 @@
+//! Test-only harness for REAL Linux AArch64 kernel behavior. These tests are
+//! explicitly ignored off ARM64; they cannot pass via a cross assembler or
+//! emulator. No language-level assembly escape hatch is introduced.
+use std::{
+    fs,
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use xeo_compiler::{aarch64, check};
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "xeo-arm64-native-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn real_kernel() {
+    assert!(
+        cfg!(all(
+            target_os = "linux",
+            target_arch = "aarch64",
+            target_endian = "little"
+        )),
+        "requires native little-endian Linux AArch64"
+    );
+    let cpu = fs::read_to_string("/proc/cpuinfo").unwrap();
+    assert!(
+        !cpu.contains("GenuineIntel")
+            && !cpu.contains("AuthenticAMD")
+            && (cpu.contains("CPU architecture") || cpu.contains("Features")),
+        "real kernel CPU evidence not AArch64"
+    );
+}
+fn run_asm(assembly: &str) -> Output {
+    real_kernel();
+    let temp = Temp::new();
+    let s = temp.0.join("probe.s");
+    let o = temp.0.join("probe.o");
+    let exe = temp.0.join("probe");
+    fs::write(&s, assembly).unwrap();
+    for res in [
+        Command::new("as")
+            .arg("-o")
+            .arg(&o)
+            .arg(&s)
+            .output()
+            .unwrap(),
+        Command::new("ld")
+            .args([
+                "-m",
+                "aarch64linux",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o)
+            .output()
+            .unwrap(),
+    ] {
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    Command::new(exe).output().unwrap()
+}
+fn generate(src: &str) -> String {
+    aarch64::generate(&check(src).unwrap()).unwrap()
+}
+fn inject(stdout: bool, code: &str) -> Output {
+    let a = generate(if stdout {
+        "import std.io fn main(){}"
+    } else {
+        "fn main(){}"
+    });
+    let marker = "  bl .Lfn0";
+    assert_eq!(a.matches(marker).count(), 1);
+    run_asm(&a.replace(marker, code))
+}
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_denies_syscalls_and_full_width_stdout_fd() {
+    // No harmful arguments or executable path; if enforcement regresses,
+    // the syscall would be trivial or EFAULT, not modify external resources.
+    for nr in [56, 63, 94, 117, 172, 198, 221, 0x4000_0040u32] {
+        let hex = format!(
+            "  movz x8, #{}\n  movk x8, #{}, lsl #16",
+            nr & 0xffff,
+            nr >> 16
+        );
+        let r=inject(true,&format!("{hex}\n  movn x0, #0\n  mov x1, xzr\n  mov x2, xzr\n  mov x3, xzr\n  mov x4, xzr\n  mov x5, xzr\n  svc #0"));
+        assert_eq!(r.status.signal(), Some(31), "syscall {nr}: {:?}", r.status);
+        assert!(r.stdout.is_empty());
+    }
+    for (auth, setup) in [
+        (true, "mov x0, #2"),
+        (true, "mov x0, #1\n  movk x0, #1, lsl #32"),
+        (false, "mov x0, #1"),
+    ] {
+        let r = inject(
+            auth,
+            &format!("  mov x8, #64\n  {setup}\n  mov x1, xzr\n  mov x2, xzr\n  svc #0"),
+        );
+        assert_eq!(r.status.signal(), Some(31), "stdout={auth}, setup={setup}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_enforces_arch_and_fail_closed_startup() {
+    let original = generate("import std.io fn main(){io.println(\"must not execute\")}");
+    let old = "  .long 3221225655"; // AUDIT_ARCH_AARCH64 0xc00000b7
+    assert_eq!(original.matches(old).count(), 1);
+    let wrong = original.replace(old, "  .long 3221225534"); // AUDIT_ARCH_X86_64
+    let killed = run_asm(&wrong);
+    assert_eq!(killed.status.signal(), Some(31));
+    assert!(killed.stdout.is_empty());
+    for (from, to) in [
+        ("  mov x0, #38\n  mov x1, #1", "  mov x0, #38\n  mov x1, #2"),
+        (
+            "  mov x0, #22\n  mov x1, #2",
+            "  mov x0, #22\n  mov x1, #99",
+        ),
+    ] {
+        assert_eq!(original.matches(from).count(), 1);
+        let fail = run_asm(&original.replace(from, to));
+        assert_eq!(fail.status.code(), Some(125));
+        assert!(fail.stdout.is_empty());
+    }
+    let valid = run_asm(&generate(
+        "import std.io fn main(){io.println(\"success\")}",
+    ));
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, b"success\n");
+    assert!(run_asm(&generate("fn main(){}")).status.success());
+}

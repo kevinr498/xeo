@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.58
+# Xeo language specification — draft 0.70
 
 **Secure by design. Correct by construction.**
 
@@ -99,3 +99,27 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.57 runtime-checked native conservation](postgresql-native-verified-conservation-checked.md)
 
 - [Implemented 0.58 native typed external input bindings](postgresql-native-input.md)
+
+- [Implemented 0.59 native computed external input](postgresql-native-input-computed.md)
+
+- [Implemented 0.60 native verified external input](postgresql-native-input-verified.md)
+
+- [Implemented 0.61 verified paired external inputs](postgresql-native-input-verified-pair.md)
+
+- [Implemented 0.62 relational affine integer contracts](relational-affine-contracts.md)
+
+- [Implemented 0.63 relational verified external input](postgresql-native-input-relational.md)
+
+- [Implemented 0.64 dynamic checked native relational row debit](postgresql-native-input-relational-row.md)
+
+- [Implemented 0.65 exact upper-sum relational contracts](sum-relational-affine-contracts.md)
+
+- [Implemented 0.66 dynamic verified two-row transfer](postgresql-input-relational-transfer.md)
+
+- [Implemented 0.67 native ordered read-only plans](postgresql-input-read-plan.md)
+
+- [Implemented 0.68 native Optional read-only results](postgresql-input-optional-read-plan.md)
+
+- [Implemented 0.69 native required record projections](postgresql-input-record-read-plan.md)
+
+- [Implemented 0.70 nullable native record fields](postgresql-input-nullable-record-read-plan.md)

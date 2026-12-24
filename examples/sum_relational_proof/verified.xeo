@@ -1,0 +1,10 @@
+import std.io
+fn credit(balance:UInt64,amount:UInt64)->UInt64
+    requires amount<=18446744073709551615-balance && amount>0
+    ensures result==balance+amount
+{
+    return balance+amount
+}
+fn main(){
+    io.println(credit(UInt64(42),UInt64(10)))
+}

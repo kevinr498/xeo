@@ -1,0 +1,57 @@
+import std.db
+type InvoiceId = distinct UUID
+type InvoiceVersion = distinct UInt64
+type AuditId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+    @version version: InvoiceVersion
+}
+@table("audit")
+model Audit {
+    @primary id: AuditId
+    message: String
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+lookup obtain_version(id:InvoiceId) {
+    SELECT version FROM Invoice WHERE id=:id
+}
+insert add_audit(id:AuditId,message:String) {
+    INSERT INTO Audit(id,message) VALUES(:id,:message)
+}
+update revise_invoice(id:InvoiceId,expected:InvoiceVersion,cents:UInt64) {
+    UPDATE Invoice SET cents=:cents WHERE id=:id AND version=:expected
+}
+
+input from:InvoiceId
+input to:InvoiceId
+input audit:AuditId
+input amount:UInt64
+input message:String
+fn debit(balance:UInt64,amount:UInt64)->UInt64
+    requires balance>=amount && amount>0
+    ensures result==balance-amount
+{ return balance-amount }
+fn credit(balance:UInt64,amount:UInt64)->UInt64
+    requires amount<=18446744073709551615-balance && amount>0
+    ensures result==balance+amount
+{ return balance+amount }
+fn main(){
+    transaction db input relational transfer plan {
+        let raw=input.amount
+        db.insert(add_audit,input.audit,input.message)
+        let centsA=db.lookupRequired(obtain_invoice,input.from)
+        let versionA=db.lookupRequired(obtain_version,input.from)
+        let centsB=db.lookupRequired(obtain_invoice,input.to)
+        let versionB=db.lookupRequired(obtain_version,input.to)
+        let debited=debit(centsA,raw)
+        db.update(revise_invoice,input.from,versionA,debited)
+        let credited=credit(centsB,raw)
+        db.update(revise_invoice,input.to,versionB,credited)
+        let savedA=db.lookupRequired(obtain_invoice,input.from)
+        let savedB=db.lookupRequired(obtain_invoice,input.to)
+    }
+}

@@ -25,6 +25,9 @@ pub enum Status {
     TenantMismatch = 14,
     VersionConflictOrMissing = 15,
     RuntimeConservationMismatch = 16,
+    RuntimeDebitMismatch = 17,
+    RuntimeTransferMismatch = 18,
+    Absent = 19,
 }
 impl Status {
     pub fn exit_code(self) -> Option<i32> {
@@ -41,8 +44,10 @@ impl Status {
             Self::CatalogRefused => 93,
             Self::TenantMismatch => 94,
             Self::VersionConflictOrMissing => 95,
-            Self::RuntimeConservationMismatch => 96,
-            Self::Ack => return None,
+            Self::RuntimeConservationMismatch
+            | Self::RuntimeDebitMismatch
+            | Self::RuntimeTransferMismatch => 96,
+            Self::Ack | Self::Absent => return None,
         })
     }
     pub fn description(self) -> &'static str {
@@ -55,6 +60,7 @@ impl Status {
             Self::RollbackUnconfirmed => "rollback unconfirmed; connection discarded",
             Self::CommitUnknown => "commit outcome unknown; connection discarded",
             Self::Ack => "stage acknowledged; not committed",
+            Self::Absent => "optional query returned zero rows; not committed",
             Self::Serialization => "serialization failure; rollback confirmed",
             Self::Missing => "required row missing; rollback confirmed",
             Self::CatalogRefused => {
@@ -62,6 +68,10 @@ impl Status {
             }
             Self::TenantMismatch => "tenant authority mismatch; rollback confirmed",
             Self::VersionConflictOrMissing => "version conflict or missing row; rollback confirmed",
+            Self::RuntimeDebitMismatch => "runtime debit validation mismatch; rollback confirmed",
+            Self::RuntimeTransferMismatch => {
+                "runtime transfer validation mismatch; rollback confirmed"
+            }
             Self::RuntimeConservationMismatch => {
                 "runtime conservation validation mismatch; rollback confirmed"
             }
@@ -83,10 +93,40 @@ pub enum Profile {
     VerifiedConservation,
     CheckedConservation,
     Input,
+    InputComputed,
+    InputVerified,
+    InputVerifiedPair,
+    InputRelational,
+    InputRelationalRow,
+    InputRelationalTransfer,
+    InputRead,
+    InputOptionalRead,
+    InputRecordRead,
+    InputNullableRecordRead,
 }
 impl Profile {
     pub fn for_app(app: &OrderedApplication) -> Self {
-        if app.is_input() {
+        if app.is_nullable_record() {
+            Self::InputNullableRecordRead
+        } else if app.record_shape().is_some() {
+            Self::InputRecordRead
+        } else if app.is_optional_read() {
+            Self::InputOptionalRead
+        } else if app.read_result().is_some() {
+            Self::InputRead
+        } else if app.input_transfer().is_some() {
+            Self::InputRelationalTransfer
+        } else if app.input_debit().is_some() {
+            Self::InputRelationalRow
+        } else if app.is_input_relational() {
+            Self::InputRelational
+        } else if app.second_native_input().is_some() {
+            Self::InputVerifiedPair
+        } else if app.native_input().is_some() && app.is_verified() {
+            Self::InputVerified
+        } else if app.native_input().is_some() {
+            Self::InputComputed
+        } else if app.is_input() {
             Self::Input
         } else if app.is_checked_conservation() {
             Self::CheckedConservation
@@ -126,6 +166,16 @@ impl Profile {
             Self::VerifiedConservation => b"XEOQ0016",
             Self::CheckedConservation => b"XEOQ0017",
             Self::Input => b"XEOQ0018",
+            Self::InputComputed => b"XEOQ0019",
+            Self::InputVerified => b"XEOQ0020",
+            Self::InputVerifiedPair => b"XEOQ0021",
+            Self::InputRelational => b"XEOQ0022",
+            Self::InputRelationalRow => b"XEOQ0023",
+            Self::InputRelationalTransfer => b"XEOQ0024",
+            Self::InputRead => b"XEOQ0025",
+            Self::InputOptionalRead => b"XEOQ0026",
+            Self::InputRecordRead => b"XEOQ0027",
+            Self::InputNullableRecordRead => b"XEOQ0028",
         }
     }
     fn response_magic(self) -> &'static [u8; 8] {
@@ -142,6 +192,16 @@ impl Profile {
             Self::VerifiedConservation => b"XEOR0016",
             Self::CheckedConservation => b"XEOR0017",
             Self::Input => b"XEOR0018",
+            Self::InputComputed => b"XEOR0019",
+            Self::InputVerified => b"XEOR0020",
+            Self::InputVerifiedPair => b"XEOR0021",
+            Self::InputRelational => b"XEOR0022",
+            Self::InputRelationalRow => b"XEOR0023",
+            Self::InputRelationalTransfer => b"XEOR0024",
+            Self::InputRead => b"XEOR0025",
+            Self::InputOptionalRead => b"XEOR0026",
+            Self::InputRecordRead => b"XEOR0027",
+            Self::InputNullableRecordRead => b"XEOR0028",
         }
     }
 }
@@ -212,6 +272,43 @@ pub fn response_for(
     b[56..].copy_from_slice(&word.to_le_bytes());
     b
 }
+pub const RECORD_RESPONSE_BYTES: usize = 88;
+pub fn record_response(plan: &[u8; 32], step: usize, status: Status, words: [u64; 4]) -> [u8; 88] {
+    assert!(status == Status::Ack || words == [0; 4]);
+    let mut b = [0; 88];
+    b[..64].copy_from_slice(&response_for(
+        Profile::InputRecordRead,
+        plan,
+        step,
+        status,
+        words[0],
+    ));
+    for (i, w) in words[1..].iter().enumerate() {
+        b[64 + i * 8..72 + i * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+pub const NULLABLE_RECORD_RESPONSE_BYTES: usize = 104;
+pub fn nullable_record_response(
+    plan: &[u8; 32],
+    step: usize,
+    status: Status,
+    words: [u64; 6],
+) -> [u8; 104] {
+    assert!(status == Status::Ack || words == [0; 6]);
+    let mut b = [0; 104];
+    b[..64].copy_from_slice(&response_for(
+        Profile::InputNullableRecordRead,
+        plan,
+        step,
+        status,
+        words[0],
+    ));
+    for (i, w) in words[1..].iter().enumerate() {
+        b[64 + i * 8..72 + i * 8].copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
 pub fn integer_word(i: Integer, w: u64) -> Option<i128> {
     let v = if i.signed {
         (w as i64) as i128
@@ -251,6 +348,14 @@ fn canonical(s: &mut String, i: Integer, reg: &str) {
     writeln!(s, "  cmp {reg},r10\n  jne .Lprotocol_fail").unwrap();
 }
 pub fn generate(app: &OrderedApplication, plan: &[u8; 32]) -> String {
+    let reply_bytes = if app.is_nullable_record() {
+        104
+    } else if app.record_shape().is_some() {
+        88
+    } else {
+        64
+    };
+    let record_stride = if app.is_nullable_record() { 48 } else { 32 };
     let profile = Profile::for_app(app);
     let mut s = String::from(
         r#".intel_syntax noprefix
@@ -296,11 +401,15 @@ _start:
   xor r12d,r12d
   call .Lprepare
   call .Lexchange
-  test r14,r14
-  jne .Lprotocol_fail
-  cmp r13,7
-  je .Lactions
-  cmp r13,1
+"#,
+    );
+    if app.native_input().is_some() {
+        s.push_str("  cmp r13,7\n  je .Lactions\n  test r14,r14\n  jne .Lprotocol_fail\n");
+    } else {
+        s.push_str("  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lactions\n");
+    }
+    s.push_str(
+        r#"  cmp r13,1
   je .Lterminal_failure
   cmp r13,2
   je .Lterminal_failure
@@ -312,6 +421,21 @@ _start:
         s.push_str("  cmp r13,13\n  je .Lterminal_failure\n");
     }
     s.push_str("  jmp .Lprotocol_fail\n.Lactions:\n");
+    if let Some(index) = app.native_input() {
+        let Scalar::Integer(i) = app.inputs()[index].ty.scalar else {
+            unreachable!()
+        };
+        canonical(&mut s, i, "r14");
+        s.push_str("  mov [rip+.Lslots],r14\n");
+    }
+    if let Some(index) = app.second_native_input() {
+        let Scalar::Integer(i) = app.inputs()[index].ty.scalar else {
+            unreachable!()
+        };
+        s.push_str("  mov r12d,256\n  call .Lprepare\n  call .Lexchange\n  cmp r13,7\n  jne .Lprotocol_fail\n");
+        canonical(&mut s, i, "r14");
+        s.push_str("  mov [rip+.Lslots+8],r14\n");
+    }
     let mismatch = if app.is_tenant() {
         "  cmp r13,14\n  je .Lterminal_failure\n"
     } else {
@@ -325,16 +449,28 @@ _start:
                 second,
                 output,
             } => {
-                if let Some(slot) = second {
-                    writeln!(s, "  mov rsi,[rip+.Lslots+{}]", slot * 8).unwrap();
+                if app.record_handler(function) {
+                    writeln!(
+                        s,
+                        "  lea rdi,[rip+.Lrecord_slots+{}]\n  call .Lfn{}",
+                        input * record_stride,
+                        function
+                    )
+                    .unwrap();
+                } else if app.optional_handler(function) {
+                    writeln!(s,"  sub rsp,16\n  mov rax,[rip+.Loptional_tags+{}]\n  mov [rsp],rax\n  mov rax,[rip+.Lslots+{}]\n  mov [rsp+8],rax\n  mov rdi,rsp\n  call .Lfn{}\n  add rsp,16",input*8,input*8,function).unwrap();
+                } else {
+                    if let Some(slot) = second {
+                        writeln!(s, "  mov rsi,[rip+.Lslots+{}]", slot * 8).unwrap();
+                    }
+                    writeln!(
+                        s,
+                        "  mov rdi,[rip+.Lslots+{}]\n  call .Lfn{} ",
+                        input * 8,
+                        function
+                    )
+                    .unwrap();
                 }
-                writeln!(
-                    s,
-                    "  mov rdi,[rip+.Lslots+{}]\n  call .Lfn{} ",
-                    input * 8,
-                    function
-                )
-                .unwrap();
                 let Scalar::Integer(i) = app.slots()[output].scalar else {
                     unreachable!()
                 };
@@ -356,29 +492,64 @@ _start:
                     }
                 }
                 s.push_str("  call .Lexchange\n");
-                let runtime_mismatch = if app.checked_conservation().is_some_and(|spec| {
-                    spec.legs().iter().any(|leg| {
-                        [
-                            leg.old_balance_step(),
-                            leg.old_version_step(),
-                            leg.cas_step(),
-                            leg.readback_step(),
-                        ]
-                        .contains(&(index + 1))
-                    })
-                }) {
-                    "  cmp r13,16\n  je .Lterminal_failure\n"
-                } else {
-                    ""
-                };
+                let runtime_mismatch =
+                    if app.input_transfer().is_some() && (2..=9).contains(&(index + 1)) {
+                        "  cmp r13,18\n  je .Lterminal_failure\n"
+                    } else if app.input_debit().is_some() && (2..=5).contains(&(index + 1)) {
+                        "  cmp r13,17\n  je .Lterminal_failure\n"
+                    } else if app.checked_conservation().is_some_and(|spec| {
+                        spec.legs().iter().any(|leg| {
+                            [
+                                leg.old_balance_step(),
+                                leg.old_version_step(),
+                                leg.cas_step(),
+                                leg.readback_step(),
+                            ]
+                            .contains(&(index + 1))
+                        })
+                    }) {
+                        "  cmp r13,16\n  je .Lterminal_failure\n"
+                    } else {
+                        ""
+                    };
                 if step.kind() == OrderedKind::Lookup {
+                    let optional = app.read_step_optional(index);
+                    if optional {
+                        writeln!(s, "  cmp r13,19\n  je .Loptional_absent{a}").unwrap();
+                    }
                     writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n{mismatch}{runtime_mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                     let slot = step.result_slot().unwrap();
+                    if app.read_step_record(index) {
+                        let shape = app.record_shape().unwrap();
+                        let mut n = 0;
+                        for f in &shape.fields {
+                            let Scalar::Integer(i) = f.ty.scalar else {
+                                unreachable!()
+                            };
+                            if f.nullable {
+                                writeln!(s,"  mov r14,[rip+.Lresponse+{}]\n  cmp r14,1\n  je .Lrecord_some{a}_{n}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp QWORD PTR [rip+.Lresponse+{}],0\n  jne .Lprotocol_fail\n.Lrecord_some{a}_{n}:\n  mov [rip+.Lrecord_slots+{}],r14",56+n*8,64+n*8,slot*record_stride+n*8).unwrap();
+                                n += 1;
+                            }
+                            writeln!(s, "  mov r14,[rip+.Lresponse+{}]", 56 + n * 8).unwrap();
+                            canonical(&mut s, i, "r14");
+                            writeln!(
+                                s,
+                                "  mov [rip+.Lrecord_slots+{}],r14",
+                                slot * record_stride + n * 8
+                            )
+                            .unwrap();
+                            n += 1;
+                        }
+                        continue;
+                    }
                     let Scalar::Integer(i) = app.slots()[slot].scalar else {
                         unreachable!()
                     };
                     canonical(&mut s, i, "r14");
                     writeln!(s, "  mov [rip+.Lslots+{}],r14", slot * 8).unwrap();
+                    if optional {
+                        writeln!(s,"  mov QWORD PTR [rip+.Loptional_tags+{}],1\n  jmp .Loptional_done{a}\n.Loptional_absent{a}:\n  test r14,r14\n  jne .Lprotocol_fail\n  mov QWORD PTR [rip+.Lslots+{}],0\n  mov QWORD PTR [rip+.Loptional_tags+{}],0\n.Loptional_done{a}:",slot*8,slot*8,slot*8).unwrap();
+                    }
                 } else {
                     let conflict = if app.is_version() && step.kind() == OrderedKind::Update {
                         "  cmp r13,15\n  je .Lterminal_failure\n"
@@ -390,12 +561,16 @@ _start:
             }
         }
     }
-    writeln!(
-        s,
-        "  mov r12d,{}\n  call .Lprepare\n  call .Lexchange",
-        app.steps().len() + 1
-    )
-    .unwrap();
+    if let Some(slot) = app.read_result() {
+        writeln!(s,"  mov r12d,{}\n  call .Lprepare\n  mov rax,[rip+.Lslots+{}]\n  mov [rip+.Lrequest+48],rax\n  call .Lexchange",app.steps().len()+1,slot*8).unwrap();
+    } else {
+        writeln!(
+            s,
+            "  mov r12d,{}\n  call .Lprepare\n  call .Lexchange",
+            app.steps().len() + 1
+        )
+        .unwrap();
+    }
     s.push_str(
         r#"  test r14,r14
   jne .Lprotocol_fail
@@ -409,6 +584,12 @@ _start:
   je .Lterminal_status
 "#,
     );
+    if app.input_transfer().is_some() {
+        s.push_str("  cmp r13,18\n  je .Lterminal_status\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str("  cmp r13,17\n  je .Lterminal_status\n");
+    }
     if app.is_checked_conservation() {
         s.push_str("  cmp r13,16\n  je .Lterminal_status\n");
     }
@@ -433,6 +614,12 @@ _start:
     if app.is_version() {
         s.push_str("  cmp r13,15\n  je .Lversion_conflict\n");
     }
+    if app.input_transfer().is_some() {
+        s.push_str("  cmp r13,18\n  je .Lruntime_transfer_mismatch\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str("  cmp r13,17\n  je .Lruntime_debit_mismatch\n");
+    }
     if app.is_checked_conservation() {
         s.push_str("  cmp r13,16\n  je .Lruntime_conservation_mismatch\n");
     }
@@ -452,6 +639,12 @@ _start:
     }
     if app.is_version() {
         s.push_str(".Lversion_conflict:\n  mov edi,95\n  jmp .Lexit\n");
+    }
+    if app.input_transfer().is_some() {
+        s.push_str(".Lruntime_transfer_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str(".Lruntime_debit_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
     }
     if app.is_checked_conservation() {
         s.push_str(".Lruntime_conservation_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
@@ -486,21 +679,25 @@ _start:
   jne .Lprotocol_fail
 "#,
     );
+    if app.second_native_input().is_some() {
+        s.push_str("  cmp r12,256\n  je .Lawait_reply\n");
+    }
     writeln!(
         s,
         "  cmp r12,{}\n  jb .Lawait_reply\n  jne .Lprotocol_fail\n  call .Lclose_request",
         app.steps().len() + 1
     )
     .unwrap();
-    s.push_str(
+    write!(
+        s,
         r#".Lawait_reply:
   call .Lwait_response
   xor eax,eax
   xor edi,edi
   lea rsi,[rip+.Lresponse]
-  mov edx,64
+  mov edx,{reply_bytes}
   syscall
-  cmp rax,64
+  cmp rax,{reply_bytes}
   jne .Lprotocol_fail
   cld
   lea rsi,[rip+.Lresponse]
@@ -512,7 +709,38 @@ _start:
   jne .Lprotocol_fail
   mov r13,[rip+.Lresponse+48]
   mov r14,[rip+.Lresponse+56]
-  ret
+"#
+    )
+    .unwrap();
+    if let Some(shape) = app.record_shape() {
+        s.push_str("  cmp r13,7\n  jne .Lrecord_padding\n");
+        for i in 0..app.steps().len() {
+            if app.read_step_record(i) {
+                writeln!(s, "  cmp r12,{}\n  je .Lrecord_ack_padding", i + 1).unwrap();
+            }
+        }
+        s.push_str(".Lrecord_padding:\n");
+        for i in 1..shape.words() {
+            writeln!(
+                s,
+                "  cmp QWORD PTR [rip+.Lresponse+{}],0\n  jne .Lprotocol_fail",
+                56 + i * 8
+            )
+            .unwrap();
+        }
+        s.push_str(".Lrecord_ack_padding:\n");
+        for i in shape.words()..(reply_bytes - 56) / 8 {
+            writeln!(
+                s,
+                "  cmp QWORD PTR [rip+.Lresponse+{}],0\n  jne .Lprotocol_fail",
+                56 + i * 8
+            )
+            .unwrap();
+        }
+    }
+    write!(
+        s,
+        r#"  ret
 .Lclose_request:
   mov eax,3
   mov edi,1
@@ -525,7 +753,7 @@ _start:
   xor eax,eax
   xor edi,edi
   lea rsi,[rip+.Lresponse]
-  mov edx,64
+  mov edx,{reply_bytes}
   syscall
   test rax,rax
   jne .Lprotocol_fail
@@ -573,8 +801,9 @@ _start:
   ud2
 .section .rodata
 .balign 8
-"#,
-    );
+"#
+    )
+    .unwrap();
     fn bytes(s: &mut String, b: &[u8]) {
         writeln!(
             s,
@@ -616,11 +845,27 @@ _start:
     emit(&mut s, &mut n, 0x20, 0, 0, "0");
     allow(&mut s, &mut n, 1, &["1", ".Lrequest", "176"]);
     allow(&mut s, &mut n, 3, &["1"]);
-    allow(&mut s, &mut n, 0, &["0", ".Lresponse", "64"]);
+    allow(
+        &mut s,
+        &mut n,
+        0,
+        &["0", ".Lresponse", &reply_bytes.to_string()],
+    );
     allow(&mut s, &mut n, 7, &[".Lpollfd", "1", "30000"]);
     allow(&mut s, &mut n, 60, &[]);
     emit(&mut s, &mut n, 6, 0, 0, "0x80000000");
-    writeln!(s,".balign 8\n.Lfilter_program:\n  .short {n}\n  .zero 6\n  .quad .Lfilter\n.section .data\n.balign 8\n.Lpollfd: .long 0\n.short 1,0\n.section .bss\n.balign 8\n.Lresponse: .zero 64\n.Lstat: .zero 144\n.Lslots: .zero 256\n.section .note.GNU-stack,\"\",@progbits").unwrap();
+    writeln!(s,".balign 8\n.Lfilter_program:\n  .short {n}\n  .zero 6\n  .quad .Lfilter\n.section .data\n.balign 8\n.Lpollfd: .long 0\n.short 1,0\n.section .bss\n.balign 8\n.Lresponse: .zero {reply_bytes}\n.Lstat: .zero 144\n.Lslots: .zero 256\n.section .note.GNU-stack,\"\",@progbits").unwrap();
+    if app.record_shape().is_some() {
+        writeln!(
+            s,
+            "\n.section .bss\n.balign 8\n.Lrecord_slots: .zero {}",
+            32 * record_stride
+        )
+        .unwrap();
+    }
+    if app.is_optional_read() {
+        s.push_str("\n.section .bss\n.balign 8\n.Loptional_tags: .zero 256\n");
+    }
     s.push_str("\n.section .data\n.balign 8\n.Lrequest:\n");
     bytes(&mut s, &request_for(profile, plan, 0, [0; WORDS]));
     s.push_str(&crate::codegen::db_calculation_fragments(

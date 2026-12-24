@@ -5,7 +5,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db verify-plan SOURCE.xeo  (offline checked calculation evidence)\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE for input plan]  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
+#[path = "arm64.rs"]
+mod arm64;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeTarget {
+    X86_64,
+    Aarch64,
+}
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check [--target linux-aarch64] SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db verify-plan SOURCE.xeo  (offline checked calculation evidence)\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE for input plan]  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] [--target linux-x86_64|linux-aarch64] SOURCE.xeo [-o OUTPUT]\n  xeo run [--target linux-aarch64 on native Linux AArch64] SOURCE.xeo\n  xeoc [--target linux-aarch64] SOURCE.xeo [-o OUTPUT]\n\nDefault x86 output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nExplicit experimental Linux AArch64 output: SOURCE_DIRECTORY/build/linux-aarch64/SOURCE_STEM (primitive console only; no native parity claim).\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -37,7 +44,15 @@ fn verified_plan_evidence(
     let proof = app
         .canonical_proofs()
         .ok_or("error[DB-017]: missing verified plan proof")?;
-    let header = b"xeo-db-calculation-proofs-v1\n";
+    let header = if app.input_transfer().is_some() {
+        b"xeo-db-calculation-proofs-v4\n"
+    } else if app.input_debit().is_some() {
+        b"xeo-db-calculation-proofs-v3\n"
+    } else if app.is_input_relational() {
+        b"xeo-db-calculation-proofs-v2\n"
+    } else {
+        b"xeo-db-calculation-proofs-v1\n"
+    };
     let rest = proof
         .strip_prefix(header)
         .ok_or("error[DB-017]: invalid sealed proof format")?;
@@ -87,7 +102,27 @@ fn verify_plan(args: &[OsString]) -> Result<i32, String> {
         return Err("error[DB-017]: expected Xeo source".into());
     }
     let text = crate::policy::read_source(&source)?;
-    let app = if xeo_compiler::db::is_checked_conservation_ordered_application(&text)
+    let app = if xeo_compiler::db::is_input_relational_transfer_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_transfer_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_relational_row_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_row_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_relational_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_verified_pair_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_verified_pair_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_verified_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_verified_ordered_application(&text)
+    } else if xeo_compiler::db::is_checked_conservation_ordered_application(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
         xeo_compiler::db::parse_checked_conservation_ordered_application(&text)
@@ -114,6 +149,11 @@ fn verify_plan(args: &[OsString]) -> Result<i32, String> {
     Ok(0)
 }
 fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    // No broker or schema command is enabled on the initial native ARM host
+    // subset. This guard precedes any feature-specific dispatch.
+    if arm64::native_host() && !compiler && args.first().is_some_and(|a| a == "db") {
+        return Err("error[TARGET-002]: database commands are unsupported on the experimental Linux AArch64 host".into());
+    }
     if !compiler
         && args.first().is_some_and(|a| a == "db")
         && args.get(1).is_some_and(|a| a == "verify-plan")
@@ -159,10 +199,14 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!(
-            "xeo {} (experimental linux-x86_64)",
-            env!("CARGO_PKG_VERSION")
-        );
+        if arm64::native_host() {
+            println!("xeo {} (experimental linux-aarch64 console subset; explicit target required)", env!("CARGO_PKG_VERSION"));
+        } else {
+            println!(
+                "xeo {} (experimental linux-x86_64)",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
         return Ok(0);
     }
     let (cmd, tail) = if !compiler && args[0] == "db" {
@@ -190,6 +234,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let mut i = 0;
     let mut release = false;
     let mut profile = None;
+    let mut target = None;
     while i < tail.len() {
         match tail[i].to_str() {
             Some("-o" | "--output") => {
@@ -198,6 +243,17 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 }
                 i += 1;
                 output = Some(PathBuf::from(&tail[i]));
+            }
+            Some("--target") => {
+                if !matches!(cmd, "build" | "run" | "check") || target.is_some() || i + 1 >= tail.len() {
+                    return Err("error[CLI-001]: expected one --target linux-x86_64|linux-aarch64 on build, run or check".into());
+                }
+                i += 1;
+                target = Some(match tail[i].to_str() {
+                    Some("linux-x86_64") => NativeTarget::X86_64,
+                    Some("linux-aarch64") => NativeTarget::Aarch64,
+                    _ => return Err("error[TARGET-001]: unsupported native target; expected linux-x86_64 or experimental linux-aarch64".into()),
+                });
             }
             Some("--release") if cmd == "build" => release = true,
             Some("--size" | "--speed") if cmd == "build" => {
@@ -230,17 +286,35 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     if source.extension().and_then(|x| x.to_str()) != Some("xeo") {
         return Err("error[CLI-001]: expected a .xeo source file".into());
     }
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("error[TARGET-001]: security/backend enforcement for this host is unsupported; only linux-x86_64 is implemented".into());
+    let target = match target {
+        Some(t) => t,
+        None if arm64::x86_host() => NativeTarget::X86_64,
+        None => return Err("error[TARGET-001]: non-x86 hosts require explicit --target linux-aarch64 on supported little-endian Linux AArch64".into()),
+    };
+    match target {
+        NativeTarget::X86_64 if !arm64::x86_host() =>
+            return Err("error[TARGET-001]: x86_64 backend requires a little-endian Linux x86_64 host".into()),
+        NativeTarget::Aarch64 if !arm64::x86_host() && !arm64::native_host() =>
+            return Err("error[TARGET-001]: Linux AArch64 backend requires little-endian Linux x86_64 or AArch64 host".into()),
+        NativeTarget::Aarch64 if cmd == "run" && !arm64::native_host() =>
+            return Err("error[TARGET-001]: cross-built AArch64 executables cannot be run by xeo on x86_64; use an actual Linux AArch64 kernel".into()),
+        _ => {}
     }
+    let is_arm = target == NativeTarget::Aarch64;
     let source = crate::policy::canonical_source(&source)?;
     let source_dir = source.parent().ok_or("invalid source path")?;
     let policy_input = crate::policy::discover(source_dir)?;
     let manifest = policy_input.as_ref().map(|x| &x.manifest);
+    if is_arm && manifest.is_some_and(|m| m.tcp_port_approved().is_some()) {
+        return Err("error[TARGET-002]: inbound TCP capability is unsupported in the Linux AArch64 console subset".into());
+    }
     let text = crate::policy::read_source(&source)?;
     let schema_source = xeo_compiler::db::is_schema_source(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
     if schema_source {
+        if is_arm {
+            return Err("error[TARGET-002]: database profiles are unsupported in the Linux AArch64 console subset".into());
+        }
         if compiler || !matches!(cmd, "check" | "db-generate") {
             return Err("error[DB-001]: schema-only std.db source has no executable; use xeo check or xeo db generate".into());
         }
@@ -257,9 +331,15 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     }
     if matches!(cmd, "check" | "verify") {
         let ir = xeo_compiler::check_with_asset_loader(&text, manifest, |name| {
-            crate::policy::read_asset(source_dir, name)
+            if is_arm { Err("Linux AArch64 console subset cannot load web assets".into()) }
+            else { crate::policy::read_asset(source_dir, name) }
         })
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        if is_arm {
+            xeo_compiler::aarch64::validate(&ir).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+            println!("Checked {} function(s). Experimental Linux AArch64 primitive console target checks passed.", ir.functions.len());
+            return Ok(0);
+        }
         if cmd == "verify" && ir.proofs.is_empty() {
             return Err("error[VERIFY-001]: no finite ensures obligations declared".into());
         }
@@ -300,7 +380,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                         .map(|((name, _), (lo, hi))| format!("{name}=[{lo},{hi}]"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    println!("  {}: VERIFIED affine typed IR postcondition (exact admitted box {intervals}; return range [{},{}]; symbolic, not enumerated)",proof.function,a.result_range.0,a.result_range.1);
+                    if let Some(r) = &a.sum_relation {
+                        println!("  {}: VERIFIED sum relational affine typed IR postcondition (box bounds {intervals}; parameter sum <= {}; {} feasible vertices; return range [{},{}]; symbolic, not enumerated)",proof.function,r.maximum_sum,r.vertices.len(),a.result_range.0,a.result_range.1);
+                    } else if let Some(r) = &a.relation {
+                        println!("  {}: VERIFIED relational affine typed IR postcondition (box bounds {intervals}; parameter {} - parameter {} >= {}; {} feasible vertices; return range [{},{}]; symbolic, not enumerated)",proof.function,r.greater_parameter,r.lesser_parameter,r.minimum_difference,r.vertices.len(),a.result_range.0,a.result_range.1);
+                    } else {
+                        println!("  {}: VERIFIED affine typed IR postcondition (exact admitted box {intervals}; return range [{},{}]; symbolic, not enumerated)",proof.function,a.result_range.0,a.result_range.1);
+                    }
                     continue;
                 }
                 if proof.has_requires {
@@ -323,12 +409,22 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     if release || profile.is_some() {
         eprintln!("note: all bootstrap builds use the same stripped native backend; optimization profiles are not yet differentiated")
     }
-    let (ir, mut asm) = xeo_compiler::assembly_with_asset_loader(&text, manifest, |name| {
-        crate::policy::read_asset(source_dir, name)
-    })
-    .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let (ir, mut asm) = if is_arm {
+        let ir = xeo_compiler::check_with_asset_loader(&text, manifest, |_| {
+            Err("Linux AArch64 console subset cannot load web assets".into())
+        }).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        let asm = xeo_compiler::aarch64::generate(&ir).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        (ir, asm)
+    } else {
+        xeo_compiler::assembly_with_asset_loader(&text, manifest, |name| {
+            crate::policy::read_asset(source_dir, name)
+        }).map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    };
     let stem = source.file_stem().ok_or("invalid source file stem")?;
-    let output = output.unwrap_or_else(|| source_dir.join("build").join(stem));
+    let output = output.unwrap_or_else(|| {
+        let base = source_dir.join("build");
+        if is_arm { base.join("linux-aarch64").join(stem) } else { base.join(stem) }
+    });
     let output = if output.is_absolute() {
         output
     } else {
@@ -496,9 +592,25 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let mut proof_evidence = None;
     let conditional_proofs = ir.proofs.iter().any(|p| p.has_requires);
     let affine_proofs = ir.proofs.iter().any(|p| p.affine.is_some());
+    let relational_proofs = ir
+        .proofs
+        .iter()
+        .any(|p| p.affine.as_ref().is_some_and(|a| a.relation.is_some()));
+    let sum_proofs = ir
+        .proofs
+        .iter()
+        .any(|p| p.affine.as_ref().is_some_and(|a| a.sum_relation.is_some()));
     if !ir.proofs.is_empty() {
         let version = if conditional_proofs { 2 } else { 1 };
-        let mut canonical = if affine_proofs {
+        let mut canonical = if sum_proofs {
+            format!(
+                "xeo-checked-contracts-v5\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+            )
+        } else if relational_proofs {
+            format!(
+                "xeo-checked-contracts-v4\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+            )
+        } else if affine_proofs {
             format!(
                 "xeo-checked-contracts-v3\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
             )
@@ -513,6 +625,100 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 .collect::<Vec<_>>()
                 .join(",");
             if let Some(a) = &proof.affine {
+                if let Some(r) = &a.sum_relation {
+                    let bounds = a
+                        .intervals
+                        .iter()
+                        .map(|(lo, hi)| format!("{lo}:{hi}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let points = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!("{}:{}", p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    canonical.push_str(&format!(
+                        "sum-relational-affine\t{}\t{}\t{}\t{}\t{}\t1:1:{}\t{}\t{}:{}\t{}\n",
+                        proof.function,
+                        param_text,
+                        proof.return_type,
+                        proof.has_requires,
+                        bounds,
+                        r.maximum_sum,
+                        points,
+                        a.result_range.0,
+                        a.result_range.1,
+                        proof.expression_nodes
+                    ));
+                    let params = proof
+                        .parameters
+                        .iter()
+                        .zip(&a.intervals)
+                        .map(|((n, t), (lo, hi))| {
+                            format!(
+                                r#"{{"name":"{n}","type":"{t}","box_min":"{lo}","box_max":"{hi}"}}"#
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let vertices = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!(r#"["{}","{}"]"#, p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    proof_rows.push(format!(r#"{{"function":"{}","algorithm":"checked_affine_integer_sum_polytope_v1","parameters":[{params}],"return_type":"{}","has_requires":{},"sum_relation":{{"coefficient_x":"1","coefficient_y":"1","maximum_sum":"{}"}},"vertices":[{vertices}],"result_min":"{}","result_max":"{}","expression_nodes":{},"enumerated":false,"property":"all admitted integer inputs return normally and satisfy checked affine comparisons"}}"#,proof.function,proof.return_type,proof.has_requires,r.maximum_sum,a.result_range.0,a.result_range.1,proof.expression_nodes));
+                    continue;
+                }
+                if let Some(r) = &a.relation {
+                    let bounds = a
+                        .intervals
+                        .iter()
+                        .map(|(lo, hi)| format!("{lo}:{hi}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let points = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!("{}:{}", p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    canonical.push_str(&format!(
+                        "relational-affine\t{}\t{}\t{}\t{}\t{}\t{}:{}:{}\t{}\t{}:{}\t{}\n",
+                        proof.function,
+                        param_text,
+                        proof.return_type,
+                        proof.has_requires,
+                        bounds,
+                        r.greater_parameter,
+                        r.lesser_parameter,
+                        r.minimum_difference,
+                        points,
+                        a.result_range.0,
+                        a.result_range.1,
+                        proof.expression_nodes
+                    ));
+                    let params = proof
+                        .parameters
+                        .iter()
+                        .zip(&a.intervals)
+                        .map(|((n, t), (lo, hi))| {
+                            format!(
+                                r#"{{"name":"{n}","type":"{t}","box_min":"{lo}","box_max":"{hi}"}}"#
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let vertices = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!(r#"["{}","{}"]"#, p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    proof_rows.push(format!(r#"{{"function":"{}","algorithm":"checked_affine_integer_order_polytope_v1","parameters":[{params}],"return_type":"{}","has_requires":{},"relation":{{"greater_parameter":{},"lesser_parameter":{},"minimum_difference":"{}"}},"vertices":[{vertices}],"result_min":"{}","result_max":"{}","expression_nodes":{},"enumerated":false,"property":"all admitted integer inputs return normally and satisfy checked affine comparisons"}}"#,proof.function,proof.return_type,proof.has_requires,r.greater_parameter,r.lesser_parameter,r.minimum_difference,a.result_range.0,a.result_range.1,proof.expression_nodes));
+                    continue;
+                }
                 let intervals = a
                     .intervals
                     .iter()
@@ -603,27 +809,31 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         proof_sha = Some(sha);
     }
     fs::write(&a, asm).map_err(|e| e.to_string())?;
-    tool(
-        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
-        "GNU assembler",
-    )?;
-    tool(
-        Command::new("ld")
-            .args([
-                "-m",
-                "elf_x86_64",
-                "--build-id=none",
-                "-static",
-                "-z",
-                "noexecstack",
-                "-s",
-                "-o",
-            ])
-            .arg(&exe)
-            .arg(&o),
-        "GNU linker",
-    )?;
-    validate_elf(&exe)?;
+    if is_arm {
+        arm64::link(&a, &o, &exe, ir.stdout)?;
+    } else {
+        tool(
+            Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+            "GNU assembler",
+        )?;
+        tool(
+            Command::new("ld")
+                .args([
+                    "-m",
+                    "elf_x86_64",
+                    "--build-id=none",
+                    "-static",
+                    "-z",
+                    "noexecstack",
+                    "-s",
+                    "-o",
+                ])
+                .arg(&exe)
+                .arg(&o),
+            "GNU linker",
+        )?;
+        validate_elf(&exe)?;
+    }
     if let Some(evidence) = evidence {
         let binary = fs::read(&exe).map_err(|e| e.to_string())?;
         if !binary.windows(evidence.len()).any(|w| w == evidence) {
@@ -712,11 +922,43 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
-    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
-    let verification = if let Some(proof_sha) = proof_sha.as_ref() {
+    let security = if is_arm { arm64::security_report(&sha, mode, &approved_json, &raw_hash_json, &canonical_hash_json, embedded, auth) } else { format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n") };
+    let verification = if is_arm { arm64::verification_report(&sha) } else if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
-        if affine_proofs {
+        if sum_proofs {
+            let model = if ir
+                .proofs
+                .iter()
+                .all(|p| p.affine.as_ref().is_some_and(|a| a.sum_relation.is_some()))
+            {
+                "sum_relational_affine_typed_ir"
+            } else {
+                "mixed_sum_relational_affine_typed_ir"
+            };
+            format!(
+                r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","proof_evidence_sha256":"{proof_sha}","formal_verification":"{model}","obligation_count":{},"precondition_failure_exit":78,"proven_properties":[{}],"static_checks_performed":["typed IR structure","total unsigned maximum-minus-parameter guard and direct parameter/literal bounds","nonempty admitted domain","exact integral clipped-box vertices","checked i128 affine coefficient and endpoint operations","every intermediate integer width","affine comparison extrema"],"assumptions":["closed checked typed IR; exact affine extrema over integral vertices, not sampling or enumeration for sum relational obligations","precondition gate at native callee entry rejects excluded inputs","compiler lowering and native backend trusted, not independently proven"],"unsupported":["multiple or arbitrary relational constraints, nonlinear variable products, division/remainder, calls, branches or arbitrary preconditions in affine proofs","SMT, proof of generated machine code or compiler correctness","live database, concurrency or external effects"]}}
+"#,
+                ir.proofs.len(),
+                proof_rows.join(",")
+            )
+        } else if relational_proofs {
+            let model = if ir
+                .proofs
+                .iter()
+                .all(|p| p.affine.as_ref().is_some_and(|a| a.relation.is_some()))
+            {
+                "relational_affine_typed_ir"
+            } else {
+                "mixed_relational_affine_typed_ir"
+            };
+            format!(
+                r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","proof_evidence_sha256":"{proof_sha}","formal_verification":"{model}","obligation_count":{},"precondition_failure_exit":78,"proven_properties":[{}],"static_checks_performed":["typed IR structure","total direct order and parameter/literal comparisons","nonempty admitted domain","exact integral clipped-box vertices","checked i128 affine coefficient and endpoint operations","every intermediate integer width","affine comparison extrema"],"assumptions":["closed checked typed IR; exact affine extrema over integral vertices, not sampling or enumeration for relational obligations","precondition gate at native callee entry rejects excluded inputs","compiler lowering and native backend trusted, not independently proven"],"unsupported":["multiple or arbitrary relational constraints, nonlinear variable products, division/remainder, calls, branches or arbitrary preconditions in affine proofs","SMT, proof of generated machine code or compiler correctness","live database, concurrency or external effects"]}}
+"#,
+                ir.proofs.len(),
+                proof_rows.join(",")
+            )
+        } else if affine_proofs {
             let model = if ir.proofs.iter().any(|p| p.affine.is_none()) {
                 "mixed_finite_affine_typed_ir"
             } else {
@@ -754,7 +996,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.22.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let sbom = if is_arm { arm64::sbom(&sha) } else { format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.22.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n") };
     let asset_provenance = if let Some(site_sha) = site_manifest_sha.as_ref() {
         format!(
             "  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n",
@@ -777,7 +1019,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             }
         })
         .unwrap_or_default();
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.22.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let provenance = if is_arm { arm64::provenance(&sha, &source_hash, mode, &raw_hash_json, &canonical_hash_json) } else { format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.22.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n") };
     let mut sidecars = vec![
         (".security.json", security),
         (".verification.json", verification),
@@ -810,7 +1052,11 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
+    if is_arm {
+        println!("Built {} ({} bytes)\n  native static ELF, Linux AArch64 (experimental console subset)\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  real Linux AArch64 kernel acceptance required; formal verification unsupported for this target",output.display(),bytes,sha,if auth {"stdout fd 1 and exit only"} else {"exit only"});
+    } else {
     println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
+    }
     Ok(0)
 }
 // Offline schema artifact publication: validate complete model before staging,

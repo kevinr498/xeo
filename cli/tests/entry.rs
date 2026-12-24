@@ -2053,3 +2053,296 @@ fn input_invalid_frame_rejected_before_ca_and_secret_access() {
         .to_string_lossy()
         .starts_with(".xeo-db-stage-")));
 }
+
+#[test]
+fn verified_input_offline_proof_no_runtime_file_or_credentials() {
+    let d = Dir::new();
+    let src = d.0.join("input.xeo");
+    let text = include_str!("../../examples/postgresql_native_input_verified/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evidence = String::from_utf8(out.stdout).unwrap();
+    assert!(evidence.contains("Proof evidence SHA-256: ") && evidence.contains("affine\tdouble\tx:UInt64\tUInt64\ttrue\t0:9223372036854775807:9223372036854775808\t0:18446744073709551614"));
+    fs::write(
+        &src,
+        text.replace("ensures result == x+x", "ensures result == x"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn verified_pair_input_offline_proof_requires_no_input_file() {
+    let d = Dir::new();
+    let src = d.0.join("pair.xeo");
+    let text = include_str!("../../examples/postgresql_native_input_verified_pair/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let evidence = String::from_utf8(out.stdout).unwrap();
+    assert!(evidence.contains("affine\tsum\tx:UInt64,y:UInt64\tUInt64\ttrue\t0:9223372036854775807:9223372036854775808,0:9223372036854775807:9223372036854775808"));
+}
+
+#[test]
+fn relational_affine_evidence_and_actual_native_gate() {
+    let d = Dir::new();
+    let src = d.0.join("relation.xeo");
+    let text = include_str!("../../examples/relational_proof/verified.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd().arg("build").arg(&src).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = d.0.join("build/relation");
+    let json = fs::read_to_string(d.0.join("build/relation.verification.json")).unwrap();
+    assert!(json.contains(r#""formal_verification":"relational_affine_typed_ir""#));
+    assert!(json.contains(r#""algorithm":"checked_affine_integer_order_polytope_v1""#));
+    assert!(json.contains(
+        r#""relation":{"greater_parameter":0,"lesser_parameter":1,"minimum_difference":"0"}"#
+    ));
+    assert!(json.contains(r#""vertices":[["1","1"],["18446744073709551615","1"],["18446744073709551615","18446744073709551615"]]"#));
+    assert!(!json.contains("cardinality"));
+    let binary = fs::read(&exe).unwrap();
+    assert!(binary
+        .windows(b"XEO_CHECKED_CONTRACTS_V4\0".len())
+        .any(|w| w == b"XEO_CHECKED_CONTRACTS_V4\0"));
+    assert_eq!(Command::new(&exe).output().unwrap().stdout, b"32\n");
+    for (balance, amount, expected) in [
+        (u64::MAX, 1, Some(u64::MAX - 1)),
+        (u64::MAX, u64::MAX, Some(0)),
+        (1, 1, Some(0)),
+        (0, 1, None),
+        (42, 0, None),
+        (42, 43, None),
+    ] {
+        let changed = text
+            .replace("UInt64(42)", &format!("UInt64({balance})"))
+            .replace("UInt64(10)", &format!("UInt64({amount})"));
+        fs::write(&src, changed).unwrap();
+        let out = cmd().arg("run").arg(&src).output().unwrap();
+        if let Some(want) = expected {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, format!("{want}\n").as_bytes());
+        } else {
+            assert_eq!(out.status.code(), Some(78));
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn relational_input_offline_evidence_is_distinct_and_bound_to_source() {
+    let d = Dir::new();
+    let src = d.0.join("relational.xeo");
+    let text = include_str!("../../examples/postgresql_native_input_relational/billing.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proof = String::from_utf8(out.stdout).unwrap();
+    assert!(proof.contains("xeo-db-calculation-proofs-v2\nsource.sha256="));
+    assert!(proof.contains("relational-affine\tdebit\tbalance:UInt64,amount:UInt64\tUInt64\ttrue\t0:18446744073709551615,1:18446744073709551615\t0:1:0"));
+    assert!(!proof.contains("cardinality"));
+    fs::write(
+        &src,
+        text.replace("input relational plan", "input verified pair plan"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn relational_input_row_offline_proof_binds_structural_debit() {
+    let d = Dir::new();
+    let src = d.0.join("row.xeo");
+    fs::write(
+        &src,
+        include_str!("../../examples/postgresql_native_input_relational_row/billing.xeo"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proof = String::from_utf8(out.stdout).unwrap();
+    assert!(proof.contains("xeo-db-calculation-proofs-v3\nsource.sha256="));
+    assert!(proof.contains(
+        "input-row-debit\tinvoices\tid\tInvoiceId\t0\t2\tcents\tversion\t2\t3\t4\t1\t3\t2\t5"
+    ));
+}
+
+#[test]
+fn sum_relational_affine_actual_guard_and_distinct_evidence() {
+    let d = Dir::new();
+    let src = d.0.join("sum.xeo");
+    let text = include_str!("../../examples/sum_relational_proof/verified.xeo");
+    fs::write(&src, text).unwrap();
+    let out = cmd().arg("build").arg(&src).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = d.0.join("build/sum");
+    let json = fs::read_to_string(d.0.join("build/sum.verification.json")).unwrap();
+    assert!(json.contains(r#""formal_verification":"sum_relational_affine_typed_ir""#));
+    assert!(json.contains(r#""algorithm":"checked_affine_integer_sum_polytope_v1""#));
+    assert!(json.contains(r#""sum_relation":{"coefficient_x":"1","coefficient_y":"1","maximum_sum":"18446744073709551615"}"#));
+    assert!(json.contains(
+        r#""vertices":[["0","1"],["0","18446744073709551615"],["18446744073709551614","1"]]"#
+    ));
+    assert!(!json.contains("cardinality"));
+    let binary = fs::read(&exe).unwrap();
+    assert!(binary
+        .windows(b"XEO_CHECKED_CONTRACTS_V5\0".len())
+        .any(|w| w == b"XEO_CHECKED_CONTRACTS_V5\0"));
+    assert_eq!(Command::new(&exe).output().unwrap().stdout, b"52\n");
+    for (b, a, expected) in [
+        (u64::MAX - 1, 1, Some(u64::MAX)),
+        (0, u64::MAX, Some(u64::MAX)),
+        (u64::MAX, 1, None),
+        (42, 0, None),
+        (u64::MAX - 1, 2, None),
+    ] {
+        fs::write(
+            &src,
+            text.replace("UInt64(42)", &format!("UInt64({b})"))
+                .replace("UInt64(10)", &format!("UInt64({a})")),
+        )
+        .unwrap();
+        let out = cmd().arg("run").arg(&src).output().unwrap();
+        if let Some(want) = expected {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.stdout, format!("{want}\n").as_bytes());
+        } else {
+            assert_eq!(out.status.code(), Some(78));
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn transfer_input_offline_exact_conservation_evidence() {
+    let d = Dir::new();
+    let src = d.0.join("transfer.xeo");
+    fs::write(
+        &src,
+        include_str!("../../examples/postgresql_native_input_relational_transfer/billing.xeo"),
+    )
+    .unwrap();
+    let out = cmd()
+        .args(["db", "verify-plan"])
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proof = String::from_utf8(out.stdout).unwrap();
+    assert!(proof.contains("xeo-db-calculation-proofs-v4\nsource.sha256="));
+    assert!(proof.contains("input-row-transfer-conservation\t0:0:0\t0"));
+}
+
+#[cfg(feature = "libpq")]
+#[test]
+fn transfer_input_alias_rejected_before_credential_access() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    let src = d.0.join("transfer.xeo");
+    fs::write(
+        &src,
+        include_str!("../../examples/postgresql_native_input_relational_transfer/billing.xeo"),
+    )
+    .unwrap();
+    let manifest=format!("[security]\ndefault=\"deny\"\n[database.input_relational_transfer_plan]\nport=1\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"update:revise_invoice\",\"lookup:obtain_invoice\",\"lookup:obtain_invoice\"]\ninputs=[\"from:InvoiceId\",\"to:InvoiceId\",\"audit:AuditId\",\"amount:UInt64\",\"message:String\"]\nnative_input=\"amount:UInt64\"\n","a".repeat(64));
+    fs::write(d.0.join("xeo.toml"), manifest).unwrap();
+    let data = d.0.join("input.values");
+    let mut raw = b"xeo-db-inputs-v1\n".to_vec();
+    for (n, v) in [
+        ("from", "07070707-0707-0707-0707-070707070707"),
+        ("to", "07070707-0707-0707-0707-070707070707"),
+        ("audit", "0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"),
+        ("amount", "10"),
+        ("message", "private transfer"),
+    ] {
+        raw.extend_from_slice(format!("{n}\t{}\n{v}\n", v.len()).as_bytes());
+    }
+    fs::write(&data, raw).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = cmd()
+        .args(["db", "run"])
+        .arg(&src)
+        .arg("--ca")
+        .arg(d.0.join("missing-ca"))
+        .arg("--secret-file")
+        .arg(d.0.join("missing-secret"))
+        .arg("--inputs")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("transfer input row keys must be distinct"),
+        "{err}"
+    );
+    assert!(!err.contains("07070707") && !err.contains("private transfer"));
+    assert!(!fs::read_dir(&d.0).unwrap().flatten().any(|e| e
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".xeo-db-stage-")));
+}

@@ -1,3 +1,4 @@
+pub mod aarch64;
 pub mod ast;
 pub mod codegen;
 pub mod db;

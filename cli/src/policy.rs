@@ -8,6 +8,15 @@ use std::{
 };
 use xeo_compiler::manifest::{Manifest, MAX_MANIFEST_BYTES};
 
+// Linux UAPI O_NOFOLLOW differs between x86 and AArch64. Keep the
+// nonblocking regular-file/inode checks and use the actual native flags.
+// AArch64: asm/fcntl.h O_NOFOLLOW 0x8000; 0x20000 is O_LARGEFILE.
+// x86_64: asm-generic/fcntl.h O_NOFOLLOW 0x20000.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const SECURE_READ_FLAGS: i32 = 0x8000 | 0x800;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) const SECURE_READ_FLAGS: i32 = 0x20000 | 0x800;
+
 pub struct ManifestInput {
     pub path: PathBuf,
     pub manifest: Manifest,
@@ -73,7 +82,7 @@ pub fn discover_raw(source_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, Str
     // or block reading a replaced FIFO. Verify opened inode and file type.
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(0x20000 | 0x800)
+        .custom_flags(SECURE_READ_FLAGS)
         .open(&path)
         .map_err(|e| fail(format!("cannot read xeo.toml: {e}")))?;
     let opened = file
@@ -144,7 +153,7 @@ pub fn read_source(path: &Path) -> Result<String, String> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(0x20000 | 0x800)
+        .custom_flags(SECURE_READ_FLAGS)
         .open(path)
         .map_err(|e| fail(format!("cannot read source: {e}")))?;
     let opened = file
@@ -179,7 +188,7 @@ pub fn read_asset(source_dir: &Path, name: &str) -> Result<String, String> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(0x20000 | 0x800)
+        .custom_flags(SECURE_READ_FLAGS)
         .open(&path)
         .map_err(|e| format!("cannot open static asset: {e}"))?;
     let opened = file
@@ -277,7 +286,11 @@ pub fn embed_finite_proof(
     {
         return Err("error[VERIFY-004]: invalid proof evidence digest".into());
     }
-    let mut evidence = if canonical.starts_with(b"xeo-checked-contracts-v3\n") {
+    let mut evidence = if canonical.starts_with(b"xeo-checked-contracts-v5\n") {
+        b"XEO_CHECKED_CONTRACTS_V5\0".to_vec()
+    } else if canonical.starts_with(b"xeo-checked-contracts-v4\n") {
+        b"XEO_CHECKED_CONTRACTS_V4\0".to_vec()
+    } else if canonical.starts_with(b"xeo-checked-contracts-v3\n") {
         b"XEO_CHECKED_CONTRACTS_V3\0".to_vec()
     } else if canonical.starts_with(b"xeo-finite-model-v2\n") {
         b"XEO_FINITE_PROOF_V2\0".to_vec()

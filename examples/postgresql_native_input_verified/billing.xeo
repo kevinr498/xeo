@@ -1,0 +1,44 @@
+import std.db
+type InvoiceId = distinct UUID
+type AuditId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    amount: UInt64
+    memo: String
+    active: Bool
+    installments: UInt8
+    adjustment: Int16
+}
+@table("audit")
+model Audit {
+    @primary id: AuditId
+    @references(Invoice.id) invoice_id: InvoiceId
+    amount: UInt64
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT amount FROM Invoice WHERE id=:id
+}
+insert add_invoice(id:InvoiceId,amount:UInt64,memo:String,active:Bool,installments:UInt8,adjustment:Int16) {
+    INSERT INTO Invoice(id,amount,memo,active,installments,adjustment) VALUES(:id,:amount,:memo,:active,:installments,:adjustment)
+}
+insert add_audit(id:AuditId,invoice_id:InvoiceId,amount:UInt64) {
+    INSERT INTO Audit(id,invoice_id,amount) VALUES(:id,:invoice_id,:amount)
+}
+input invoice:InvoiceId
+input audit:AuditId
+input amount:UInt64
+input memo:String
+input active:Bool
+input installments:UInt8
+input adjustment:Int16
+fn double(x: UInt64) -> UInt64 requires x <= 9223372036854775807 ensures result == x+x { return x+x }
+fn main() {
+    transaction db input verified plan {
+        let raw=input.amount
+        db.insert(add_invoice,input.invoice,input.amount,input.memo,input.active,input.installments,input.adjustment)
+        let observed=db.lookupRequired(obtain_invoice,input.invoice)
+        let total=double(raw)
+        db.insert(add_audit,input.audit,input.invoice,total)
+    }
+}

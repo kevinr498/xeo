@@ -52,7 +52,7 @@ fn read_secure(path: &Path) -> Result<Wipe> {
     }
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(0x20000 | 0x800)
+        .custom_flags(crate::policy::SECURE_READ_FLAGS)
         .open(&path)
         .map_err(|_| rejected())?;
     let b = f.metadata().map_err(|_| rejected())?;

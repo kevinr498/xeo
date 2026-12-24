@@ -12,9 +12,10 @@ use xeo_compiler::{
     db_ordered_child::{self as wire, Status},
 };
 use xeo_postgres::{
-    begin_tenant_plan, begin_transaction_plan, begin_update_plan, ApprovedTenantPlan,
-    ApprovedTransactionPlan, ApprovedUpdatePlan, MixedFailure as F, OwnedTransactionPlan, Password,
-    PlanError as E, PlanReceipt, RollbackCertainty as R, RollbackReceipt, TenantTransactionPlan,
+    begin_read_plan, begin_tenant_plan, begin_transaction_plan, begin_update_plan,
+    ApprovedReadPlan, ApprovedTenantPlan, ApprovedTransactionPlan, ApprovedUpdatePlan,
+    MixedFailure as F, OwnedTransactionPlan, Password, PlanError as E, PlanReceipt,
+    ReadTransactionPlan, RollbackCertainty as R, RollbackReceipt, TenantTransactionPlan,
     TypedValue,
 };
 enum ReceiveError {
@@ -125,12 +126,48 @@ impl Pipes {
             .as_mut()
             .ok_or_else(|| fail("missing staged child response pipe"))?;
         input
-            .write_all(&wire::response_for(self.profile, plan, step, status, word))
+            .write_all(&if self.profile == wire::Profile::InputNullableRecordRead {
+                wire::nullable_record_response(plan, step, status, [word, 0, 0, 0, 0, 0]).to_vec()
+            } else if self.profile == wire::Profile::InputRecordRead {
+                wire::record_response(plan, step, status, [word, 0, 0, 0]).to_vec()
+            } else {
+                wire::response_for(self.profile, plan, step, status, word).to_vec()
+            })
             .map_err(|_| fail("staged child response pipe failed"))?;
         if terminal {
             self.input.take();
         }
         Ok(())
+    }
+    fn send_record(&mut self, plan: &[u8; 32], step: usize, words: [u64; 4]) -> Result<()> {
+        if self.profile != wire::Profile::InputRecordRead {
+            return Err(fail("wrong record response profile"));
+        }
+        self.input
+            .as_mut()
+            .ok_or_else(|| fail("missing record response pipe"))?
+            .write_all(&wire::record_response(plan, step, Status::Ack, words))
+            .map_err(|_| fail("record response pipe failed"))
+    }
+    fn send_nullable_record(
+        &mut self,
+        plan: &[u8; 32],
+        step: usize,
+        words: [u64; 6],
+    ) -> Result<()> {
+        if self.profile != wire::Profile::InputNullableRecordRead {
+            return Err(fail("wrong nullable record response profile"));
+        }
+        self.input
+            .as_mut()
+            .ok_or_else(|| fail("missing nullable record response pipe"))?
+            .write_all(&wire::nullable_record_response(
+                plan,
+                step,
+                Status::Ack,
+                words,
+            ))
+            .map_err(|_| fail("nullable record response pipe failed"))
     }
     fn eof(&mut self) -> Result<()> {
         wait_input(
@@ -191,7 +228,27 @@ fn terminal(
     };
     if status == Status::Committed {
         let (lookups, inserts, business, enqueued, updated) = counts.expect("confirmed receipt");
-        if p.profile == wire::Profile::Input {
+        if p.profile == wire::Profile::InputNullableRecordRead {
+            println!("Native nullable record read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRecordRead {
+            println!("Native record read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputOptionalRead {
+            println!("Native optional read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRead {
+            println!("Native read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRelationalTransfer {
+            println!("Native relational transfer DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved shared-amount conservation and actual keys, versions, SETs, balance readbacks and mathematical total cross-checked).")
+        } else if p.profile == wire::Profile::InputRelationalRow {
+            println!("Native relational row debit DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved debit and actual version bind, SET and balance readback cross-checked).")
+        } else if p.profile == wire::Profile::InputRelational {
+            println!("Native relational verified input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR relational calculation contracts; two validated native integer inputs).")
+        } else if p.profile == wire::Profile::InputVerifiedPair {
+            println!("Native verified paired input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR calculation contracts; two validated native integer inputs).")
+        } else if p.profile == wire::Profile::InputVerified {
+            println!("Native verified input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR calculation contracts; one validated native integer input).")
+        } else if p.profile == wire::Profile::InputComputed {
+            println!("Native computed input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; one validated native integer input).")
+        } else if p.profile == wire::Profile::Input {
             println!("Native input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; host-only validated typed input bindings).")
         } else if p.profile == wire::Profile::CheckedConservation {
             println!("Native runtime-checked conservation DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; actual balances, version binds and final mathematical total cross-checked).")
@@ -276,7 +333,16 @@ fn operation_status(e: E, kind: Option<OrderedKind>) -> Status {
 /// implementation, and no way to convert between the two authority kinds.
 pub(super) enum Approval {
     Ordinary(ApprovedTransactionPlan),
-    Input(ApprovedTransactionPlan),
+    Input(ApprovedTransactionPlan, bool),
+    InputVerified(ApprovedTransactionPlan),
+    InputVerifiedPair(ApprovedTransactionPlan),
+    InputRelational(ApprovedTransactionPlan),
+    InputRelationalRow(ApprovedUpdatePlan),
+    InputRelationalTransfer(ApprovedUpdatePlan),
+    InputRead(ApprovedReadPlan),
+    InputOptionalRead(ApprovedReadPlan),
+    InputRecordRead(ApprovedReadPlan),
+    InputNullableRecordRead(ApprovedReadPlan),
     Verified(ApprovedTransactionPlan, bool),
     VerifiedVersion(ApprovedUpdatePlan),
     VerifiedRow(ApprovedUpdatePlan),
@@ -287,6 +353,7 @@ pub(super) enum Approval {
     Tenant(ApprovedTenantPlan),
 }
 enum Transaction {
+    Read(ReadTransactionPlan),
     Ordinary(OwnedTransactionPlan),
     Outbox(OwnedTransactionPlan),
     Update(OwnedTransactionPlan),
@@ -295,11 +362,24 @@ enum Transaction {
 impl Approval {
     fn begin(&self, password: &Password) -> std::result::Result<Transaction, E> {
         match self {
-            Self::Ordinary(a) | Self::Input(a) | Self::Verified(a, _) => {
+            Self::InputRead(a)
+            | Self::InputOptionalRead(a)
+            | Self::InputRecordRead(a)
+            | Self::InputNullableRecordRead(a) => {
+                begin_read_plan(a, password).map(Transaction::Read)
+            }
+            Self::Ordinary(a)
+            | Self::Input(a, _)
+            | Self::InputVerified(a)
+            | Self::InputVerifiedPair(a)
+            | Self::InputRelational(a)
+            | Self::Verified(a, _) => {
                 begin_transaction_plan(a, password).map(Transaction::Ordinary)
             }
             Self::Outbox(a) => begin_transaction_plan(a, password).map(Transaction::Outbox),
             Self::Update(a)
+            | Self::InputRelationalRow(a)
+            | Self::InputRelationalTransfer(a)
             | Self::VerifiedVersion(a)
             | Self::VerifiedRow(a)
             | Self::VerifiedConservation(a)
@@ -311,10 +391,21 @@ impl Approval {
     }
     fn valid_profile(&self) -> bool {
         match self {
-            Self::Ordinary(a) | Self::Input(a) | Self::Verified(a, _) => !a.is_outbox(),
+            Self::InputRead(_)
+            | Self::InputOptionalRead(_)
+            | Self::InputRecordRead(_)
+            | Self::InputNullableRecordRead(_) => true,
+            Self::Ordinary(a)
+            | Self::Input(a, _)
+            | Self::InputVerified(a)
+            | Self::InputVerifiedPair(a)
+            | Self::InputRelational(a)
+            | Self::Verified(a, _) => !a.is_outbox(),
             Self::Outbox(a) => a.is_outbox(),
             Self::Update(_) => true,
-            Self::VerifiedVersion(a)
+            Self::InputRelationalRow(a)
+            | Self::InputRelationalTransfer(a)
+            | Self::VerifiedVersion(a)
             | Self::VerifiedRow(a)
             | Self::VerifiedConservation(a)
             | Self::CheckedConservation(a) => a.is_versioned(),
@@ -324,7 +415,17 @@ impl Approval {
     fn profile(&self) -> wire::Profile {
         match self {
             Self::Ordinary(_) => wire::Profile::Ordered,
-            Self::Input(_) => wire::Profile::Input,
+            Self::InputVerified(_) => wire::Profile::InputVerified,
+            Self::InputVerifiedPair(_) => wire::Profile::InputVerifiedPair,
+            Self::InputRelational(_) => wire::Profile::InputRelational,
+            Self::InputRelationalRow(_) => wire::Profile::InputRelationalRow,
+            Self::InputRelationalTransfer(_) => wire::Profile::InputRelationalTransfer,
+            Self::InputRead(_) => wire::Profile::InputRead,
+            Self::InputOptionalRead(_) => wire::Profile::InputOptionalRead,
+            Self::InputRecordRead(_) => wire::Profile::InputRecordRead,
+            Self::InputNullableRecordRead(_) => wire::Profile::InputNullableRecordRead,
+            Self::Input(_, true) => wire::Profile::InputComputed,
+            Self::Input(_, false) => wire::Profile::Input,
             Self::VerifiedVersion(_) => wire::Profile::VerifiedVersion,
             Self::VerifiedRow(_) => wire::Profile::VerifiedRow,
             Self::VerifiedConservation(_) => wire::Profile::VerifiedConservation,
@@ -353,24 +454,33 @@ impl Transaction {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.lookup_next(p),
             Self::Tenant(t) => t.lookup_next(p),
+            Self::Read(t) => t.read_next(p),
         }
     }
     fn insert_next(&mut self, p: &[TypedValue]) -> std::result::Result<(), E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.insert_next(p),
             Self::Tenant(t) => t.insert_next(p),
+            Self::Read(t) => {
+                let _ = t;
+                Err(E::Begin {
+                    cleanup_confirmed: false,
+                })
+            }
         }
     }
     fn commit(self) -> std::result::Result<PlanReceipt, E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.commit(),
             Self::Tenant(t) => t.commit(),
+            Self::Read(t) => t.commit(),
         }
     }
     fn rollback(self) -> std::result::Result<RollbackReceipt, E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.rollback(),
             Self::Tenant(t) => t.rollback(),
+            Self::Read(t) => t.rollback(),
         }
     }
 }
@@ -420,6 +530,11 @@ fn receive_or_cleanup(
                             | wire::Profile::VerifiedRow
                             | wire::Profile::VerifiedConservation
                             | wire::Profile::CheckedConservation
+                            | wire::Profile::InputVerified
+                            | wire::Profile::InputVerifiedPair
+                            | wire::Profile::InputRelational
+                            | wire::Profile::InputRelationalRow
+                            | wire::Profile::InputRelationalTransfer
                     ) =>
             {
                 ChildFailure::Precondition
@@ -432,6 +547,45 @@ fn receive_or_cleanup(
 #[path = "conservation_checker.rs"]
 mod conservation_checker;
 use conservation_checker::RuntimeConservation;
+#[path = "debit_checker.rs"]
+mod debit_checker;
+use debit_checker::{RuntimeDebit, RuntimeTransfer};
+enum RuntimeCheck<'a> {
+    Conservation(RuntimeConservation<'a>),
+    Debit(RuntimeDebit<'a>),
+    Transfer(RuntimeTransfer<'a>),
+}
+impl RuntimeCheck<'_> {
+    fn observe(&mut self, step: usize, v: &TypedValue) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.observe(step, v),
+            Self::Debit(r) => r.observe(step, v),
+            Self::Transfer(r) => r.observe(step, v),
+        }
+    }
+    fn validate_cas(&mut self, step: usize, args: &[TypedValue]) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.validate_cas(step, args),
+            Self::Debit(r) => r.validate_cas(step, args),
+            Self::Transfer(r) => r.validate_cas(step, args),
+        }
+    }
+    fn applied(&mut self, step: usize) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.applied(step),
+            Self::Debit(r) => r.applied(step),
+            Self::Transfer(r) => r.applied(step),
+        }
+    }
+    fn complete(&self) -> bool {
+        match self {
+            Self::Conservation(r) => r.complete(),
+            Self::Debit(r) => r.complete(),
+            Self::Transfer(r) => r.complete(),
+        }
+    }
+}
+
 fn mismatch(
     tx: Transaction,
     p: &mut Pipes,
@@ -441,7 +595,13 @@ fn mismatch(
     step: usize,
 ) -> i32 {
     let status = if tx.rollback().is_ok() {
-        Status::RuntimeConservationMismatch
+        if p.profile == wire::Profile::InputRelationalTransfer {
+            Status::RuntimeTransferMismatch
+        } else if p.profile == wire::Profile::InputRelationalRow {
+            Status::RuntimeDebitMismatch
+        } else {
+            Status::RuntimeConservationMismatch
+        }
     } else {
         Status::RollbackUnconfirmed
     };
@@ -455,12 +615,26 @@ pub(super) fn run(
     password: &Password,
     app: &OrderedApplication,
     static_args: Vec<Vec<Option<TypedValue>>>,
+    native_input: Option<u64>,
+    second_native_input: Option<u64>,
+    debit_key: Option<TypedValue>,
+    transfer_keys: Option<[TypedValue; 2]>,
 ) -> Result<i32> {
     let profile = wire::Profile::for_app(app);
     if profile != approved.profile() || !approved.valid_profile() {
         return Err(fail(
             "ordered authority/profile mismatch; no transaction dispatched",
         ));
+    }
+    if matches!(
+        profile,
+        wire::Profile::InputRead
+            | wire::Profile::InputOptionalRead
+            | wire::Profile::InputRecordRead
+            | wire::Profile::InputNullableRecordRead
+    ) && app.steps().iter().any(|s| s.kind() != OrderedKind::Lookup)
+    {
+        return Err(fail("read-only authority forbids mutations"));
     }
     if static_args.len() != app.steps().len()
         || static_args.iter().zip(app.steps()).any(|(args, step)| {
@@ -475,7 +649,48 @@ pub(super) fn run(
             "ordered argument mask mismatch; no transaction dispatched",
         ));
     }
-    let mut runtime = app.checked_conservation().map(RuntimeConservation::new);
+    for (index, word) in [
+        (app.native_input(), native_input),
+        (app.second_native_input(), second_native_input),
+    ] {
+        match (index, word) {
+            (Some(i), Some(w)) => {
+                let Scalar::Integer(ty) = app.inputs()[i].ty.scalar else {
+                    return Err(fail("invalid native input type"));
+                };
+                if wire::integer_word(ty, w).is_none() {
+                    return Err(fail("invalid native input word"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(fail("native input authority mismatch")),
+        }
+    }
+    let mut runtime = match (
+        app.input_transfer(),
+        transfer_keys,
+        app.input_debit(),
+        debit_key,
+    ) {
+        (Some(spec), Some(keys), None, None) => Some(RuntimeCheck::Transfer(
+            RuntimeTransfer::new(
+                spec,
+                keys,
+                native_input.ok_or_else(|| fail("missing transfer amount"))?,
+            )
+            .map_err(|_| fail("transfer input row keys must be distinct"))?,
+        )),
+        (None, None, Some(spec), Some(key)) => Some(RuntimeCheck::Debit(RuntimeDebit::new(
+            spec,
+            key,
+            native_input.ok_or_else(|| fail("missing debit amount"))?,
+        ))),
+        (None, None, None, None) => app
+            .checked_conservation()
+            .map(RuntimeConservation::new)
+            .map(RuntimeCheck::Conservation),
+        _ => return Err(fail("debit key authority mismatch")),
+    };
     let mut p = Pipes::new_for(child, profile)?;
     if p.receive(child, fp, 0, &[false; wire::WORDS], false)
         .is_err()
@@ -498,8 +713,18 @@ pub(super) fn run(
             ))
         }
     };
-    if p.send(fp, 0, Status::Ack, 0, false).is_err() {
+    if p.send(fp, 0, Status::Ack, native_input.unwrap_or(0), false)
+        .is_err()
+    {
         return Ok(cleanup(tx, ChildFailure::Other));
+    }
+    if let Some(word) = second_native_input {
+        if p.receive(child, fp, 256, &[false; wire::WORDS], false)
+            .is_err()
+            || p.send(fp, 256, Status::Ack, word, false).is_err()
+        {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        }
     }
     for (i, (step, statics)) in app.steps().iter().zip(static_args).enumerate() {
         let number = i + 1;
@@ -536,9 +761,133 @@ pub(super) fn run(
                 args.push(value)
             }
         }
+        if runtime.as_ref().is_some_and(|r| match r {
+            RuntimeCheck::Debit(r) => r.validate_key(number, &args).is_err(),
+            RuntimeCheck::Transfer(r) => r.validate_key(number, &args).is_err(),
+            _ => false,
+        }) {
+            {
+                return Ok(mismatch(tx, &mut p, child, fp, hash, number));
+            }
+        }
+        if app.is_nullable_record() && app.read_step_record(i) {
+            let Transaction::Read(t) = &mut tx else {
+                return Ok(cleanup(tx, ChildFailure::Other));
+            };
+            match t.read_nullable_record_next(&args) {
+                Ok(row) => {
+                    let shape = app.record_shape().expect("sealed nullable record");
+                    let mut payload = [0; 6];
+                    let mut n = 0;
+                    if row.len() != shape.fields.len() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    for ((name, v), f) in row.iter().zip(&shape.fields) {
+                        let Scalar::Integer(integer) = f.ty.scalar else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        if name != &f.name {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        }
+                        if f.nullable {
+                            payload[n] = u64::from(v.is_some());
+                            n += 1;
+                        }
+                        payload[n] = match v {
+                            Some(v) => {
+                                let Some(w) = super::word(v.value()).filter(|w| {
+                                    wire::integer_word(integer, *w).is_some()
+                                        && v.logical_type() == &f.ty
+                                }) else {
+                                    return Ok(cleanup(tx, ChildFailure::Other));
+                                };
+                                w
+                            }
+                            None if f.nullable => 0,
+                            None => return Ok(cleanup(tx, ChildFailure::Other)),
+                        };
+                        n += 1;
+                    }
+                    if p.send_nullable_record(fp, number, payload).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Ok(terminal(
+                        &mut p,
+                        child,
+                        fp,
+                        hash,
+                        number,
+                        operation_status(e, Some(step.kind())),
+                        None,
+                    ))
+                }
+            }
+        }
+        if app.read_step_record(i) {
+            let Transaction::Read(t) = &mut tx else {
+                return Ok(cleanup(tx, ChildFailure::Other));
+            };
+            match t.read_record_next(&args) {
+                Ok(row) => {
+                    let shape = app.record_shape().expect("sealed record");
+                    let mut payload = [0; 4];
+                    if row.len() != shape.fields.len() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    for (j, ((name, v), f)) in row.iter().zip(&shape.fields).enumerate() {
+                        let Scalar::Integer(integer) = f.ty.scalar else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        let Some(w) = super::word(v.value()).filter(|w| {
+                            wire::integer_word(integer, *w).is_some()
+                                && v.logical_type() == &f.ty
+                                && name == &f.name
+                        }) else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        payload[j] = w;
+                    }
+                    if p.send_record(fp, number, payload).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Ok(terminal(
+                        &mut p,
+                        child,
+                        fp,
+                        hash,
+                        number,
+                        operation_status(e, Some(step.kind())),
+                        None,
+                    ))
+                }
+            }
+        }
         let payload = match step.kind() {
-            OrderedKind::Lookup => match tx.lookup_next(&args) {
-                Ok(v) => {
+            OrderedKind::Lookup => match if app.read_step_optional(i) {
+                if let Transaction::Read(t) = &mut tx {
+                    t.read_optional_next(&args)
+                } else {
+                    return Ok(cleanup(tx, ChildFailure::Other));
+                }
+            } else {
+                tx.lookup_next(&args).map(Some)
+            } {
+                Ok(None) => {
+                    if !app.read_step_optional(i) {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    if p.send(fp, number, Status::Absent, 0, false).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Ok(Some(v)) => {
                     if runtime
                         .as_mut()
                         .is_some_and(|checker| checker.observe(number, &v).is_err())
@@ -640,17 +989,32 @@ pub(super) fn run(
         }
     }
     let end = app.steps().len() + 1;
-    if let Err(trap) = receive_or_cleanup(
+    let mut final_mask = [false; wire::WORDS];
+    final_mask[0] = app.read_result().is_some();
+    let final_words = match receive_or_cleanup(
         &mut p,
         child,
         fp,
         end,
-        &[false; wire::WORDS],
+        &final_mask,
         true,
         app.phase_can_fail_precondition(end),
     ) {
-        return Ok(cleanup(tx, trap));
-    }
+        Ok(w) => w,
+        Err(trap) => return Ok(cleanup(tx, trap)),
+    };
+    let result = if let Some(slot) = app.read_result() {
+        let ty = &app.slots()[slot];
+        let Scalar::Integer(i) = ty.scalar else {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        };
+        let Some(n) = wire::integer_word(i, final_words[0]) else {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        };
+        Some((ty.name(), n))
+    } else {
+        None
+    };
     if runtime.as_ref().is_some_and(|checker| !checker.complete()) {
         return Ok(mismatch(tx, &mut p, child, fp, hash, end));
     }
@@ -667,7 +1031,13 @@ pub(super) fn run(
         ),
         Err(e) => (operation_status(e, None), None),
     };
-    Ok(terminal(&mut p, child, fp, hash, end, status, counts))
+    let exit = terminal(&mut p, child, fp, hash, end, status, counts);
+    if exit == 0 && status == Status::Committed {
+        if let Some((ty, n)) = result {
+            println!("Read result {ty}: {n}");
+        }
+    }
+    Ok(exit)
 }
 
 #[cfg(test)]
@@ -874,6 +1244,25 @@ mod verified_exit_tests {
     fn native_precondition_exit_is_recognized_only_in_verified_expected_phase() {
         for (profile, allowed, want) in [
             (wire::Profile::Verified, true, ChildFailure::Precondition),
+            (
+                wire::Profile::InputRelational,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputRelational, false, ChildFailure::Other),
+            (
+                wire::Profile::InputVerifiedPair,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputVerifiedPair, false, ChildFailure::Other),
+            (
+                wire::Profile::InputVerified,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputVerified, false, ChildFailure::Other),
+            (wire::Profile::InputComputed, true, ChildFailure::Other),
             (
                 wire::Profile::VerifiedPair,
                 true,

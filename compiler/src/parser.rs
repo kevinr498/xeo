@@ -28,6 +28,21 @@ pub(crate) fn parse_function_at(
     let f = p.function()?;
     Ok((f, p.generic_instances.into_values().collect(), p.i))
 }
+pub(crate) fn parse_struct_at(
+    tokens: Vec<Token>,
+    i: usize,
+) -> Result<(StructDecl, Vec<GenericInstance>, usize)> {
+    let mut p = Parser {
+        tokens,
+        i,
+        depth: 0,
+        generic_instances: BTreeMap::new(),
+    };
+    p.expect(&T::Struct, "struct")?;
+    let d = p.struct_after_keyword()?;
+    p.eat(&T::Semi);
+    Ok((d, p.generic_instances.into_values().collect(), p.i))
+}
 struct Parser {
     tokens: Vec<Token>,
     i: usize,
@@ -35,6 +50,34 @@ struct Parser {
     generic_instances: BTreeMap<String, GenericInstance>,
 }
 impl Parser {
+    fn struct_after_keyword(&mut self) -> Result<StructDecl> {
+        let start = self.tokens[self.i - 1].span.start;
+        let (name, _) = self.name()?;
+        let type_params = self.type_params()?;
+        self.expect(&T::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !self.at(&T::RBrace) {
+            let (name, span) = self.name()?;
+            self.expect(&T::Colon, "':'")?;
+            let ty = self.ty()?;
+            let end = ty.span.end;
+            fields.push(FieldDecl {
+                name,
+                ty,
+                span: span.start..end,
+            });
+            self.eat(&T::Comma);
+            self.eat(&T::Semi);
+        }
+        let end = self.expect(&T::RBrace, "'}'")?.span.end;
+        Ok(StructDecl {
+            name,
+            type_params,
+            fields,
+            span: start..end,
+        })
+    }
+
     fn cur(&self) -> &Token {
         &self.tokens[self.i]
     }
@@ -224,31 +267,7 @@ impl Parser {
                 });
                 self.eat(&T::Semi);
             } else if self.eat(&T::Struct) {
-                let start = self.tokens[self.i - 1].span.start;
-                let (name, _) = self.name()?;
-                let type_params = self.type_params()?;
-                self.expect(&T::LBrace, "'{'")?;
-                let mut fields = Vec::new();
-                while !self.at(&T::RBrace) {
-                    let (name, span) = self.name()?;
-                    self.expect(&T::Colon, "':'")?;
-                    let ty = self.ty()?;
-                    let end = ty.span.end;
-                    fields.push(FieldDecl {
-                        name,
-                        ty,
-                        span: span.start..end,
-                    });
-                    self.eat(&T::Comma);
-                    self.eat(&T::Semi);
-                }
-                let end = self.expect(&T::RBrace, "'}'")?.span.end;
-                structs.push(StructDecl {
-                    name,
-                    type_params,
-                    fields,
-                    span: start..end,
-                });
+                structs.push(self.struct_after_keyword()?);
                 self.eat(&T::Semi);
             } else if self.eat(&T::Enum) {
                 let start = self.tokens[self.i - 1].span.start;
