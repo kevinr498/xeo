@@ -324,6 +324,15 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_mixed_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
+        return run_mixed(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+        );
+    }
     if db::is_write_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
         return run_write(
             &source,
@@ -591,6 +600,106 @@ fn parse_writer_policy(raw: &[u8]) -> Result<WriterPolicy> {
         ca_sha256,
         first,
         second,
+    })
+}
+struct MixedPolicy {
+    port: u16,
+    database: String,
+    role: String,
+    ca_sha256: String,
+    lookup: String,
+    insert: String,
+}
+fn parse_mixed_policy(raw: &[u8]) -> Result<MixedPolicy> {
+    let text = std::str::from_utf8(raw).map_err(|_| fail("invalid mixed manifest UTF-8"))?;
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(fail("mixed manifest requires ASCII subset"));
+    }
+    let mut section = "";
+    let mut tables = std::collections::BTreeSet::new();
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line
+            .split_once('#')
+            .map(|x| x.0)
+            .unwrap_or(line)
+            .trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "[security]" | "[database.mixed]") {
+            if !tables.insert(line) {
+                return Err(fail("duplicate mixed manifest table"));
+            }
+            section = line;
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| fail("invalid mixed manifest assignment"))?;
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
+        if !matches!(
+            (section, k),
+            ("[security]", "default")
+                | (
+                    "[database.mixed]",
+                    "port" | "database" | "role" | "ca_sha256" | "lookup" | "insert"
+                )
+        ) {
+            return Err(fail("unknown mixed manifest table/key or mixed capability"));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(fail("duplicate mixed manifest key"));
+        }
+    }
+    if tables.len() != 2 || fields.len() != 7 || fields.get("default") != Some(&"\"deny\"") {
+        return Err(fail(
+            "complete deny-by-default mixed-only manifest required",
+        ));
+    }
+    let raw_port = fields["port"];
+    let port = raw_port
+        .parse::<u16>()
+        .map_err(|_| fail("invalid mixed loopback port"))?;
+    if port == 0 || port.to_string() != raw_port {
+        return Err(fail("invalid canonical mixed loopback port"));
+    }
+    let quoted = |key: &str| -> Result<String> {
+        let v = fields[key]
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("mixed manifest string literal required"))?;
+        if v.is_empty()
+            || v.len() > 64
+            || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fail("invalid mixed manifest literal"));
+        }
+        Ok(v.into())
+    };
+    let ca_sha256 = quoted("ca_sha256")?;
+    if ca_sha256.len() != 64
+        || !ca_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(fail("exact lowercase CA SHA-256 required"));
+    }
+    let lookup = quoted("lookup")?;
+    let insert = quoted("insert")?;
+    if lookup == insert {
+        return Err(fail("mixed approval requires two distinct ordered plans"));
+    }
+    Ok(MixedPolicy {
+        port,
+        database: quoted("database")?,
+        role: quoted("role")?,
+        ca_sha256,
+        lookup,
+        insert,
     })
 }
 fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
@@ -881,8 +990,143 @@ fn run_write(
     Ok(outcome.exit_code())
 }
 
+#[path = "mixed_broker.rs"]
+mod mixed;
+fn run_mixed(
+    source: &Path,
+    parent: &Path,
+    text: &str,
+    ca_path: &Path,
+    secret_path: &Path,
+) -> Result<i32> {
+    let app =
+        db::parse_mixed_application(text).map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let (_, raw) =
+        crate::policy::discover_raw(parent)?.ok_or_else(|| fail("mixed manifest required"))?;
+    let policy = parse_mixed_policy(&raw)?;
+    if policy.lookup != app.lookup().name() || policy.insert != app.insert().name() {
+        return Err(fail("mixed lookup/INSERT differs from explicit approval"));
+    }
+    let lookup = vec![bind_write_value(
+        &app.lookup().parameters()[0].ty,
+        app.lookup_arg(),
+    )?];
+    let literals = app
+        .insert()
+        .parameters()
+        .iter()
+        .zip(app.insert_literals())
+        .map(|(p, v)| bind_write_value(&p.ty, v))
+        .collect::<Result<Vec<_>>>()?;
+    let stage = Stage::new(parent)?;
+    let ca = stage.0.join("approved-ca");
+    fs::write(&ca, snapshot(ca_path, 256 * 1024, false)?)
+        .map_err(|_| fail("cannot stage mixed CA snapshot"))?;
+    if digest(&ca)? != policy.ca_sha256 {
+        return Err(fail("mixed CA digest mismatch"));
+    }
+    let approval = xeo_postgres::ApprovedReadInsert::new(
+        policy.port,
+        &policy.database,
+        &policy.role,
+        &ca,
+        app.schema(),
+        &policy.lookup,
+        &policy.insert,
+    )
+    .map_err(|_| fail("invalid approved mixed endpoint or plans"))?;
+    let mut bytes = snapshot(secret_path, 4098, true)?;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    let password = Password::new(&bytes);
+    for b in &mut bytes {
+        unsafe { std::ptr::write_volatile(b, 0) }
+    }
+    let password = password.map_err(|_| fail("invalid mixed password secret"))?;
+    let source_file = stage.0.join("source.input");
+    fs::write(&source_file, text.as_bytes())
+        .map_err(|_| fail("cannot stage mixed source identity"))?;
+    let schema_file = stage.0.join("schema.input");
+    fs::write(&schema_file, app.schema().snapshot_json())
+        .map_err(|_| fail("cannot stage mixed schema identity"))?;
+    let args_file = stage.0.join("arguments.input");
+    fs::write(&args_file, app.canonical_arguments())
+        .map_err(|_| fail("cannot stage mixed argument identity"))?;
+    let projection = &app.lookup().projection()[0].ty;
+    let target = &app.insert().parameters().last().unwrap().ty;
+    // The exact source binds every fixed typed argument and calculation; the schema
+    // binds their logical identities. No runtime value is assumed in the plan.
+    let canonical=format!("xeo-db-broker-v6\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nlookup={}\ninsert={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\ncalculation={}\nprojection={}\ntarget={}\nprofile=serializable-mixed-native\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.lookup,policy.insert,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,app.calculation().name(),projection.name(),target.name());
+    let plan_file = stage.0.join("plan");
+    fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage mixed plan"))?;
+    let h = digest(&plan_file)?;
+    let mut fp = [0; 32];
+    for (i, b) in fp.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| fail("invalid mixed plan digest"))?;
+    }
+    let a = stage.0.join("child.S");
+    let o = stage.0.join("child.o");
+    let exe = stage.0.join("child");
+    fs::write(&a, xeo_compiler::db_mixed_child::generate(&app, &fp))
+        .map_err(|_| fail("cannot stage mixed child assembly"))?;
+    tool(
+        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+        "GNU assembler",
+    )?;
+    tool(
+        Command::new("ld")
+            .args([
+                "-m",
+                "elf_x86_64",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-s",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o),
+        "GNU linker",
+    )?;
+    validate_elf(&exe)?;
+    let mut child = ChildGuard(
+        Command::new(&exe)
+            .env_clear()
+            .current_dir(&stage.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| fail("cannot start native mixed child"))?,
+    );
+    mixed::run(
+        &mut child, &fp, &h, &approval, &password, &lookup, literals, projection, target,
+    )
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_policy_rejects_other_or_mixed_authority() {
+        let p=format!("[security]\ndefault=\"deny\"\n[database.mixed]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nlookup=\"obtain_rate\"\ninsert=\"add_invoice\"\n","a".repeat(64));
+        let ok = super::parse_mixed_policy(p.as_bytes()).unwrap();
+        assert_eq!(ok.lookup, "obtain_rate");
+        assert_eq!(ok.insert, "add_invoice");
+        for bad in [
+            p.replace("[database.mixed]", "[database.writer]"),
+            p.replace("port=55433", "port=055433"),
+            p.replace("add_invoice", "obtain_rate"),
+            p.replace("default=\"deny\"", "default=\"allow\""),
+            format!("{p}[console]\nstdout=true\n"),
+            format!("{p}[database.primary]\nquery=\"x\"\n"),
+            format!("{p}lookup=\"x\"\n"),
+        ] {
+            assert!(super::parse_mixed_policy(bad.as_bytes()).is_err());
+        }
+    }
+
     use super::*;
     const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     #[test]

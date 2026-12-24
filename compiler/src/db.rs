@@ -702,6 +702,33 @@ impl Parser {
         self.expect(&T::RParen, "')'")?;
         Ok(RawWriteCall { name, values, span })
     }
+    fn mixed_value(&mut self) -> Result<(String, RawWriteValue)> {
+        let (ty, at) = self.ident()?;
+        self.expect(&T::LParen, "'('")?;
+        let negative = self.eat(&T::Minus);
+        let token = self.current().clone();
+        let value = match token.kind {
+            T::Number(n) => {
+                let n = n
+                    .parse::<i128>()
+                    .map_err(|_| err("DB-016", "invalid integer literal", at.clone()))?;
+                RawWriteValue::Integer(if negative { -n } else { n })
+            }
+            T::True if !negative => RawWriteValue::Bool(true),
+            T::False if !negative => RawWriteValue::Bool(false),
+            T::Str(t) if !negative => RawWriteValue::Text(t),
+            _ => {
+                return Err(err(
+                    "DB-016",
+                    "explicit typed scalar literal required",
+                    token.span,
+                ))
+            }
+        };
+        self.i += 1;
+        self.expect(&T::RParen, "')'")?;
+        Ok((ty, value))
+    }
     fn literal(&mut self) -> Result<(String, i128)> {
         let (ty, span) = self.ident()?;
         self.expect(&T::LParen, "'('")?;
@@ -2289,6 +2316,372 @@ fn check_rollback_handler(
         })
     }
     if !body(&f.body, &rollback, &reason) {
+        return Err(invalid());
+    }
+    Ok(CheckedHandler {
+        function: f.clone(),
+    })
+}
+
+/// Sealed native mixed read/compute/insert source profile.
+pub struct MixedApplication {
+    schema: Schema,
+    lookup_arg: WriteValue,
+    insert_literals: Vec<WriteValue>,
+    calculation: CheckedHandler,
+}
+impl MixedApplication {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn lookup(&self) -> &Lookup {
+        &self.schema.lookups[0]
+    }
+    pub fn insert(&self) -> &Insert {
+        &self.schema.inserts[0]
+    }
+    pub fn lookup_arg(&self) -> &WriteValue {
+        &self.lookup_arg
+    }
+    pub fn insert_literals(&self) -> &[WriteValue] {
+        &self.insert_literals
+    }
+    /// Deterministic identity of exact fixed typed arguments, excluding the
+    /// final runtime-derived word. Every field is length framed.
+    pub fn canonical_arguments(&self) -> Vec<u8> {
+        fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        fn typed(out: &mut Vec<u8>, ty: &LogicalType, v: &WriteValue) {
+            field(out, ty.name().as_bytes());
+            field(out, ty.scalar.logical_name().as_bytes());
+            match v {
+                WriteValue::Integer(n) => {
+                    out.push(0);
+                    field(out, &n.to_le_bytes())
+                }
+                WriteValue::Bool(b) => {
+                    out.push(1);
+                    field(out, &[u8::from(*b)])
+                }
+                WriteValue::Text(t) => {
+                    out.push(2);
+                    field(out, t.as_bytes())
+                }
+                WriteValue::Uuid(u) => {
+                    out.push(3);
+                    field(out, u)
+                }
+            }
+        }
+        let mut out = b"xeo-mixed-arguments-v1\0".to_vec();
+        field(&mut out, self.lookup().name().as_bytes());
+        typed(
+            &mut out,
+            &self.lookup().parameters()[0].ty,
+            &self.lookup_arg,
+        );
+        field(&mut out, self.insert().name().as_bytes());
+        out.extend_from_slice(&(self.insert_literals.len() as u32).to_le_bytes());
+        for (p, v) in self.insert().parameters().iter().zip(&self.insert_literals) {
+            typed(&mut out, &p.ty, v);
+        }
+        let dynamic = &self.insert().parameters().last().unwrap().ty;
+        field(&mut out, dynamic.name().as_bytes());
+        field(&mut out, dynamic.scalar.logical_name().as_bytes());
+        out
+    }
+    pub fn calculation(&self) -> &CheckedHandler {
+        &self.calculation
+    }
+}
+pub fn is_mixed_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(3).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Dot,..},Token{kind:T::Ident(b),..}] if a=="db"&&b=="lookupRequired")))
+}
+pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
+    let tokens = lex_bounded(source)?;
+    let bad = |m: &str| err("DB-016", m, 0..0);
+    if !schema_tokens(&tokens) {
+        return Err(bad("mixed application must begin with import std.db"));
+    }
+    let first = tokens
+        .iter()
+        .position(|t| t.kind == T::Fn)
+        .ok_or_else(|| bad("mixed application requires a calculation and terminal main"))?;
+    let mut schema_tokens = tokens[..first].to_vec();
+    schema_tokens.push(tokens.last().unwrap().clone());
+    let (schema, _, _) = Parser {
+        tokens: schema_tokens,
+        i: 4,
+    }
+    .parse(false, false)?;
+    if schema.lookups.len() != 1 || schema.inserts.len() != 1 || !schema.queries.is_empty() {
+        return Err(bad(
+            "exactly one lookup and one INSERT, no read-only queries required",
+        ));
+    }
+    let (calc, instances, end) = crate::parser::parse_function_at(tokens.clone(), first)?;
+    let mut p = Parser { tokens, i: end };
+    p.eat(&T::Semi);
+    p.expect(&T::Fn, "'fn'")?;
+    p.keyword("main")?;
+    p.expect(&T::LParen, "'('")?;
+    p.expect(&T::RParen, "')'")?;
+    p.expect(&T::LBrace, "'{'")?;
+    p.keyword("transaction")?;
+    p.keyword("db")?;
+    p.expect(&T::LBrace, "'{'")?;
+    p.expect(&T::Let, "'let'")?;
+    let binding = p.ident()?.0;
+    p.expect(&T::Eq, "'='")?;
+    p.keyword("db")?;
+    p.expect(&T::Dot, "'.'")?;
+    p.keyword("lookupRequired")?;
+    p.expect(&T::LParen, "'('")?;
+    let lookup = p.ident()?.0;
+    p.expect(&T::Comma, "','")?;
+    let arg = p.mixed_value()?;
+    p.expect(&T::RParen, "')'")?;
+    p.eat(&T::Semi);
+    p.expect(&T::Let, "'let'")?;
+    let derived = p.ident()?.0;
+    p.expect(&T::Eq, "'='")?;
+    let function = p.ident()?.0;
+    p.expect(&T::LParen, "'('")?;
+    let argument = p.ident()?.0;
+    p.expect(&T::RParen, "')'")?;
+    p.eat(&T::Semi);
+    p.keyword("db")?;
+    p.expect(&T::Dot, "'.'")?;
+    p.keyword("insert")?;
+    p.expect(&T::LParen, "'('")?;
+    let insert = p.ident()?.0;
+    let mut raw = Vec::new();
+    let plan = &schema.inserts[0];
+    let q = &schema.lookups[0];
+    if plan.name() != insert
+        || q.name() != lookup
+        || function != calc.name
+        || binding != argument
+        || binding == derived
+        || !logical_name(&binding)
+        || !logical_name(&derived)
+    {
+        return Err(bad(
+            "mixed plan, calculation or exact local binding mismatch",
+        ));
+    }
+    for _ in 0..plan.parameters().len() - 1 {
+        p.expect(&T::Comma, "','")?;
+        raw.push(p.mixed_value()?);
+    }
+    p.expect(&T::Comma, "','")?;
+    if p.ident()?.0 != derived {
+        return Err(bad(
+            "final INSERT argument must be the exact calculated local",
+        ));
+    }
+    p.expect(&T::RParen, "')'")?;
+    p.eat(&T::Semi);
+    p.expect(&T::RBrace, "'}'")?;
+    p.expect(&T::RBrace, "'}'")?;
+    p.expect(&T::Eof, "end of source")?;
+    let mut total = 0usize;
+    let mut checked =
+        |((name, v), ty): ((String, RawWriteValue), &LogicalType)| -> Result<WriteValue> {
+            let matches = if let Some(n) = &ty.nominal {
+                *n == name
+            } else {
+                Scalar::from_name(&name).as_ref() == Some(&ty.scalar)
+            };
+            if !matches {
+                return Err(bad("literal exact logical type mismatch"));
+            }
+            let (v, size) = match (&ty.scalar, v) {
+                (Scalar::Integer(i), RawWriteValue::Integer(n)) if i.contains(n) => {
+                    (WriteValue::Integer(n), 16)
+                }
+                (Scalar::Bool, RawWriteValue::Bool(b)) => (WriteValue::Bool(b), 1),
+                (Scalar::String, RawWriteValue::Text(t))
+                    if t.len() <= 4096 && !t.as_bytes().contains(&0) =>
+                {
+                    let n = t.len();
+                    (WriteValue::Text(t), n)
+                }
+                (Scalar::Uuid, RawWriteValue::Text(t)) => (
+                    WriteValue::Uuid(
+                        canonical_uuid(&t).ok_or_else(|| bad("canonical UUID required"))?,
+                    ),
+                    16,
+                ),
+                _ => return Err(bad("invalid typed literal or literal bound")),
+            };
+            total += size;
+            if total > 16 * 1024 {
+                return Err(bad("typed literal payload exceeds 16 KiB"));
+            }
+            Ok(v)
+        };
+    let lookup_arg = checked((arg, &q.parameters()[0].ty))?;
+    let insert_literals = raw
+        .into_iter()
+        .zip(plan.parameters())
+        .map(|(v, p)| checked((v, &p.ty)))
+        .collect::<Result<Vec<_>>>()?;
+    let calculation = check_calculation(
+        &schema,
+        &q.projection()[0].ty,
+        &plan.parameters().last().unwrap().ty,
+        calc,
+        instances,
+    )?;
+    Ok(MixedApplication {
+        schema,
+        lookup_arg,
+        insert_literals,
+        calculation,
+    })
+}
+fn check_calculation(
+    schema: &Schema,
+    input: &LogicalType,
+    output: &LogicalType,
+    f: crate::ast::Function,
+    instances: Vec<crate::ast::GenericInstance>,
+) -> Result<CheckedHandler> {
+    use crate::{
+        ast, ir,
+        types::{Primitive, Type},
+    };
+    let span = f.span.clone();
+    let invalid = || {
+        err("DB-016","calculation must be exact integer-to-integer, by-value, effect-free ordinary typed native code",span.clone())
+    };
+    let convert = |t: &LogicalType| -> Result<Type> {
+        let Scalar::Integer(i) = t.scalar else {
+            return Err(invalid());
+        };
+        Ok(if let Some(name) = &t.nominal {
+            Type::Nominal {
+                name: name.clone(),
+                repr: Primitive::Integer(i),
+            }
+        } else {
+            Type::Primitive(Primitive::Integer(i))
+        })
+    };
+    let input = convert(input)?;
+    let output = convert(output)?;
+    if !logical_name(&f.name)
+        || schema.nominals.contains_key(&f.name)
+        || schema.models.iter().any(|m| m.name == f.name)
+        || schema.lookups.iter().any(|q| q.name() == f.name)
+        || schema.inserts.iter().any(|q| q.name() == f.name)
+        || f.args.len() != 1
+        || f.args[0].borrow.is_some()
+        || !f.type_params.is_empty()
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || f.ensures.is_some()
+    {
+        return Err(invalid());
+    }
+    let distinct = schema
+        .nominals
+        .iter()
+        .filter_map(|(name, s)| {
+            if let Scalar::Integer(i) = s {
+                Some(ast::DistinctDecl {
+                    name: name.clone(),
+                    base: ast::TypeRef {
+                        name: i.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let ast = ast::Program {
+        stdout: false,
+        network: false,
+        web: false,
+        distinct,
+        structs: vec![],
+        enums: vec![],
+        generic_instances: instances,
+        functions: vec![
+            f,
+            ast::Function {
+                name: "main".into(),
+                type_params: vec![],
+                args: vec![],
+                result: ast::TypeRef {
+                    name: "Unit".into(),
+                    span: span.clone(),
+                },
+                throws: vec![],
+                requires: None,
+                ensures: None,
+                body: vec![],
+                span: span.clone(),
+            },
+        ],
+    };
+    let program = crate::sema::lower(&crate::specialize::expand(ast)?)?;
+    if program.stdout
+        || program.listener.is_some()
+        || !program.proofs.is_empty()
+        || program.functions.len() != 2
+        || program.main != 1
+    {
+        return Err(invalid());
+    }
+    let f = &program.functions[0];
+    if f.args != [input]
+        || f.result != output
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || !f.arena_slots.is_empty()
+    {
+        return Err(invalid());
+    }
+    fn expr(e: &ir::Expr) -> bool {
+        if !matches!(
+            e.ty,
+            Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                | Type::Nominal {
+                    repr: Primitive::Integer(_),
+                    ..
+                }
+        ) {
+            return false;
+        }
+        use ir::ExprKind as E;
+        match &e.kind {
+            E::Int(_) | E::Bool(_) | E::Local(_) => true,
+            E::Convert { value, .. }
+            | E::NominalWrap(value)
+            | E::NominalUnwrap(value)
+            | E::Unary(_, value) => expr(value),
+            E::Binary(_, a, b) => expr(a) && expr(b),
+            _ => false,
+        }
+    }
+    fn body(s: &[ir::Stmt]) -> bool {
+        use ir::Stmt as S;
+        s.iter().all(|s| match s {
+            S::Store(_, e) | S::Return(Some(e)) => expr(e),
+            S::If(c, a, b) => expr(c) && body(a) && body(b),
+            S::While(c, b) => expr(c) && body(b),
+            _ => false,
+        })
+    }
+    if !body(&f.body) {
         return Err(invalid());
     }
     Ok(CheckedHandler {

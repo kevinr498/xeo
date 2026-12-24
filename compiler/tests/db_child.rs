@@ -1015,3 +1015,222 @@ fn actual_native_staged_phases_and_scope_resolution() {
         );
     }
 }
+
+const MIXED: &str = include_str!("../../examples/postgresql_native_mixed/derived_invoice.xeo");
+#[test]
+fn mixed_exact_native_calculation_and_scope() {
+    let a = db::parse_mixed_application(MIXED).unwrap();
+    assert_eq!(a.lookup().name(), "obtain_rate");
+    assert_eq!(a.insert().name(), "add_invoice");
+    assert_eq!(a.calculation().name(), "calculate");
+    assert_eq!(a.insert_literals().len(), 2);
+    assert!(db::is_mixed_application(MIXED).unwrap());
+    assert!(db::parse_write_application(MIXED).is_err());
+    assert!(db::parse_application(MIXED).is_err());
+    assert!(db::parse_schema(MIXED).is_err());
+    for (a, b) in [
+        ("rate: Cents) -> Cents", "rate: UInt64) -> Cents"),
+        ("rate: Cents) -> Cents", "rate: Cents) -> UInt64"),
+        (
+            "let total = calculate(rate)",
+            "let total = calculate(total)",
+        ),
+        ("let total = calculate(rate)", "let rate = calculate(rate)"),
+        (
+            "let rate = db.lookupRequired",
+            "var rate = db.lookupRequired",
+        ),
+        ("obtain_rate, RateId", "unknown, RateId"),
+        ("obtain_rate, RateId", "obtain_rate, UUID"),
+        ("add_invoice, InvoiceId", "add_invoice, RateId"),
+        (", total)", ", Cents(42))"),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "if false { main() } return rate",
+        ),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "let x=own(2) return rate",
+        ),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "let x=allocate(2) return rate",
+        ),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "let x=\"text\" return rate",
+        ),
+        (
+            "return Cents(unwrap(rate) + unwrap(rate))",
+            "return calculate(rate)",
+        ),
+        ("lookup obtain_rate", "query obtain_rate"),
+        (
+            "fn calculate(rate: Cents) -> Cents",
+            "fn calculate(rate: Cents) -> Cents ensures true",
+        ),
+    ] {
+        let replaced = MIXED.replace(a, b);
+        assert_ne!(replaced, MIXED);
+        assert!(
+            db::parse_mixed_application(&replaced).is_err(),
+            "accepted {a} -> {b}"
+        )
+    }
+}
+#[test]
+fn native_mixed_wire_dataflow_and_fail_closed() {
+    use w::{Phase as P, Status as S};
+    use xeo_compiler::db_mixed_child as w;
+    let plan = [0x73; 32];
+    let a = db::parse_mixed_application(MIXED).unwrap();
+    let asm = w::generate(&a, &plan);
+    let (_d, x) = compile(&asm);
+    let run = |x: &PathBuf, steps: &[(P, u64, S, u64)], want: i32| {
+        let mut c = Command::new(x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut output = c.stdout.take().unwrap();
+        for (phase, request_word, status, response_word) in steps {
+            let mut req = [0; w::REQUEST_BYTES];
+            output.read_exact(&mut req).unwrap();
+            assert_eq!(req, w::request(&plan, *phase, *request_word));
+            if *phase == P::Commit {
+                let mut b = [0];
+                assert_eq!(output.read(&mut b).unwrap(), 0);
+            }
+            input
+                .write_all(&w::response(&plan, *phase, *status, *response_word))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        output.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    let begin = (P::Begin, 0, S::Ack, 0);
+    for v in [0, 1, 42, 1234, u64::MAX / 2] {
+        run(
+            &x,
+            &[
+                begin,
+                (P::Lookup, 0, S::Ack, v),
+                (P::Insert, v * 2, S::Ack, 0),
+                (P::Commit, 0, S::Committed, 0),
+            ],
+            0,
+        );
+    }
+    run(&x, &[begin, (P::Lookup, 0, S::Ack, u64::MAX)], 70);
+    run(&x, &[begin, (P::Lookup, 0, S::Missing, 0)], 92);
+    run(&x, &[begin, (P::Lookup, 0, S::LookupFailed, 0)], 85);
+    run(
+        &x,
+        &[
+            begin,
+            (P::Lookup, 0, S::Ack, 42),
+            (P::Insert, 84, S::Serialization, 0),
+        ],
+        91,
+    );
+    run(
+        &x,
+        &[
+            begin,
+            (P::Lookup, 0, S::Ack, 42),
+            (P::Insert, 84, S::InsertFailed, 0),
+        ],
+        86,
+    );
+    run(
+        &x,
+        &[
+            begin,
+            (P::Lookup, 0, S::Ack, 42),
+            (P::Insert, 84, S::Ack, 0),
+            (P::Commit, 0, S::CommitUnknown, 0),
+        ],
+        88,
+    );
+    run(&x, &[(P::Begin, 0, S::NoDispatch, 0)], 83);
+    run(&x, &[(P::Begin, 0, S::BeginFailed, 0)], 84);
+    run(&x, &[begin, (P::Lookup, 0, S::RollbackUnconfirmed, 0)], 87);
+    let narrow = MIXED.replace("distinct UInt64", "distinct Int8");
+    let a = db::parse_mixed_application(&narrow).unwrap();
+    let (_d, xn) = compile(&w::generate(&a, &plan));
+    run(
+        &xn,
+        &[
+            begin,
+            (P::Lookup, 0, S::Ack, (-42i64) as u64),
+            (P::Insert, (-84i64) as u64, S::Ack, 0),
+            (P::Commit, 0, S::Committed, 0),
+        ],
+        0,
+    );
+    run(&xn, &[begin, (P::Lookup, 0, S::Ack, 214)], 81); // invalid zero-extended negative
+    let narrow = MIXED.replace("distinct UInt64", "distinct UInt8");
+    let a = db::parse_mixed_application(&narrow).unwrap();
+    let (_d, xn) = compile(&w::generate(&a, &plan));
+    run(&xn, &[begin, (P::Lookup, 0, S::Ack, 256)], 81);
+    let mut bad = vec![
+        w::response(&[0; 32], P::Begin, S::Ack, 0).to_vec(),
+        w::response(&plan, P::Lookup, S::Ack, 0).to_vec(),
+        vec![0; 12],
+    ];
+    let mut v = w::response(&plan, P::Begin, S::Ack, 0);
+    v[56] = 1;
+    bad.push(v.to_vec());
+    let mut v = w::response(&plan, P::Begin, S::Ack, 0);
+    v[54] = 1;
+    bad.push(v.to_vec());
+    let mut v = w::response(&plan, P::Begin, S::BeginFailed, 0).to_vec();
+    v.push(1);
+    bad.push(v);
+    for reply in bad {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut req = [0; w::REQUEST_BYTES];
+        c.stdout.take().unwrap().read_exact(&mut req).unwrap();
+        c.stdin.take().unwrap().write_all(&reply).unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(81));
+    }
+    for probe in [
+        "mov eax,41",
+        "mov eax,257",
+        "mov eax,59",
+        "mov eax,39",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest2+1]\n mov edx,56",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest2]\n mov edx,56",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest2]\n mov edx,56",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest2]\n mov edx,48",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,64",
+        "mov eax,3\n xor edi,edi",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,1\n mov edx,1",
+    ] {
+        let (_d, x) = compile(&asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        ));
+        let c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        );
+    }
+}
