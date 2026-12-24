@@ -494,6 +494,51 @@ fn real_kernel_raw_listener_exact_syscall_arguments_and_startup() {
     assert_eq!(client.join().unwrap(),b"payload");
 }
 
+// Test-only instrumentation is deliberately attached after the conditional
+// asset/literal length selection, at the one common send flag instruction.
+// Check this site on every host so a future assembler-source refactor cannot
+// silently skip a real native test or fail before it reaches the kernel.
+fn literal_http_first_send_probe(asm: &str) -> String {
+    assert!(asm.contains(".set .Lhttp_asset, 0"));
+    assert_eq!(asm.matches("  mov x2,x20").count(), 1);
+    let marker = "  mov x3,#0x4000";
+    assert_eq!(asm.matches(marker).count(),1);
+    asm.replace(marker,"  cmp x21,#15\n  b.ne .Ltest_full_send\n  mov x2,#3\n.Ltest_full_send:\n  mov x3,#0x4000")
+}
+fn literal_http_transient_probe(asm:&str,nr:u32,error:u32,fail:&str)->String{
+    assert!(asm.contains(".set .Lhttp_asset, 0"));
+    let marker=format!("  mov x8, #{nr}\n  svc #0");
+    let alternate=format!("  mov x8,#{nr}\n  svc #0");
+    let marker=if asm.contains(&marker){marker}else{alternate};
+    assert_eq!(asm.matches(&marker).count(),1);
+    assert_eq!(asm.matches(fail).count(),1);
+    asm.replace(&marker,&format!("  mov x0,#-{error}"))
+        .replace(fail,&format!("{fail}\n  cbz x21,.Ltest_caps_ok\n  mov x0,#99\n  b .Lexit\n.Ltest_caps_ok:"))
+}
+#[test]
+fn native_http_probe_instrumentation_sites_preflight_on_any_host(){
+    let m=xeo_compiler::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[18081]\n").unwrap();
+    let p=xeo_compiler::check_with_manifest("import std.web fn main(){web.serve(18081,\"payload\")}",Some(&m)).unwrap();
+    let asm=aarch64::generate(&p).unwrap();
+    assert_eq!(asm.matches(".Llistener_sealed:\n").count(),1);
+    let partial=literal_http_first_send_probe(&asm);
+    assert_eq!(partial.matches(".Ltest_full_send:").count(),1);
+    assert!(partial.contains("  mov x2,#3\n.Ltest_full_send:\n  mov x3,#0x4000"));
+    assert_eq!(partial.matches("  mov x2,x20").count(),1);
+    for (nr,error,fail) in [(207,11,".Lwait_fail:"),(206,4,".Lsend_fail:")] {
+        let out=literal_http_transient_probe(&asm,nr,error,fail);
+        assert_eq!(out.matches(".Ltest_caps_ok:").count(),1);
+        assert!(out.contains(&format!("  mov x0,#-{error}")));
+        assert!(out.contains(&format!("{fail}\n  cbz x21,.Ltest_caps_ok")));
+    }
+    let p=xeo_compiler::check_aarch64_with_asset_loader("import std.web fn main(){web.serveAsset(18081,\"index.html\")}",Some(&m), |_| Ok("root".into())).unwrap();
+    let asm=aarch64::generate(&p).unwrap();
+    assert!(asm.contains(".set .Lhttp_asset, 1"));
+    assert_eq!(asm.matches("  mov x3,#0x4000").count(),1);
+    assert_eq!(asm.matches(".Llistener_sealed:\n").count(),1);
+    assert_eq!(asm.matches("  mov x2,x28").count(),1);
+}
+
 #[test]
 #[cfg_attr(
     not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
@@ -545,22 +590,16 @@ fn real_kernel_literal_http_filter_partial_send_and_attempt_caps() {
     // Reduce only the *actual* first send request to three bytes. Its
     // actual return drives the ordinary advancement and remaining sends.
     let (port,asm)=fixture();
-    let marker="  mov x2,x20\n  mov x3,#0x4000";
-    assert_eq!(asm.matches(marker).count(),1);
-    let partial=asm.replace(marker,"  mov x2,x20\n  cmp x21,#15\n  b.ne .Ltest_full_send\n  mov x2,#3\n.Ltest_full_send:\n  mov x3,#0x4000");
+    let partial=literal_http_first_send_probe(&asm);
     let (r,bytes)=exchange(port,&partial);
     assert!(r.status.success(),"{:?}",r.status);
     assert_eq!(bytes,b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload");
     // Test-only deterministic transient results: leave real input pending
     // so each poll stays readable, and never claim any unsent bytes.
     for (nr,error,fail,code) in [(207,11,".Lwait_fail:",75),(206,4,".Lsend_fail:",74)]{
-        let (port,asm)=fixture();let marker=format!("  mov x8, #{nr}\n  svc #0");
-        let alternate=format!("  mov x8,#{nr}\n  svc #0");
-        let marker=if asm.contains(&marker){marker}else{alternate};
-        assert_eq!(asm.matches(&marker).count(),1);
+        let (port,asm)=fixture();
         // Verify all sixteen attempts exhausted before entering the fail label.
-        let changed=asm.replace(&marker,&format!("  mov x0,#-{error}"))
-            .replace(fail,&format!("{fail}\n  cbz x21,.Ltest_caps_ok\n  mov x0,#99\n  b .Lexit\n.Ltest_caps_ok:"));
+        let changed=literal_http_transient_probe(&asm,nr,error,fail);
         let (r,bytes)=exchange(port,&changed);
         assert_eq!(r.status.code(),Some(code));assert!(bytes.is_empty());
     }
