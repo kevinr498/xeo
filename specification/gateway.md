@@ -671,3 +671,70 @@ a 65th flow always fails or that existing traffic can never be evicted.
 The receipts continue to report `conntrack_limit_enforced=false` and
 `deployment_ready=false`. A fail-closed kernel-expiring lifecycle lease
 is a separate future milestone, not implemented here.
+
+### Separate one-shot kernel lease expiry fixture (prospective)
+
+The `gateway-lease-ci/**` workflow is a separate disconnected QEMU test
+using the unchanged native inactive apply, existing approved 4096 policy
+and prior actual independent readback. It is neither a provisioner
+activation option nor part of ordinary app authority. No changes are
+made to the normal data-plane or separately scoped saturation fixtures.
+The test-only fixture creates one **additional** inet table, an empty
+single-key timed set and one base forward chain at priority -10, before
+the original native default-drop forward hook at priority 0. Its only
+rule is a positive `meta nfproto @live accept` lookup, with the base
+policy drop. The set is limited to size one, flags timeout, a fixed
+15-second timeout, and only the IPv4 key is ever created. There is no
+packet-path element update, renewal, broad command, catch-all, owner
+or dormant flag, deletion, replacement or flow offload.
+
+As documented in the [nft verdict and set semantics](https://netfilter.org/projects/nftables/manpage.html),
+an early base-chain accept cannot override a later base-chain drop,
+whereas a drop is terminal. The earlier gate is therefore an
+additional conjunct on both directions of the original forwarded
+traffic, not a bypass of the sealed original route/port/conntrack
+filters. Kernel v6.8
+[hash-set lookup](https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nft_set_hash.c)
+uses an expiry check in the actual lookup independently of later
+garbage collection; the [lookup expression](https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nft_lookup.c)
+breaks a rule on a missing non-catch-all element. The fixture must
+verify the actual kernel-deparsed structural AST, exact type and
+singleton timeout element where present. Any unrecognized representation
+fails closed. The native verifier remains authoritative for the
+original exact two-table inventory **before** the extra table exists;
+no claim is made that it accepts the composite. An independent
+fixture-only host oracle verifies the complete unchanged original
+inventory plus the exact extra table, set, chain and rule with stable
+object identities, before, during and after expiry.
+
+Only after the actual native inactive install and exact readback, an
+empty lease gate, pinned namespace and topology checks does the
+test-only guest enable IPv4 forwarding with IPv6 off. An allowed
+destination must be blocked with the gate empty even with forwarding
+enabled. A tiny guest-only supervisor independently opens and locks
+the same root-private namespace-bound lease inode in a fresh open
+file description, rechecks actual state, and performs a single fixed
+create-element operation with the 15-second lifetime. No renewal is
+implemented. Actual admitted UDP and TCP traffic and an exact
+retained bidirectional UDP tuple, made ASSURED before death, must
+work while the original forbidden port remains blocked. The exact
+supervisor is then SIGKILLed: no library cleanup or renewal can run
+in that process. The gate must still be live immediately after the
+kill and expire in the kernel during bounded observation, while
+IPv4 forwarding remains enabled.
+
+A never-admitted source port distinct from all prior active UDP
+source ports must then fail, as must the exact retained socket and
+the reverse packet sent by the live original listener to the actual
+retained NAT mapping. Each requires a real source/destination ingress
+capture, zero egress with clean capture statistics, client timeout,
+actual route/receiver controls, and a still-present ASSURED original
+and inverse tuple. Final zero-only forwarding shutdown is mandatory
+even on failure (with the existing guest PID1 fallback), and neither
+the original rules nor other guest/runner namespaces may change.
+Receipts are scoped to this experiment and not production authority.
+Offline mutation tests are not guest execution; a successful actual
+hosted run is required. No claim is made of immediate disconnect on
+supervisor death, a hard wall-clock deadline, in-flight packet
+revocation, kernel resource quota, HA, malicious administrator
+resistance or deployment readiness.
