@@ -29,7 +29,7 @@ pub fn validate(p: &Program) -> Result<()> {
         } else {l.payload.len()>1024})
         || l.connection_budget.is_some_and(|n| !l.http || l.asset_name.is_none() || !(1..=16).contains(&n))
     };
-    if p.stdout || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
+    if p.stdout || p.heap_transfer || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
         || p.main!=0 || p.functions.len()!=1 || l.port==0 || invalid_content {
         return Err(bad());
     }

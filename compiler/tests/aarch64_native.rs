@@ -1446,3 +1446,47 @@ fn real_kernel_typed_managed_graph_startup_and_denial(){
     let nx="  tbnz x0, #22, .Lstartup_fail";assert_eq!(asm.matches(nx).count(),1);
     assert_eq!(run_asm(&asm.replace(nx,&format!("  orr x0,x0,#0x400000\n{nx}"))).status.code(),Some(125));
 }
+
+// Test-only instrumentation of the real transfer path; no source-level
+// assembly escape. Check caller move clearing, callee incoming slot
+// initialization, and the same returned handle after unrelated cleanup.
+fn checked_heap_transfer_fixture()->(String,String,String,String){
+    let raw=heap_fixture("import std.heap import std.io fn pass(h:HeapBox<Int>)->HeapBox<Int>{let a=heap.box(2) let b=heap.box(3) let c=heap.box(4) return h} fn main(){let x=heap.box(42) let y=pass(x) io.println(heap.unbox(y))}",1);
+    let call="  bl .Lfn0\n";
+    assert_eq!(raw.matches(call).count(),1);
+    let move_marker="  ldr x0, [x9]\n  str xzr, [x9]\n";
+    assert_eq!(raw.matches(move_marker).count(),3);
+    let mut checked=raw.replace(move_marker,"  ldr x0, [x9]\n  str xzr, [x9]\n  ldr x10,[x9]\n  cbnz x10,.Ltest_transfer_failure\n");
+    let start=checked.find(".Lfn0:\n").unwrap();
+    let end=checked.find(".Lfn1:\n").unwrap();
+    assert!(start<end);
+    let f=&checked[start..end];
+    let spill="  str x0, [x9]\n";
+    assert!(f.contains(spill));
+    let probe=f.replacen(spill,"  ldr x10,[x9]\n  cbnz x10,.Ltest_transfer_failure\n  cmp x0,#129\n  b.ne .Ltest_transfer_failure\n  str x0, [x9]\n",1);
+    checked.replace_range(start..end,&probe);
+    checked=checked.replace(call,&format!("{call}  cmp x0,#129\n  b.ne .Ltest_transfer_failure\n"));
+    checked.push_str("\n.text\n.Ltest_transfer_failure:\n  brk #0\n");
+    let invalid=raw.replace(call,&format!("  mov x0,#1\n{call}"));
+    let denied=raw.replace(".Lfn0:\n",".Lfn0:\n  mov x8,#222\n  svc #0\n  brk #0\n");
+    (raw,checked,invalid,denied)
+}
+#[test]
+fn heap_transfer_kernel_probe_preflight(){
+    let (raw,checked,invalid,denied)=checked_heap_transfer_fixture();
+    assert_eq!(checked.matches("cbnz x10,.Ltest_transfer_failure").count(),4);
+    assert_eq!(checked.matches("cmp x0,#129").count(),2);
+    assert_ne!(raw,checked);assert_ne!(raw,invalid);assert_ne!(raw,denied);
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_heap_transfer_callee_ownership_result_and_filter(){
+    let (raw,checked,invalid,denied)=checked_heap_transfer_fixture();
+    for asm in [&raw,&checked]{
+        let r=run_asm(asm);
+        assert_eq!(r.status.code(),Some(0));assert_eq!(r.stdout,b"42\n");
+    }
+    let bad=run_asm(&invalid);
+    assert_eq!(bad.status.code(),Some(97));assert!(bad.stdout.is_empty());
+    assert_eq!(run_asm(&denied).status.signal(),Some(31));
+}

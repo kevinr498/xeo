@@ -156,6 +156,7 @@ pub fn check(
         error_types: vec![],
         stdout: false,
         heap_pages: None,
+        heap_transfer: false,
         gc_pages: None,
         gc_layout: None,
         listener: Some(ir::Listener {

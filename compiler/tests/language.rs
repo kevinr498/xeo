@@ -1909,7 +1909,7 @@ fn owned_heap_capability_and_local_affine_restrictions() {
         "fn main(){let b=heap.box(1) let p=&b}",
         "fn f(b:HeapBox<Int>){} fn main(){}",
         "fn f(b:&HeapBox<Int>){} fn main(){}",
-        "fn f()->HeapBox<Int>{return heap.box(1)} fn main(){}",
+        "fn f()->HeapBox<Int>{return heap.box(true)} fn main(){}",
         "struct Bad{box:HeapBox<Int>} fn main(){}",
         "fn main(){let b:Optional<HeapBox<Int>>=Optional<HeapBox<Int>>.None()}",
         "fn main(){let b:[HeapBox<Int>;2]=[heap.box(1),heap.box(2)]}",

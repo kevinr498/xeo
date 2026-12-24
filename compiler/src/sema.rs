@@ -559,6 +559,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         .map(|(i, n)| (n.clone(), i + 1))
         .collect();
     let mut signatures = BTreeMap::new();
+    let mut heap_transfer = false;
     for (index, f) in p.functions.iter().enumerate() {
         if f.args.len() > 6 {
             return Err(Diagnostic::new(
@@ -582,10 +583,10 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             .iter()
             .map(|x| {
                 let ty = resolve_type(&x.ty, &nominals, &layouts)?;
-                if ty.heap() {
+                if ty.heap() && (!heap_capability || x.borrow.is_some()) {
                     return Err(Diagnostic::new(
                         "HEAP-001",
-                        "heap owners are local-only; cannot be parameters or references",
+                        "HeapBox parameter requires approved std.heap and by-value affine transfer; references are forbidden",
                         x.span.clone(),
                     ));
                 }
@@ -628,12 +629,23 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             ));
         }
         let ret = resolve_type(&f.result, &nominals, &layouts)?;
-        if ret.heap() {
-            return Err(Diagnostic::new(
-                "HEAP-001",
-                "heap owners cannot escape through return values",
-                f.result.span.clone(),
-            ));
+        let owns_heap = ret.heap() || args.iter().any(Type::heap);
+        if owns_heap {
+            if !heap_capability {
+                return Err(Diagnostic::new(
+                    "HEAP-001",
+                    "HeapBox function transfer requires approved std.heap",
+                    f.span.clone(),
+                ));
+            }
+            if f.name.contains("::<") || !f.type_params.is_empty() {
+                return Err(Diagnostic::new(
+                    "HEAP-001",
+                    "HeapBox function transfer requires concrete nongeneric function signatures",
+                    f.span.clone(),
+                ));
+            }
+            heap_transfer = true;
         }
         if exception_mode
             && (ret.affine()
@@ -851,8 +863,15 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             body,
         });
     }
+    // Every emitted function is linked, including unused functions with owning
+    // parameter cleanup. Do not emit a release call without the actual checked
+    // allocation site that selects the bounded heap startup/runtime.
+    if heap_transfer && !heap_used {
+        return Err(Diagnostic::new("HEAP-001","HeapBox function transfer requires a checked heap.box allocation expression in this source unit",0..0));
+    }
     Ok(ir::Program {
         stdout: p.stdout,
+        heap_transfer,
         heap_pages: if heap_used { approved_pages } else { None },
         gc_pages: None,
         gc_layout: None,

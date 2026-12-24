@@ -1,0 +1,23 @@
+import std.io
+import std.heap
+fn make(n:UInt64)->HeapBox<UInt64> {
+    return heap.box(n)
+}
+fn pass(b:HeapBox<UInt64>)->HeapBox<UInt64> {
+    let unrelated=heap.box(UInt64(9))
+    return b
+}
+fn consume(b:HeapBox<UInt64>)->UInt64 {
+    return heap.unbox(b)
+}
+fn ignore(b:HeapBox<UInt64>) {}
+fn main() {
+    var n:UInt64=0
+    while n<1000 {
+        ignore(make(n))
+        n+=1
+    }
+    let owner=pass(make(UInt64(42)))
+    io.println(consume(owner))
+    io.println(consume(pass(make(n))))
+}

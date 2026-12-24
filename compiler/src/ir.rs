@@ -10,6 +10,8 @@ pub struct Program {
     pub stdout: bool,
     /// Exact approved pages if the checked program actually allocates heap storage.
     pub heap_pages: Option<u8>,
+    /// At least one checked concrete function has an affine HeapBox parameter/result.
+    pub heap_transfer: bool,
     pub gc_pages: Option<u8>,
     pub gc_layout: Option<GcLayout>,
     pub listener: Option<Listener>,

@@ -527,6 +527,14 @@ pub(crate) fn heap_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:
     provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
       .replace("  \"compiler_version\":",&format!("  \"heap_pages_effective\": {pages},\n  \"compiler_version\":"))
 }
+pub(crate) fn heap_transfer_security(report:String)->String{
+    report.replace("console-owned-heap-v1","console-owned-heap-transfer-v1")
+      .replace("  \"outbound\":","  \"heap_affine_function_transfer\": true,\n  \"outbound\":")
+      .replace("Experimental bounded owned heap only;","Experimental bounded owned heap with concrete affine by-value function transfer and deterministic ordinary cleanup;")
+}
+pub(crate) fn heap_transfer_verification(report:String)->String{
+    report.replace("deterministic normal scope cleanup\"]","deterministic normal scope cleanup\", \"exact owning signature and argument type, affine caller move and callee owner slot registration\", \"preserve moved result across reverse ordinary cleanup\"]")
+}
 // The exceptional heap profile has identical syscall and mapping authority;
 // distinguish its actual cleanup checks without changing ordinary heap evidence.
 pub(crate) fn exceptional_heap_security(report:String,finally:bool)->String{

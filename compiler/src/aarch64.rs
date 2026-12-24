@@ -581,6 +581,8 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     else{require(p.gc_layout.is_none()&&p.functions.iter().all(|f|!f.name.starts_with("$gc_")),"sealed managed intrinsic without active budget")?;}
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     let heap=p.heap_pages.is_some();
+    let transfer=p.functions.iter().any(|f| f.args.iter().any(Type::heap)||f.result.heap());
+    require(p.heap_transfer==transfer,"exact heap function transfer metadata must match owning signatures")?;
     require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
         "exact bounded heap grant must match actual heap allocation")?;
     require(
@@ -591,6 +593,10 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     let loan_mode=uses_local_loans(p);
     if loan_mode {require(!heap && !finite && !uses_arena(p),"local loans cannot mix with heap, arena or proof profiles")?;}
     let exception = uses_exceptions(p);
+    if transfer {
+        require(heap && !exception && !loan_mode && !finite && p.gc_pages.is_none() && !uses_arena(p),
+            "heap function transfer requires isolated ordinary bounded heap")?;
+    }
     if heap {
         require(!finite && !uses_arena(p),"owned heap cannot mix with finite proofs or arena")?;
     }
@@ -634,8 +640,12 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         }
         require(f.requires.is_none() || finite,"native precondition requires finite proof metadata")?;
         if heap {
-            require(f.args.iter().all(copy_value) && (f.result==Type::Unit||copy_value(&f.result)),
-                "owned heap profile requires local-only owners, no reference or owner signatures")?;
+            let admitted=|t:&Type|copy_value(t)||(transfer&&heap_value(t));
+            require(f.args.iter().all(admitted) && (f.result==Type::Unit||admitted(&f.result)),
+                "owned heap profile requires copy values or concrete by-value HeapBox transfer, no references or other owners")?;
+            if f.args.iter().any(Type::heap)||f.result.heap(){
+                require(!f.name.contains("::<"),"heap function transfer requires concrete nongeneric signature")?;
+            }
         }else{require(f.heap_slots.is_empty() && !f.args.iter().any(heap_value) && !heap_value(&f.result),"heap owner without actual approved allocation")?;}
         require(
             f.args.len() <= ABI_ARGS && f.args.iter().all(parameter),
@@ -1055,6 +1065,13 @@ fn validate_stmts(
                     validate_expr(p, slots, e)?;
                     require(value(&e.ty), "only by-value local storage is supported")?;
                     frame_value(f, *slot, &e.ty, reserved)?;
+                    if p.heap_transfer && heap_value(&e.ty) {
+                        let mut arg_slot=0;
+                        for arg in &f.args {
+                            require(arg_slot!=*slot || !heap_value(arg),"owning parameter bindings are immutable")?;
+                            arg_slot+=arg.words();
+                        }
+                    }
                     set_slot(slots, *slot, &e.ty, false)?;
                 }
             }
@@ -2541,6 +2558,38 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_transfer_target_rejects_forged_signature_move_and_cleanup(){
+        let manifest=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n").unwrap();
+        let parse=|src|crate::check_with_manifest(src,Some(&manifest)).unwrap();
+        let base=parse("import std.heap fn pass(h:HeapBox<Int>)->HeapBox<Int>{let other=heap.box(9) return h} fn main(){let x=heap.box(1) let y=pass(x) let v=heap.unbox(y)}");
+        assert!(base.heap_transfer && generate(&base).is_ok());
+        let id=base.functions.iter().position(|f|f.name=="pass").unwrap();
+        for i in 0..12{
+            let mut p=base.clone();
+            let f=&mut p.functions[id];
+            match i {
+                0=>p.heap_transfer=false,
+                1=>p.heap_pages=None,
+                2=>{f.heap_slots.remove(0);},
+                3=>{f.name="pass::<Int>".into();},
+                4=>{let S::Return(Some(e))=f.body.last_mut().unwrap() else{panic!()};e.kind=E::Local(0);},
+                5=>{let S::Store(_,e)=f.body[0].clone() else{panic!()};f.body.insert(0,S::Store(0,e));},
+                6=>{f.body.insert(1,S::DropArenaSlots(vec![0]));},
+                7=>{f.args[0]=Type::HeapBox(Box::new(Type::BOOL));},
+                8=>{f.result=Type::HeapBox(Box::new(Type::BOOL));},
+                9=>{p.gc_pages=Some(1);},
+                10=>{let S::Store(_,e)=&mut p.functions[p.main].body[1] else{panic!()};let E::Call(_,args)=&mut e.kind else{panic!()};args[0].kind=E::Local(0);},
+                11=>{let S::Store(_,e)=&p.functions[p.main].body[1] else{panic!()};let e=e.clone();p.functions[p.main].body.insert(2,S::Expr(e));},
+                _=>unreachable!()
+            }
+            assert!(generate(&p).is_err(),"heap transfer mutation {i}");
+        }
+        let mut p=parse("import std.heap fn main(){let x=heap.box(1)}");
+        p.heap_transfer=true;
+        assert!(generate(&p).is_err());
+    }
 
     #[test]
     fn owned_heap_target_rejects_bad_metadata_width_scope_and_local_owner_signature(){
