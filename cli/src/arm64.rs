@@ -231,7 +231,7 @@ pub(crate) fn security_report(
   "startup_failure_exit": 125,
   "policy_embedded_in_executable": true,
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance",
-  "limitations": ["Experimental immutable-value console subset only; no listener, database, arrays, references, ownership, arena, heap, exception or contract backend", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
+  "limitations": ["Experimental immutable-value console subset only; no listener, database, references, ownership, arena, heap, exception or contract backend", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
 }}
 "#
     )
@@ -246,7 +246,7 @@ pub(crate) fn verification_report(sha: &str) -> String {
   "runtime_checks": ["fixed-width signed and unsigned checked arithmetic", "division by zero", "checked numeric conversions", "seccomp startup success"],
   "formal_verification": "unsupported in AArch64 subset",
   "proven_properties": [],
-  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "arrays and references", "ownership, arenas and heap", "recoverable exceptions", "network and database profiles"],
+  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "unsupported array forms and references", "ownership, arenas and heap", "recoverable exceptions", "network and database profiles"],
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
 }}
 "#

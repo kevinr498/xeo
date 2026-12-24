@@ -48,6 +48,23 @@ fn value(t: &Type) -> bool {
     match t {
         Type::Primitive(p) | Type::Nominal { repr: p, .. } => primitive(p),
         Type::Struct { words, .. } | Type::Enum { words, .. } => (1..=8).contains(words),
+        Type::Array { element, len } => {
+            // Mirror the exact reviewed frontend subset, rejecting nested,
+            // affine, reference, enum and direct string elements before
+            // calling Type::words() on an untrusted/unsupported layout.
+            (1..=16).contains(len)
+                && match element.as_ref() {
+                    Type::Primitive(Primitive::Integer(i))
+                    | Type::Nominal {
+                        repr: Primitive::Integer(i),
+                        ..
+                    } => integer_ok(*i),
+                    Type::Primitive(Primitive::Bool) => true,
+                    Type::Struct { words, .. } => (1..=8).contains(words),
+                    _ => false,
+                }
+                && element.words().checked_mul(*len).is_some_and(|n| n <= 64)
+        }
         _ => false,
     }
 }
@@ -190,6 +207,20 @@ fn validate_fields(
     tag: Option<usize>,
     fields: &[(usize, Expr)],
 ) -> Result<()> {
+    if let Type::Array { element, len } = ty {
+        require(
+            tag.is_none() && value(ty) && fields.len() == *len,
+            "invalid fixed array initializer",
+        )?;
+        for (i, (offset, field)) in fields.iter().enumerate() {
+            require(
+                *offset == i * element.words() && &field.ty == element.as_ref(),
+                "invalid fixed array element offset or type",
+            )?;
+            validate_expr(p, slots, field)?;
+        }
+        return Ok(());
+    }
     require(
         match (tag, ty) {
             (None, Type::Struct { .. }) => true,
@@ -205,6 +236,10 @@ fn validate_fields(
     }
     for (offset, field) in fields {
         validate_expr(p, slots, field)?;
+        require(
+            !matches!(field.ty, Type::Array { .. }),
+            "arrays cannot be aggregate fields or variant payloads",
+        )?;
         let range = aggregate_range(*offset, &field.ty, ty.words(), minimum)?;
         require(
             range.clone().all(|i| !filled[i]),
@@ -267,8 +302,40 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
                 matches!(base.ty, Type::Struct { .. }),
                 "field base must be a struct",
             )?;
+            require(
+                !matches!(e.ty, Type::Array { .. }),
+                "array fields are unsupported",
+            )?;
             aggregate_range(*offset, &e.ty, base.ty.words(), 0)?;
             Ok(())
+        }
+        E::Index { base, index } => {
+            validate_expr(p, slots, base)?;
+            validate_expr(p, slots, index)?;
+            require(
+                matches!(&base.ty, Type::Array { element, .. } if element.as_ref() == &e.ty),
+                "invalid array index element type",
+            )?;
+            require(
+                index.ty
+                    == Type::Primitive(Primitive::Integer(Integer {
+                        signed: false,
+                        bits: 64,
+                    })),
+                "array index must be UInt64",
+            )
+        }
+        E::ArrayLength(base) => {
+            validate_expr(p, slots, base)?;
+            require(
+                matches!(base.ty, Type::Array { .. })
+                    && e.ty
+                        == Type::Primitive(Primitive::Integer(Integer {
+                            signed: false,
+                            bits: 64,
+                        })),
+                "invalid array length operand or result",
+            )
         }
         E::NominalWrap(v) | E::NominalUnwrap(v) => {
             validate_expr(p, slots, v)?;
@@ -335,7 +402,7 @@ fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
             }
         }
         _ => Err(unsupported(
-            "unsupported expression (array, ownership, reference, arena, heap or other expression)",
+            "unsupported expression (ownership, reference, arena, heap or other expression)",
         )),
     }
 }
@@ -394,6 +461,10 @@ fn validate_stmts(
                     let mut local = slots.clone();
                     let mut payload = vec![false; e.ty.words()];
                     for bind in &arm.binds {
+                        require(
+                            !matches!(bind.ty, Type::Array { .. }),
+                            "array variant payloads are unsupported",
+                        )?;
                         let range = aggregate_range(bind.offset, &bind.ty, e.ty.words(), 1)?;
                         require(
                             range.clone().all(|i| !payload[i]),
@@ -861,6 +932,37 @@ impl Generator {
                 }
                 self.frame_address("x0", slot, words, 0);
             }
+            E::Index { base, index } => {
+                let Type::Array { element, len } = &base.ty else {
+                    unreachable!("checked array base")
+                };
+                let words = base.ty.words();
+                // Snapshot before evaluating the index, which may call code
+                // and clobber scratch registers. The frame destination is
+                // unique to this expression and lives for this activation.
+                let slot = self.scratch(words);
+                self.expr(base);
+                self.copy_to_frame("x0", slot, words, 0, words);
+                self.expr(index);
+                // Full unsigned UInt64 check; even u64::MAX is rejected
+                // before multiplication, address computation or payload load.
+                self.emit(format!("cmp x0, #{}", len));
+                self.emit("b.hs .Larithmetic_fail");
+                self.imm("x10", (element.words() * 8) as u64);
+                self.emit("mul x0, x0, x10");
+                self.frame_address("x9", slot, words, 0);
+                self.emit("add x0, x9, x0");
+                if !e.ty.aggregate() {
+                    self.emit("ldr x0, [x0]");
+                }
+            }
+            E::ArrayLength(base) => {
+                let Type::Array { len, .. } = &base.ty else {
+                    unreachable!("checked array base")
+                };
+                self.expr(base); // evaluate exactly once, including effects and traps
+                self.imm("x0", *len as u64);
+            }
             E::Field(base, offset) => {
                 self.expr(base);
                 if e.ty.aggregate() {
@@ -1146,6 +1248,79 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_array_whitelist_checks_exact_shape_and_index_type() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original = crate::check(
+            "fn index()->UInt64{return 1} fn main(){let a:[UInt64;2]=[5,6] let v=a[index()] let n=a.len}"
+        ).unwrap();
+        assert!(validate(&original).is_ok());
+        let main = original.main;
+        for mutation in 0..10 {
+            let mut p = original.clone();
+            match mutation {
+                0 | 1 | 2 | 3 | 4 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[0] else {
+                        panic!()
+                    };
+                    let E::Construct(fields) = &mut expr.kind else {
+                        panic!()
+                    };
+                    let Type::Array { element, len } = &mut expr.ty else {
+                        panic!()
+                    };
+                    match mutation {
+                        0 => *len = 0,
+                        1 => *len = usize::MAX,
+                        2 => {
+                            *element = Box::new(Type::Array {
+                                element: Box::new(Type::INT),
+                                len: 2,
+                            })
+                        }
+                        3 => fields[1].0 = 0,
+                        4 => fields[0].1.ty = Type::INT,
+                        _ => unreachable!(),
+                    }
+                }
+                5 | 6 | 7 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[1] else {
+                        panic!()
+                    };
+                    let E::Index { base, index } = &mut expr.kind else {
+                        panic!()
+                    };
+                    match mutation {
+                        5 => index.ty = Type::INT,
+                        6 => expr.ty = Type::STRING,
+                        7 => base.ty = Type::INT,
+                        _ => unreachable!(),
+                    }
+                }
+                8 => {
+                    let S::Store(_, expr) = &mut p.functions[main].body[2] else {
+                        panic!()
+                    };
+                    expr.ty = Type::INT;
+                }
+                9 => p.functions[main].scratch -= 1,
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        // Guard must use unsigned full-width compare before multiplying a
+        // potentially hostile runtime index or adding it to the frame base.
+        let asm = generate(&original).unwrap();
+        let guard = "  cmp x0, #2\n  b.hs .Larithmetic_fail\n";
+        assert_eq!(asm.matches(guard).count(), 1);
+        let after = asm.split_once(guard).unwrap().1;
+        assert!(after.starts_with("  movz x10, #8\n  mul x0, x0, x10\n"));
+        assert!(after.find("add x0, x9, x0").unwrap() < after.find("ldr x0, [x0]").unwrap());
+    }
 
     #[test]
     fn malformed_aggregate_ir_rejected_before_assembly() {

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 from pathlib import Path
 import shutil
 import struct
@@ -21,7 +22,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -472,6 +473,115 @@ def aggregate_corpus(f):
     STATS["trap_programs"] += 2
     STATS["aggregate_value_programs"] += 10
 
+def array_corpus(f):
+    # Reuse exact independent 0.71 x86 value/range oracles while requiring
+    # genuine target ELF and native execution when the host is AArch64.
+    def case(label,body,defs="",want=None,status=0,repro=False,diag=None):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None:
+            f.reject(source,reason=diag)
+            STATS["array_rejections"]+=1
+        else:
+            f.program(source,want.encode(),status,repeat=repro)
+            STATS["array_trap_programs" if status else "array_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/fixed_arrays.xeo").read_text(),b"10\n20\n30\n40\n65\n",repeat=True)
+    STATS["array_value_programs"]+=1
+    case("demonstrate-native-index-length","let a:[UInt64;4]=[10,20,30,40]\nlet i:UInt64=2\nio.println(a[i])\nio.println(a.len)",want="30\n4\n",repro=True)
+    case("copy-whole-reassignment","var a:[UInt8;3]=[1,2,3]\nlet b=a\na=[4,5,6]\nio.println(b[2])\nio.println(a[2])",want="3\n6\n")
+    case("call-and-return-native-array","let v=make()\nlet w=echo(v)\nio.println(get(w,2))\nio.println(get(v,0))",defs="fn make()->[UInt64;3]{return [11,22,33]}\nfn echo(a:[UInt64;3])->[UInt64;3]{return a}\nfn get(a:[UInt64;3],i:UInt64)->UInt64{return a[i]}",want="33\n11\n")
+    case("contextual-array-call-literal","io.println(get([5,6,7],1))",defs="fn get(a:[UInt8;3],i:UInt64)->UInt8{return a[i]}",want="6\n")
+    case("signed-width-values","let a:[Int8;3]=[-128,0,127]\nio.println(a[0])\nio.println(a[1])\nio.println(a[2])",want="-128\n0\n127\n")
+    case("maximum-UInt64-values","let a:[UInt64;2]=[0,18446744073709551615]\nlet i:UInt64=1\nio.println(a[i])",want="18446744073709551615\n")
+    case("native-boolean-elements","let a:[Bool;2]=[true,false]\nio.println(a[0])\nio.println(a[1])",want="true\nfalse\n")
+    case("nominal-element-preserved","let a:[MeterId;2]=[MeterId(7),MeterId(42)]\nio.println(unwrap(a[1]))",defs="type MeterId=distinct UInt64",want="42\n")
+    case("native-struct-stride-and-hidden-return","let a:[Pair;3]=[Pair(a:1,b:2),Pair(a:3,b:4),Pair(a:5,b:65535)]\nlet v=pick(a,2)\nio.println(v.a)\nio.println(v.b)\nio.println(a[1].b)",defs="struct Pair{a:UInt64 b:UInt16}\nfn pick(v:[Pair;3],i:UInt64)->Pair{return v[i]}",want="5\n65535\n4\n",repro=True)
+    case("struct-field-string-copy","let a:[Thing;2]=[Thing(name:\"first\",n:1),Thing(name:\"second\",n:2)]\nlet i:UInt64=1\nlet b=a[i]\nio.println(b.name)\nio.println(b.n)",defs="struct Thing{name:String n:UInt64}",want="second\n2\n")
+    case("base-before-index-one-evaluation","io.println(make()[index()])",defs='fn make()->[UInt8;3]{io.println("base") return [5,6,7]}\nfn index()->UInt64{io.println("index") return 1}',want="base\nindex\n6\n")
+    case("length-evaluates-base-once","io.println(make().len)",defs='fn make()->[UInt8;2]{io.println("once") return [5,6]}',want="once\n2\n")
+    case("throwing-array-return-currently-unsupported", 'try {io.println(make().len)} catch Failure as e {io.println(unwrap(e))}',defs='type Failure=distinct UInt64\nfn make()->[UInt8;2] throws Failure {throw Failure(77)}')
+    case("length-throwing-scalar-in-base-propagates", 'try {io.println(echo([fail(),2]).len)} catch Failure as e {io.println(unwrap(e))}\nio.println("done")',defs='type Failure=distinct UInt64\nfn fail()->UInt8 throws Failure {throw Failure(77)}\nfn echo(a:[UInt8;2])->[UInt8;2]{return a}',diag="TARGET-002")
+    case("max-array-arg-and-return-copy","let a=make()\nlet b=echo(a)\nlet p=b[15]\nio.println(p.a)\nio.println(p.d)",defs="struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64}\nfn make()->[Quad;16]{return ["+",".join(f"Quad(a:{i},b:{i+1},c:{i+2},d:{i+3})" for i in range(16))+"]}\nfn echo(v:[Quad;16])->[Quad;16]{return v}",want="15\n18\n")
+    case("mixed-affine-throw-array-literal-denied","let work=allocate(1)\ntry {let a:[Int;2]=[extract(work),fail()]} catch Failure as e {io.println(unwrap(e))}",defs="type Failure=distinct Int\nfn fail()->Int throws Failure {throw Failure(7)}")
+    case("left-to-right-literal-initialization","let a:[UInt64;3]=[step(1),step(2),step(3)]\nio.println(a[2])",defs="fn step(x:UInt64)->UInt64{io.println(x) return x}",want="1\n2\n3\n3\n")
+    case("max-64-qword-aggregate", "let v=make()\nlet p=v[15]\nio.println(p.a)\nio.println(p.d)",defs="struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64}\nfn make()->[Quad;16]{return ["+",".join(f"Quad(a:{i},b:{i+1},c:{i+2},d:{i+3})" for i in range(16))+"]}",want="15\n18\n")
+    rng=random.Random(7132026)
+    for n in range(1,17):
+     vals=[rng.randrange(0,65536) for _ in range(n)];order=list(range(n));rng.shuffle(order)
+     body=f"let a:[UInt16;{n}]=["+",".join(map(str,vals))+"]\n"
+     for i in order:body+=f"io.println(read(a,{i}))\n"
+     body+="io.println(a.len)"
+     expected="".join(str(vals[i])+"\n" for i in order)+str(n)+"\n"
+     case(f"differential-all-indexes-n{n}",body,defs=f"fn read(a:[UInt16;{n}],i:UInt64)->UInt16{{return a[i]}}",want=expected)
+    for label,val in [("length-index",3),("length-plus-one",4),("max-u64-index",18446744073709551615)]:
+     case("dynamic-"+label,f'let a:[UInt64;3]=[1,2,3]\nlet i=id({val})\nio.println("before")\nio.println(a[i])\nio.println("unreachable")',defs="fn id(n:UInt64)->UInt64{return n}",want="before\n",status=70)
+    for label,body,defs in [
+     ("zero-length","let a:[UInt8;0]=[]",""),
+     ("too-many-elements","let a:[UInt8;17]=["+",".join("0" for _ in range(17))+"]",""),
+     ("too-few-initializers","let a:[UInt8;3]=[1,2]",""),
+     ("too-many-initializers","let a:[UInt8;2]=[1,2,3]",""),
+     ("missing-context","let a=[1,2]",""),
+     ("wrong-element-type","let a:[UInt8;2]=[true,2]",""),
+     ("width-overflow","let a:[UInt8;2]=[256,2]",""),
+     ("wrong-nominal-element","let a:[MeterId;1]=[InvoiceId(2)]","type MeterId=distinct UInt64\ntype InvoiceId=distinct UInt64"),
+     ("implicit-nominal-conversion","let a:[MeterId;1]=[1]","type MeterId=distinct UInt64"),
+     ("negative-index","let a:[UInt8;2]=[1,2]\nio.println(a[-1])",""),
+     ("literal-index-equal-length","let a:[UInt8;2]=[1,2]\nio.println(a[2])",""),
+     ("wrong-index-type","let a:[UInt8;2]=[1,2]\nlet i:UInt8=1\nio.println(a[i])",""),
+     ("non-array-index","let a:UInt64=1\nio.println(a[0])",""),
+     ("invalid-member","let a:[UInt8;1]=[1]\nio.println(a.count)",""),
+     ("nested-array-type","let a:[[UInt8;2];2]=[[1,2],[3,4]]",""),
+     ("direct-string-array","let a:[String;1]=[\"a\"]",""),
+     ("affine-array","let a:[Owned<UInt8>;1]=[own(1)]",""),
+     ("array-field","let a=Bad(v: 1)","struct Bad{v:[UInt8;1]}"),
+     ("array-reference","let a:[UInt8;1]=[1]\nignore(a)","fn ignore(a:&[UInt8;1]){}"),
+     ("element-mutation","var a:[UInt8;2]=[1,2]\na[0]=3",""),
+     ("too-wide-layout","let a:[Five;16]=["+",".join("Five(a:1,b:2,c:3,d:4,e:5)" for _ in range(16))+"]","struct Five{a:UInt64 b:UInt64 c:UInt64 d:UInt64 e:UInt64}"),
+     ("array-length-type-mismatch","let a:[UInt8;2]=[1,2]\nlet b:[UInt8;3]=a",""),
+     ("array-equality-not-defined","let a:[UInt8;1]=[1]\nio.println(a==a)",""),
+     ("dead-branch-invalid-index","let a:[UInt8;1]=[1]\nif false {io.println(a[1])}","")]:
+     case(label,body,defs)
+    # Independently exercise parser recursion through all newly-admitted shapes.
+    case("deep-call-parser-limit","io.println("+"id("*180+"1"+")"*180+")",defs="fn id(x:UInt64)->UInt64{return x}",diag="PAR-002")
+    case("deep-unary-parser-limit","io.println("+"!"*180+"true)",diag="PAR-002")
+    case("deep-index-parser-limit","let a:[UInt64;1]=[0]\nio.println("+ "a["*180+"0"+"]"*180+")",diag="PAR-002")
+    case("deep-array-literal-parser-limit","let a:[UInt64;1]="+ "["*180+"0"+"]"*180,diag="PAR-002")
+    # Additional target concerns: odd-width stride and nested struct/string
+    # elements, deep calls with both ordinary and hidden result registers,
+    # index expression containing an index, ignored .len base still traps.
+    case("odd-three-qword-struct-stride",
+         'let a:[Record;3]=[Record(pair:Pair(a:1,b:2),name:"one"),Record(pair:Pair(a:3,b:4),name:"two"),Record(pair:Pair(a:5,b:6),name:"three")] let indices:[UInt64;2]=[2,1] let row=a[indices[0]] io.println(row.pair.b) io.println(row.name)',
+         defs="struct Pair{a:UInt64 b:UInt64} struct Record{pair:Pair name:String}",want="6\nthree\n")
+    case("array-recursive-hidden-result",
+         "let result=recurse(8,[11,22,33]) io.println(result[1])",
+         defs="fn recurse(n:UInt64,a:[UInt64;3])->[UInt64;3]{if n==0{return a} return recurse(n-1,a)}",
+         want="22\n")
+    case("mixed-five-argument-array-return",
+         "let result=choose([1,2],42,[3,4],true,[5,6]) io.println(result[0]) io.println(result[1])",
+         defs="fn choose(a:[UInt64;2],n:UInt64,b:[UInt64;2],flag:Bool,c:[UInt64;2])->[UInt64;2]{io.println(n) if flag{return [a[0]+b[0],c[1]]} return [0,0]}",
+         want="42\n4\n6\n")
+    case("len-evaluates-trapping-base",
+         'io.println("before") io.println(make().len) io.println("after")',
+         defs="fn make()->[UInt8;2]{return [UInt8(255)+UInt8(1),2]}",want="before\n",status=70)
+    case("unused-array-argument-supported",
+         "io.println(42)", defs="fn unused(a:[UInt64;2]){}",want="42\n")
+    case("enum-array-elements-rejected","let a:[E;1]=[E.A()]",defs="enum E{A}")
+    case("nominal-bool-array-elements-rejected","let a:[Flag;1]=[Flag(true)]",defs="type Flag=distinct Bool")
+    case("nominal-string-array-elements-rejected",'let a:[Name;1]=[Name("x")]',defs="type Name=distinct String")
+    case("array-enum-payload-rejected","let a=E.A(n:1)",defs="enum E{A(n:[UInt64;1])}")
+    case("index-base-before-failing-index",
+         'io.println(make()[bad()]) io.println("later")',
+         defs='fn make()->[UInt64;2]{io.println("base") return [7,8]} fn bad()->UInt64{io.println("index") return 18446744073709551615}',
+         want="base\nindex\n",status=70)
+    # Sixteen-by-four-qword array. Exercise the actual 64-qword local copy,
+    # index snapshot, nested frame and end-of-array offset on every element.
+    quad="struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64}"
+    fields=",".join(f"Quad(a:{i},b:{i+1},c:{i+2},d:{i+3})" for i in range(16))
+    case("all-indexes-64-qword-aggregate",
+         "let a=make() var i:UInt64=0 while i<a.len{let r=a[i] io.println(r.a+r.d) i+=1}",
+         defs=quad+" fn make()->[Quad;16]{return ["+fields+"]}",
+         want="".join(f"{2*i+3}\n" for i in range(16)))
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -509,9 +619,9 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         f.program((ROOT/"examples"/name).read_text(),expected)
         STATS["aggregate_value_programs"]+=1
     aggregate_corpus(f)
-    for name in ("borrowing.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo","fixed_arrays.xeo"):
+    array_corpus(f)
+    for name in ("borrowing.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
-    f.reject("fn unused(a:[Int;2]){} fn main(){}",reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
     f.reject("fn main(){}",manifest='[security]\ndefault="deny"\n[memory.heap]\npages=1\n',reason="TARGET-002")
