@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.22.0 is an experimental native compiler with console, bounded web profiles, finite-model formal verification and offline PostgreSQL schema generation**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, exhaustive finite typed-IR postconditions and mandatory guarded preconditions, strict PostgreSQL model and DDL generation, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.23.0 is an experimental native compiler with console, bounded web profiles, finite-model formal verification, offline PostgreSQL schema and compiler-typed query generation**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, exhaustive finite typed-IR postconditions and mandatory guarded preconditions, strict PostgreSQL model, DDL and parameterized read-query artifacts, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -97,6 +97,18 @@ model Customer {
 
 `xeo check examples/postgresql_schema/billing.xeo` validates models. `xeo db generate examples/postgresql_schema/billing.xeo` produces deterministic DDL, typed metadata, and hash-bound report under its build directory. Review the DDL separately before applying to a disposable/authorized database. Schema-only source is not executable; no runtime database connection/authorization exists. Actual generated constraints have been validated against PostgreSQL 17.12.
 
+### Compile a typed read query
+
+Within a checked PostgreSQL model unit:
+
+```xeo
+query by_email(email: String) {
+    SELECT id, email, note FROM Customer WHERE email = :email
+}
+```
+
+Run `xeo db generate examples/postgresql_queries/billing.xeo`. The compiler emits static SQL with separately bound parameter slots, type and projection metadata and a mandatory read-only transaction requirement. No runtime query execution yet. The SQL artifact has been exercised via actual external libpq binding in an isolated PostgreSQL read-only transaction.
+
 ## Evidence and security
 
 - Lexing, parsing, name resolution, concrete static types and resolved typed IR.
@@ -119,6 +131,7 @@ model Customer {
 - Exhaustive postconditions: restricted pure finite Bool/Int8/UInt8 functions, exact checked arithmetic, actual domain counts and counterexamples, deterministic resource limits; no SMT or machine-code proof. See [finite postconditions](specification/finite-postconditions.md).
 - Guarded finite preconditions: actual native gate for each call, reject false before body, no vacuous theorem, complete admitted/excluded counts. See [finite preconditions](specification/finite-preconditions.md).
 - Offline PostgreSQL schema: exact nominal scalar/UUID identity, explicit nullability, primary/unique/index/FK and integer constraints, deterministic transaction-wrapped DDL and hash-bound artifacts. See [schema generation](specification/postgresql-schema.md).
+- Offline read queries: exact nominal parameter identity, compile-time SELECT, explicit projections, parameter slots and OIDs; requires read-only transaction metadata and no execution support. See [typed queries](specification/postgresql-queries.md).
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
 - Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
 
@@ -151,7 +164,7 @@ python3 validation/finite_requires_acceptance.py --compiler target/release/xeo -
 # The real PostgreSQL acceptance script requires a disposable local PostgreSQL17 fixture; see validation/milestone-0.22.md.
 ```
 
-See [the current verified milestone report](validation/milestone-0.22.md), [guarded preconditions](validation/milestone-0.21.md), [finite postconditions](validation/milestone-0.20.md), [embedded site](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.23.md), [typed schema generation](validation/milestone-0.22.md), [guarded preconditions](validation/milestone-0.21.md), [finite postconditions](validation/milestone-0.20.md), [embedded site](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 
@@ -161,4 +174,4 @@ General aggregate ownership/regions and heap storage, generic constraints and in
 
 Apache-2.0 source license. A public source repository does not imply a stable production release, published namespace registration, or trademark clearance.
 
-**Database direction (planned):** No executable SQL strings in normal code, compiler-parsed queries with separately bound PostgreSQL parameters, mandatory typed transaction scopes (including reads), rollback-only state and owned transaction leases, RLS and scoped roles, bounded pools and transactional outbox. See [database integrity design](specification/database-integrity.md). Offline model/schema generation implemented; native PostgreSQL runtime not shipped yet.
+**Database direction (planned):** No executable SQL strings in normal code, compiler-parsed queries with separately bound PostgreSQL parameters, mandatory typed transaction scopes (including reads), rollback-only state and owned transaction leases, RLS and scoped roles, bounded pools and transactional outbox. See [database integrity design](specification/database-integrity.md). Offline model/schema and restricted typed read-query generation implemented; native PostgreSQL runtime not shipped yet.

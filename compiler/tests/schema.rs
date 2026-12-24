@@ -135,3 +135,146 @@ fn schema_limits_fail_closed() {
     ))
     .is_err());
 }
+
+#[test]
+fn static_queries_preserve_type_positions_and_cardinality() {
+    let src = r#"import std.db
+       query by_identity(code: CustomerId, active: Bool) {
+          SELECT email, id, reference FROM Customer WHERE active = :active AND id = :code
+       }
+       type CustomerId = distinct UUID
+       @table("customers") model Customer {
+          @primary id: CustomerId @unique email: String
+          active: Bool reference: Optional<String> quota: UInt64
+       }
+       query list() { SELECT id, reference FROM Customer }
+       query by_quota(value: UInt64) { SELECT quota FROM Customer WHERE quota = :value }
+       query by_email(value: String) { SELECT id FROM Customer WHERE email = :value }
+    "#;
+    let schema = db::parse_schema(src).unwrap();
+    let queries = schema.queries();
+    assert_eq!(
+        queries.iter().map(|q| q.name.as_str()).collect::<Vec<_>>(),
+        ["by_email", "by_identity", "by_quota", "list"]
+    );
+    let q = &queries[1];
+    assert_eq!(
+        q.sql(),
+        r#"SELECT "email", "id", "reference" FROM "public"."customers" WHERE "active" OPERATOR(pg_catalog.=) $2 AND "id" OPERATOR(pg_catalog.=) $1"#
+    );
+    assert_eq!(q.parameters[0].ty.nominal.as_deref(), Some("CustomerId"));
+    assert_eq!(q.parameters[0].ty.scalar.postgres_oid(), 2950);
+    assert_eq!(q.parameters[1].ty.scalar.postgres_oid(), 16);
+    assert!(q.projection[2].nullable);
+    assert!(
+        q.at_most_one
+            && queries[0].at_most_one
+            && !queries[2].at_most_one
+            && !queries[3].at_most_one
+    );
+    assert_eq!(queries[2].parameters[0].ty.scalar.postgres_oid(), 1700);
+    assert!(schema.snapshot_json().contains("xeo-postgresql-schema-v2"));
+    assert!(schema
+        .snapshot_json()
+        .contains("\"requires_transaction\": true"));
+    assert!(schema
+        .snapshot_json()
+        .contains("\"execution_supported\": false"));
+    assert!(!schema.ddl().contains("SELECT"));
+    assert!(check(src).is_err());
+}
+#[test]
+fn query_rejects_unchecked_sql_and_type_errors() {
+    let base = r#"import std.db type Id=distinct UUID type OtherId=distinct UUID
+    @table("rows") model Row { @primary id:Id x:Int8 y:Int64 label:String nullable:Optional<Int8> other:Id } "#;
+    for tail in [
+        "query q(x:OtherId){SELECT id FROM Row WHERE id = :x}",
+        "query q(x:UUID){SELECT id FROM Row WHERE id = :x}",
+        "query q(x:Int16){SELECT id FROM Row WHERE x = :x}",
+        "query q(x:Int8){SELECT id FROM Row WHERE nullable = :x}",
+        "query q(x:Optional<Int8>){SELECT id FROM Row WHERE x = :x}",
+        "query q(x:Unit){SELECT id FROM Row WHERE x = :x}",
+        "query q(x:Int8){SELECT id FROM Row}",
+        "query q(x:Int8,x:Int8){SELECT id FROM Row WHERE x = :x}",
+        "query q(){SELECT id FROM Row WHERE x = :x}",
+        "query q(x:Int8){SELECT id FROM Row WHERE z = :x}",
+        "query q(){SELECT z FROM Row}",
+        "query q(){SELECT id FROM rows}",
+        "query q(){SELECT * FROM Row}",
+        "query q(){SELECT id,id FROM Row}",
+        "query q(){SELECT id AS alias FROM Row}",
+        "query q(){SELECT id FROM Row; DELETE FROM Row}",
+        "query q(){SELECT id FROM Row WHERE x = 1}",
+        "query q(){SELECT id FROM Row WHERE label = \"x\"}",
+        "query q(x:Int8){SELECT id FROM Row WHERE x = :x OR x = :x}",
+        "query q(x:Int8){SELECT id FROM Row WHERE x = :x AND x = :x}",
+        "query q(x:Int8){SELECT id FROM Row WHERE x == :x}",
+        "query q(){SELECT id FROM Row LIMIT 1}",
+        "query q(){select id FROM Row}",
+        "query Row(){SELECT id FROM Row}",
+        "query Id(){SELECT id FROM Row}",
+        "query q(){SELECT id FROM Row} query q(){SELECT id FROM Row}",
+        "query q(){SELECT id FROM Row} fn main(){}",
+        "query q(){SELECT id FROM Row JOIN Row}",
+        "query q(){SELECT public.id FROM Row}",
+        "query q(){SELECT id FROM \"rows\"}",
+    ] {
+        let src = format!("{base}{tail}");
+        assert!(db::parse_schema(&src).is_err(), "accepted {src}");
+    }
+    // Repeated parameter can match different same-typed fields; declaration order is stable.
+    let s = db::parse_schema(&format!(
+        "{base}query q(p:Id){{SELECT id FROM Row WHERE id = :p AND other = :p}}"
+    ))
+    .unwrap();
+    assert_eq!(s.queries()[0].sql().matches("$1").count(), 2);
+    assert!(s.queries()[0].at_most_one);
+    let s = db::parse_schema(&format!(
+        "{base}query q(p:Int){{SELECT y FROM Row WHERE y = :p}}"
+    ))
+    .unwrap();
+    assert_eq!(s.queries()[0].parameters[0].ty.name(), "Int64");
+}
+#[test]
+fn query_limits_and_snapshot_determinism() {
+    let base = "import std.db @table(\"rows\") model Row{@primary id:Int}";
+    let a = db::parse_schema(&format!(
+        "{base} query z(){{SELECT id FROM Row}} query a(p:Int){{SELECT id FROM Row WHERE id = :p}}"
+    ))
+    .unwrap();
+    let b=db::parse_schema(&format!("{base} query a(p:Int64){{SELECT id FROM Row WHERE id = :p}} query z(){{SELECT id FROM Row}}")).unwrap();
+    assert_eq!(a.snapshot_json(), b.snapshot_json());
+    assert_eq!(a.ddl(), db::parse_schema(base).unwrap().ddl());
+    let fields = (0..63).map(|i| format!(" f{i}:Int")).collect::<String>();
+    let wide = format!("import std.db @table(\"wide\") model Wide{{@primary id:Int {fields}}}");
+    let projection = std::iter::once("id".to_string())
+        .chain((0..63).map(|i| format!("f{i}")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sixteen_params = (0..16)
+        .map(|i| format!("p{i}:Int"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sixteen_predicates = (0..16)
+        .map(|i| format!("f{i} = :p{i}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let wide_query=db::parse_schema(&format!("{wide} query q({sixteen_params}){{SELECT {projection} FROM Wide WHERE {sixteen_predicates}}}")).unwrap();
+    assert_eq!(wide_query.queries()[0].projection.len(), 64);
+    assert_eq!(wide_query.queries()[0].parameters.len(), 16);
+    assert_eq!(wide_query.queries()[0].predicates.len(), 16);
+    assert!(db::parse_schema(&format!("{wide} query q({sixteen_params}){{SELECT {projection} FROM Wide WHERE {sixteen_predicates} AND f16 = :p0}}")).is_err());
+    assert!(db::parse_schema(&format!(
+        "{wide} query q(){{SELECT {projection},id FROM Wide}}"
+    ))
+    .is_err());
+    let many = (0..65)
+        .map(|i| format!("query q{i}(){{SELECT id FROM Row}} "))
+        .collect::<String>();
+    assert!(db::parse_schema(&format!("{base}{many}")).is_err());
+    let params = (0..17)
+        .map(|i| format!("p{i}:Int"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(db::parse_schema(&format!("{base}query q({params}){{SELECT id FROM Row}}")).is_err());
+}

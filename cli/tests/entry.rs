@@ -1539,3 +1539,61 @@ fn schema_cli_refuses_unsafe_paths_incomplete_or_tampered_artifact_sets() {
     assert_eq!(field(&r, "manifest_source_sha256"), hash(&manifest));
     assert!(r.contains("\"database_execution_authorized\": false"));
 }
+
+#[test]
+fn query_schema_cli_preserves_v1_and_rejects_invalid_queries_before_output() {
+    let d = Dir::new();
+    let src = d.0.join("queries.xeo");
+    let base = r#"import std.db type Identity=distinct UUID @table("records") model Record { @primary id:Identity name:String note:Optional<String> }"#;
+    let query = "query find(key:Identity){SELECT note, name FROM Record WHERE id = :key}";
+    let generate = || cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    let schema = d.0.join("build/queries.schema.json");
+    let ddl = d.0.join("build/queries.schema.sql");
+    let report = d.0.join("build/queries.database.json");
+    let v1 = fs::read(&schema).unwrap();
+    let sql = fs::read(&ddl).unwrap();
+    fs::write(&src, format!("{base} {query}")).unwrap();
+    assert!(cmd()
+        .arg("check")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(generate().status.success());
+    let v2 = fs::read(&schema).unwrap();
+    let evidence = fs::read_to_string(&report).unwrap();
+    assert_ne!(v1, v2);
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    assert_eq!(field(&evidence, "schema_sha256"), hash(&schema));
+    assert!(String::from_utf8_lossy(&v2).contains("xeo-postgresql-schema-v2"));
+    assert!(String::from_utf8_lossy(&v2).contains("\"read_only_transaction_required\": true"));
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v2);
+    fs::write(
+        &src,
+        format!("{base} query bad(key:UUID){{SELECT id FROM Record WHERE id = :key}}"),
+    )
+    .unwrap();
+    assert!(!generate().status.success());
+    assert!(!cmd()
+        .arg("check")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&schema).unwrap(), v2);
+    assert_eq!(fs::read_to_string(&report).unwrap(), evidence);
+    fs::write(&src, format!("{base} {query}")).unwrap();
+    for sub in ["build", "run", "verify"] {
+        assert!(!cmd().arg(sub).arg(&src).output().unwrap().status.success());
+    }
+    assert!(!d.0.join("build/queries").exists());
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v1);
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+}

@@ -1,0 +1,37 @@
+import std.db
+
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+
+@table("customers")
+model Customer {
+    @primary id: CustomerId
+    @unique email: String
+    active: Bool
+    note: Optional<String>
+}
+
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    @references(Customer.id) @index customer_id: CustomerId
+    amount_cents: UInt64
+    installments: UInt8
+}
+
+query customer_by_email(email: String) {
+    SELECT id, email, note FROM Customer WHERE email = :email
+}
+
+query invoice_by_id(id: InvoiceId) {
+    SELECT id, customer_id, amount_cents FROM Invoice WHERE id = :id
+}
+
+query customer_invoices(customer: CustomerId, amount: UInt64) {
+    SELECT id, installments, amount_cents FROM Invoice
+    WHERE amount_cents = :amount AND customer_id = :customer
+}
+
+query customer_list() {
+    SELECT id, active, note FROM Customer
+}

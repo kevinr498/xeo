@@ -14,6 +14,8 @@ use std::{
 pub const MAX_TABLES: usize = 32;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_NOMINALS: usize = 128;
+pub const MAX_QUERIES: usize = 64;
+pub const MAX_PARAMS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scalar {
     Integer(Integer),
@@ -80,6 +82,18 @@ impl Scalar {
             _ => unreachable!("validated integer width"),
         }
     }
+    pub fn postgres_oid(&self) -> u32 {
+        match self.postgres_type() {
+            "BOOLEAN" => 16,
+            "TEXT" => 25,
+            "UUID" => 2950,
+            "SMALLINT" => 21,
+            "INTEGER" => 23,
+            "BIGINT" => 20,
+            "NUMERIC" => 1700,
+            _ => unreachable!("validated scalar"),
+        }
+    }
     fn constraint(&self, column: &str) -> Option<String> {
         match self {
             Self::Integer(i) if !i.signed && i.bits == 64 => Some(format!(
@@ -133,6 +147,56 @@ pub struct Model {
 pub struct Schema {
     nominals: BTreeMap<String, Scalar>,
     models: Vec<Model>,
+    queries: Vec<Query>,
+}
+#[derive(Debug, Clone)]
+pub struct QueryParameter {
+    pub name: String,
+    pub ty: LogicalType,
+}
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub name: String,
+    pub model: String,
+    pub table: String,
+    pub parameters: Vec<QueryParameter>,
+    pub projection: Vec<Field>,
+    pub predicates: Vec<(String, usize)>,
+    pub at_most_one: bool,
+}
+impl Query {
+    pub fn sql(&self) -> String {
+        let mut sql = format!(
+            "SELECT {} FROM {}",
+            self.projection
+                .iter()
+                .map(|f| quote(&f.name))
+                .collect::<Vec<_>>()
+                .join(", "),
+            qtable(&self.table)
+        );
+        if !self.predicates.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(
+                &self
+                    .predicates
+                    .iter()
+                    .map(|(f, p)| format!("{} OPERATOR(pg_catalog.=) ${}", quote(f), p))
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+            );
+        }
+        sql
+    }
+}
+#[derive(Debug)]
+struct RawQuery {
+    name: String,
+    params: Vec<(String, String)>,
+    projection: Vec<String>,
+    model: String,
+    predicates: Vec<(String, String)>,
+    span: Span,
 }
 #[derive(Debug)]
 struct RawField {
@@ -273,6 +337,7 @@ impl Parser {
         self.eat(&T::Semi);
         let mut models = Vec::new();
         let mut nominals = Vec::new();
+        let mut queries = Vec::new();
         while self.current().kind != T::Eof {
             if self.eat(&T::Type) {
                 let (name, span) = self.ident()?;
@@ -332,11 +397,80 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
+            } else if matches!(&self.current().kind, T::Ident(n) if n == "query") {
+                queries.push(self.query()?);
+                if queries.len() > MAX_QUERIES {
+                    return Err(err(
+                        "DB-007",
+                        "schema exceeds 64 queries",
+                        self.current().span.clone(),
+                    ));
+                }
+                self.eat(&T::Semi);
             } else {
-                return Err(err("DB-002","schema-only source supports only distinct scalar type declarations and @table model declarations; no executable code or other imports",self.current().span.clone()));
+                return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query declarations; no executable code or other imports",self.current().span.clone()));
             }
         }
-        resolve(nominals, models)
+        resolve(nominals, models, queries)
+    }
+    fn query(&mut self) -> Result<RawQuery> {
+        let span = self.keyword("query")?;
+        let (name, _) = self.ident()?;
+        self.expect(&T::LParen, "'('")?;
+        let mut params = Vec::new();
+        if !self.eat(&T::RParen) {
+            loop {
+                let (name, _) = self.ident()?;
+                self.expect(&T::Colon, "':'")?;
+                let (ty, _) = self.ident()?;
+                params.push((name, ty));
+                if params.len() > MAX_PARAMS {
+                    return Err(err("DB-007", "query exceeds 16 parameters", span));
+                }
+                if self.eat(&T::RParen) {
+                    break;
+                }
+                self.expect(&T::Comma, "','")?;
+            }
+        }
+        self.expect(&T::LBrace, "'{'")?;
+        self.keyword("SELECT")?;
+        let mut projection = vec![self.ident()?.0];
+        while self.eat(&T::Comma) {
+            projection.push(self.ident()?.0);
+            if projection.len() > MAX_FIELDS {
+                return Err(err("DB-007", "query exceeds 64 projected fields", span));
+            }
+        }
+        self.keyword("FROM")?;
+        let (model, _) = self.ident()?;
+        let mut predicates = Vec::new();
+        if matches!(&self.current().kind, T::Ident(n) if n == "WHERE") {
+            self.keyword("WHERE")?;
+            loop {
+                let field = self.ident()?.0;
+                self.expect(&T::Eq, "'='")?;
+                self.expect(&T::Colon, "':'")?;
+                let param = self.ident()?.0;
+                predicates.push((field, param));
+                if predicates.len() > MAX_PARAMS {
+                    return Err(err("DB-007", "query exceeds 16 equality predicates", span));
+                }
+                if !matches!(&self.current().kind, T::Ident(n) if n == "AND") {
+                    break;
+                }
+                self.keyword("AND")?;
+            }
+        }
+        self.expect(&T::RBrace, "'}'")?;
+        Ok(RawQuery {
+            name,
+            params,
+            projection,
+            model,
+            predicates,
+            span,
+        })
     }
     fn field(&mut self) -> Result<RawField> {
         let span = self.current().span.clone();
@@ -391,7 +525,11 @@ impl Parser {
         })
     }
 }
-fn resolve(nominal_decls: Vec<RawNominal>, raw: Vec<RawModel>) -> Result<Schema> {
+fn resolve(
+    nominal_decls: Vec<RawNominal>,
+    raw: Vec<RawModel>,
+    raw_queries: Vec<RawQuery>,
+) -> Result<Schema> {
     let mut nominals = BTreeMap::new();
     let mut names = BTreeSet::new();
     let mut tables = BTreeSet::new();
@@ -561,7 +699,101 @@ fn resolve(nominal_decls: Vec<RawNominal>, raw: Vec<RawModel>) -> Result<Schema>
         }
     }
     models.sort_by(|a, b| a.table.cmp(&b.table));
-    Ok(Schema { nominals, models })
+    let mut queries = Vec::new();
+    for raw in raw_queries {
+        let fail = |message: String| err("DB-007", message, raw.span.clone());
+        if !logical_name(&raw.name) || !names.insert(raw.name.clone()) {
+            return Err(fail(format!(
+                "invalid or duplicate query name '{}'",
+                raw.name
+            )));
+        }
+        let model = models
+            .iter()
+            .find(|m| m.name == raw.model)
+            .ok_or_else(|| fail(format!("unknown query model '{}'", raw.model)))?;
+        let mut parameters = Vec::new();
+        let mut param_names = BTreeSet::new();
+        for (name, ty) in &raw.params {
+            if !logical_name(name) || !param_names.insert(name.clone()) {
+                return Err(fail(format!(
+                    "invalid or duplicate query parameter '{name}'"
+                )));
+            }
+            let ty = if let Some(scalar) = Scalar::from_name(ty) {
+                LogicalType {
+                    nominal: None,
+                    scalar,
+                }
+            } else if let Some(scalar) = nominals.get(ty) {
+                LogicalType {
+                    nominal: Some(ty.clone()),
+                    scalar: scalar.clone(),
+                }
+            } else {
+                return Err(fail(format!(
+                    "unknown or unsupported nonnullable query parameter type '{ty}'"
+                )));
+            };
+            parameters.push(QueryParameter {
+                name: name.clone(),
+                ty,
+            });
+        }
+        let field = |name: &str| {
+            model
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .ok_or_else(|| fail(format!("unknown query field '{}.{name}'", model.name)))
+        };
+        let mut projected = BTreeSet::new();
+        let mut projection = Vec::new();
+        for name in &raw.projection {
+            if !projected.insert(name) {
+                return Err(fail(format!("duplicate projected field '{name}'")));
+            }
+            projection.push(field(name)?.clone());
+        }
+        let mut predicates = Vec::new();
+        let mut filtered = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut at_most_one = false;
+        for (name, param) in &raw.predicates {
+            if !filtered.insert(name) {
+                return Err(fail(format!("duplicate predicate field '{name}'")));
+            }
+            let f = field(name)?;
+            let p = parameters
+                .iter()
+                .position(|p| p.name == *param)
+                .ok_or_else(|| fail(format!("unknown query parameter '{param}'")))?;
+            if f.nullable || f.ty != parameters[p].ty {
+                return Err(fail(format!("query predicate requires exact nonnullable logical type: '{}.{}' vs parameter '{}'",model.name,name,param)));
+            }
+            at_most_one |= f.primary || f.unique;
+            used.insert(p);
+            predicates.push((name.clone(), p + 1));
+        }
+        if used.len() != parameters.len() {
+            return Err(fail("every declared query parameter must be used".into()));
+        }
+        queries.push(Query {
+            name: raw.name,
+            model: model.name.clone(),
+            table: model.table.clone(),
+            parameters,
+            projection,
+            predicates,
+            at_most_one,
+        });
+    }
+    queries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Schema {
+        nominals,
+        models,
+        queries,
+    })
 }
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -578,6 +810,9 @@ impl Schema {
     }
     pub fn nominals(&self) -> &BTreeMap<String, Scalar> {
         &self.nominals
+    }
+    pub fn queries(&self) -> &[Query] {
+        &self.queries
     }
     pub fn ddl(&self) -> String {
         let mut sql = String::from(
@@ -683,7 +918,26 @@ impl Schema {
             ));
         }
         json.push_str(&model_rows.join(",\n"));
-        json.push_str("\n  ]\n}\n");
+        json.push_str("\n  ]");
+        if !self.queries.is_empty() {
+            json = json.replacen("xeo-postgresql-schema-v1", "xeo-postgresql-schema-v2", 1);
+            json.push_str(",\n  \"queries\": [\n");
+            let rows = self.queries.iter().map(|q| {
+                let ty_json = |ty: &LogicalType| {
+                    let nominal = ty.nominal.as_ref().map(|n|format!("\"{n}\"")).unwrap_or("null".into());
+                    let bounds = if let Scalar::Integer(i) = ty.scalar {format!("{{\"min\": \"{}\", \"max\": \"{}\", \"integral\": true}}",i.min(),i.max())} else {"null".into()};
+                    format!("\"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"postgres_oid\": {}, \"integer_bounds\": {bounds}",ty.name(),ty.scalar.logical_name(),ty.scalar.postgres_type(),ty.scalar.postgres_oid())
+                };
+                let params = q.parameters.iter().enumerate().map(|(i,p)|format!("{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": false}}",p.name,i+1,ty_json(&p.ty))).collect::<Vec<_>>().join(", ");
+                let projection = q.projection.iter().enumerate().map(|(i,f)|format!("{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": {}}}",f.name,i+1,ty_json(&f.ty),f.nullable)).collect::<Vec<_>>().join(", ");
+                let predicates = q.predicates.iter().map(|(f,p)|format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}")).collect::<Vec<_>>().join(", ");
+                let sql = q.sql().replace('\\', "\\\\").replace('"', "\\\"");
+                format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"projection\": [{projection}], \"predicates\": [{predicates}], \"cardinality\": \"{}\", \"requires_transaction\": true, \"read_only_transaction_required\": true, \"required_capability\": \"Read\", \"execution_supported\": false}}",q.name,q.model,q.table,if q.at_most_one {"at_most_one"} else {"many"})
+            }).collect::<Vec<_>>();
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n  ]");
+        }
+        json.push_str("\n}\n");
         json
     }
 }

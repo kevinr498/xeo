@@ -658,7 +658,8 @@ fn generate_schema_artifacts(
         let ddl = fs::read_to_string(&paths[0]).map_err(|e| e.to_string())?;
         let snapshot = fs::read_to_string(&paths[1]).map_err(|e| e.to_string())?;
         if !ddl.starts_with("-- Xeo generated PostgreSQL schema v1;")
-            || !snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v1\"")
+            || !(snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v1\"")
+                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v2\""))
             || !matching_schema_report(&old, &ddl_hash, &schema_hash)
         {
             return Err("error[DB-006]: existing outputs are not a matching generated schema artifact set; refusing overwrite".into());
