@@ -412,6 +412,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         ));
     }
     let mut heap_used = false;
+    let mut heap_access = false;
 
     let mut nominals = Nominals::new();
     for d in &p.distinct {
@@ -743,6 +744,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             heap_slots: Vec::new(),
             heap_capability,
             heap_used: false,
+            heap_access: false,
             loans: Vec::new(),
             slots: 0,
             ret: sig.ret.clone(),
@@ -849,7 +851,15 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         if native_slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
             return Err(Diagnostic::new("TYPE-007","function frame exceeds 4096 qwords including aggregate temporaries and hidden return pointer",f.span.clone()));
         }
+        if checker.heap_access && (f.name.contains("::<") || !f.type_params.is_empty()) {
+            return Err(Diagnostic::new(
+                "HEAP-001",
+                "heap.peek/replace currently require concrete nongeneric functions",
+                f.span.clone(),
+            ));
+        }
         heap_used |= checker.heap_used;
+        heap_access |= checker.heap_access;
         functions.push(ir::Function {
             name: f.name.clone(),
             args: sig.args.clone(),
@@ -866,12 +876,21 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
     // Every emitted function is linked, including unused functions with owning
     // parameter cleanup. Do not emit a release call without the actual checked
     // allocation site that selects the bounded heap startup/runtime.
-    if heap_transfer && !heap_used {
-        return Err(Diagnostic::new("HEAP-001","HeapBox function transfer requires a checked heap.box allocation expression in this source unit",0..0));
+    if (heap_transfer || heap_access) && !heap_used {
+        return Err(Diagnostic::new(
+            "HEAP-001",
+            if heap_access {
+                "HeapBox access requires a checked heap.box allocation expression in this source unit"
+            } else {
+                "HeapBox function transfer requires a checked heap.box allocation expression in this source unit"
+            },
+            0..0,
+        ));
     }
     Ok(ir::Program {
         stdout: p.stdout,
         heap_transfer,
+        heap_access,
         heap_pages: if heap_used { approved_pages } else { None },
         gc_pages: None,
         gc_layout: None,
@@ -895,6 +914,7 @@ struct Checker<'a> {
     heap_slots: Vec<usize>,
     heap_capability: bool,
     heap_used: bool,
+    heap_access: bool,
     loans: Vec<crate::loans::Loan>,
     slots: usize,
     ret: Type,
@@ -1338,6 +1358,17 @@ impl Checker<'_> {
                 (I::Expr(v), false)
             }
             S::Return(value) => {
+                // Unit-returning ordinary calls are generally allowed as a
+                // return expression. Keep this mutation a standalone action.
+                if value.as_ref().is_some_and(
+                    |v| matches!(&v.kind,ast::ExprKind::Call(name,_) if name=="heap.replace"),
+                ) {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.replace is a standalone Unit statement, not a return expression",
+                        s.span.clone(),
+                    ));
+                }
                 if self.in_finally > 0 {
                     return Err(Diagnostic::new(
                         "EXC-005",
@@ -1815,6 +1846,23 @@ impl Checker<'_> {
                     if !heap_payload(&value.ty){return Err(Diagnostic::new("HEAP-001","heap.box requires initialized copy-safe payload up to 64 qwords",expr.span.clone()));}
                     self.heap_used=true;
                     (Type::HeapBox(Box::new(value.ty.clone())),I::HeapAllocate(Box::new(value)))
+                }else if name=="heap.peek"||name=="heap.replace"{
+                    if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap access requires approved import std.heap",expr.span.clone()));}
+                    if self.exception_mode{return Err(Diagnostic::new("HEAP-001","heap.peek/replace cannot mix with recoverable exception-enabled source",expr.span.clone()));}
+                    let replace=name=="heap.replace";
+                    if args.len()!=if replace{2}else{1}{return Err(Diagnostic::new("HEAP-001","heap.peek requires one bare owner; heap.replace requires bare mutable owner and exact payload",expr.span.clone()));}
+                    let A::Name(root)=&args[0].kind else{return Err(Diagnostic::new("HEAP-001","heap access requires bare lexical HeapBox owner, not a temporary/reference",args[0].span.clone()));};
+                    let local=self.lookup(root,&args[0].span)?;
+                    let Type::HeapBox(inner)=&local.ty else{return Err(Diagnostic::new("HEAP-001","heap access requires an exact HeapBox owner",args[0].span.clone()));};
+                    if self.moved.contains(&local.slot){return Err(Diagnostic::new("MOVE-002","heap access cannot use moved owner",args[0].span.clone()));}
+                    if replace && !local.mutable{return Err(Diagnostic::new("HEAP-001","heap.replace requires mutable var owner",args[0].span.clone()));}
+                    self.heap_access=true;
+                    if replace {
+                        let value=self.expr_expected(&args[1],Some(inner))?;
+                        self.same(inner,&value.ty,&args[1].span)?;
+                        if self.moved.contains(&local.slot){return Err(Diagnostic::new("MOVE-002","heap.replace RHS consumed its target owner",args[1].span.clone()));}
+                        (Type::Unit,I::HeapReplace{slot:local.slot,value:Box::new(value)})
+                    }else{(inner.as_ref().clone(),I::HeapPeek(local.slot))}
                 }else if name=="heap.unbox"{
                     if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap.unbox requires approved import std.heap",expr.span.clone()));}
                     let value=self.expr(self.one_arg(name,args,&expr.span)?)?;

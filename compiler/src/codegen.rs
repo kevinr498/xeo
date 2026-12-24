@@ -103,6 +103,9 @@ pub fn generate(program: &ir::Program) -> String {
     if let Some(pages) = program.heap_pages {
         writeln!(g.out, ".set .Lheap_block_count, {}", usize::from(pages) * 4).unwrap();
         g.out.push_str(HEAP_RUNTIME);
+        if program.heap_access {
+            g.out.push_str(include_str!("heap_access_runtime.S"));
+        }
     }
     if let Some(pages) = program.gc_pages {
         writeln!(g.out, ".set .Lgc_count, {}", usize::from(pages) * 64).unwrap();
@@ -908,6 +911,46 @@ impl Generator {
                         Self::frame_mem(temp, words, 0)
                     ));
                 }
+            }
+            E::HeapPeek(slot) => {
+                let words = e.ty.words();
+                let temp = self.scratch(words);
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("lea rsi, {}", Self::frame_mem(temp, words, 0)));
+                self.emit(&format!("mov edx, {words}"));
+                self.call(".Lheap_peek");
+                if e.ty.aggregate() {
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, words, 0)));
+                } else {
+                    self.emit(&format!(
+                        "mov rax, QWORD PTR {}",
+                        Self::frame_mem(temp, words, 0)
+                    ));
+                }
+            }
+            E::HeapReplace { slot, value } => {
+                // RHS runs once, before loading target. Aggregate results are
+                // already initialized frame values; scalar gets a private word.
+                self.expr(value);
+                if !value.ty.aggregate() {
+                    let temp = self.scratch(1);
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, rax",
+                        Self::frame_mem(temp, 1, 0)
+                    ));
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, 1, 0)));
+                }
+                self.emit("mov rsi, rax");
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("mov edx, {}", value.ty.words()));
+                self.call(".Lheap_replace");
+                self.emit("xor eax, eax");
             }
             E::ArenaAllocate(value) => {
                 self.arena_used = true;

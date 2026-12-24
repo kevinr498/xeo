@@ -1490,3 +1490,123 @@ fn real_kernel_heap_transfer_callee_ownership_result_and_filter(){
     assert_eq!(bad.status.code(),Some(97));assert!(bad.stdout.is_empty());
     assert_eq!(run_asm(&denied).status.signal(),Some(31));
 }
+
+fn heap_access_kernel_fixture()->String{
+    heap_fixture("import std.heap import std.io fn main(){var h=heap.box(UInt64(42)) heap.replace(h,43) io.println(heap.peek(h))}",1)
+}
+const HEAP_ACCESS_SETUP:&str=r#"  sub sp,sp,#16
+  mov x9,#7
+  str x9,[sp]
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x19,x0
+  adrp x20,.Lheap_base
+  add x20,x20,:lo12:.Lheap_base
+  ldr x20,[x20]"#;
+const HEAP_ACCESS_BAD:&[&str]=&[
+    "mov x0,#0\n  mov x1,sp\n  mov x2,#1",
+    "mov x0,#128\n  mov x1,sp\n  mov x2,#1",
+    "mov x0,#133\n  mov x1,sp\n  mov x2,#1",
+    "mov x0,#257\n  mov x1,sp\n  mov x2,#1",
+    "mov x0,x19\n  mov x1,xzr\n  mov x2,#1",
+    "mov x0,x19\n  mov x1,sp\n  mov x2,xzr",
+    "mov x0,x19\n  mov x1,sp\n  mov x2,#65",
+    "mov x0,x19\n  mov x1,sp\n  mov x2,#2",
+    "str xzr,[x20,#8]\n  mov x0,x19\n  mov x1,sp\n  mov x2,#1",
+    "mov x9,#65\n  str x9,[x20,#8]\n  mov x0,x19\n  mov x1,sp\n  mov x2,#1",
+    "str xzr,[x20]\n  mov x0,x19\n  mov x1,sp\n  mov x2,#1",
+    "mov x0,x19\n  add x1,sp,#1\n  mov x2,#1",
+    "mov x0,x19\n  mov x1,#-8\n  mov x2,#1",
+    "mov x0,x19\n  add x1,x20,#16\n  mov x2,#1",
+];
+fn heap_access_probes()->Vec<(String,i32)>{
+    let raw=heap_access_kernel_fixture();
+    let mut out=vec![];
+    for helper in [".Lheap_peek",".Lheap_replace"]{
+        for bad in HEAP_ACCESS_BAD{
+            out.push((heap_inject(&raw,&format!("{HEAP_ACCESS_SETUP}\n  {bad}\n  bl {helper}\n  brk #0")),97));
+        }
+        let stale=format!("{HEAP_ACCESS_SETUP}\n  mov x0,x19\n  bl .Lheap_release\n  mov x0,sp\n  mov x1,#1\n  bl .Lheap_allocate\n  mov x0,x19\n  mov x1,sp\n  mov x2,#1\n  bl {helper}\n  brk #0");
+        out.push((heap_inject(&raw,&stale),97));
+    }
+    // Deliberately fill the 63 unused qwords, then exercise the real
+    // replacement and peek helpers and check the complete header and padding.
+    let pad=format!("{HEAP_ACCESS_SETUP}\n{}",r#"
+  add x21,x20,#24
+  mov x22,#63
+  mov x9,#-1
+.Lprobe_access_dirty:
+  str x9,[x21],#8
+  subs x22,x22,#1
+  b.ne .Lprobe_access_dirty
+  mov x9,#99
+  str x9,[sp]
+  mov x0,x19
+  mov x1,sp
+  mov x2,#1
+  bl .Lheap_replace
+  ldp x9,x10,[x20]
+  cmp x9,#1
+  b.ne .Lheap_invalid
+  cmp x10,#1
+  b.ne .Lheap_invalid
+  ldr x9,[x20,#16]
+  cmp x9,#99
+  b.ne .Lheap_invalid
+  add x21,x20,#24
+  mov x22,#63
+.Lprobe_access_clean:
+  ldr x9,[x21],#8
+  cbnz x9,.Lheap_invalid
+  subs x22,x22,#1
+  b.ne .Lprobe_access_clean
+  mov x0,x19
+  add x1,sp,#8
+  mov x2,#1
+  bl .Lheap_peek
+  ldr x9,[sp,#8]
+  cmp x9,#99
+  b.ne .Lheap_invalid
+  ldp x9,x10,[x20]
+  cmp x9,#1
+  b.ne .Lheap_invalid
+  cmp x10,#1
+  b.ne .Lheap_invalid
+  ldr x9,[x20,#16]
+  cmp x9,#99
+  b.ne .Lheap_invalid
+  mov x0,x19
+  bl .Lheap_release
+  add sp,sp,#16
+"#);
+    out.push((heap_inject(&raw,&pad),0));
+    for tag in [".Lheap_peek:\n",".Lheap_replace:\n"]{
+        assert_eq!(raw.matches(tag).count(),1);
+        out.push((raw.replace(tag,&format!("{tag}  mov x8,#222\n  svc #0\n  brk #0\n")),-31));
+    }
+    out
+}
+#[test]
+fn heap_access_kernel_probe_preflight(){
+    let raw=heap_access_kernel_fixture();
+    for marker in [".Lheap_peek:\n",".Lheap_replace:\n",".Lheap_access_validate:\n","  bl .Lheap_peek\n","  bl .Lheap_replace\n"] {
+        assert_eq!(raw.matches(marker).count(),1);
+    }
+    let probes=heap_access_probes();
+    assert_eq!(probes.len(),33);
+    assert!(probes.iter().all(|(asm,_)|asm!=&raw));
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_heap_access_exact_copies_header_padding_and_filter(){
+    let raw=run_asm(&heap_access_kernel_fixture());
+    assert_eq!(raw.status.code(),Some(0));assert_eq!(raw.stdout,b"43\n");
+    for (i,(asm,expected)) in heap_access_probes().iter().enumerate(){
+        let r=run_asm(asm);
+        if *expected<0{assert_eq!(r.status.signal(),Some(-expected),"probe{i}");}
+        else{assert_eq!(r.status.code(),Some(*expected),"probe{i}");}
+        if *expected==0{assert_eq!(r.stdout,b"43\n","probe{i}");}
+        else{assert!(r.stdout.is_empty(),"probe{i}");}
+    }
+}

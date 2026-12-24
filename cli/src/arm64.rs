@@ -535,6 +535,15 @@ pub(crate) fn heap_transfer_security(report:String)->String{
 pub(crate) fn heap_transfer_verification(report:String)->String{
     report.replace("deterministic normal scope cleanup\"]","deterministic normal scope cleanup\", \"exact owning signature and argument type, affine caller move and callee owner slot registration\", \"preserve moved result across reverse ordinary cleanup\"]")
 }
+pub(crate) fn heap_access_security(report:String)->String{
+    report.replace("console-owned-heap-transfer-v1","console-owned-heap-access-v1")
+      .replace("console-owned-heap-v1","console-owned-heap-access-v1")
+      .replace("  \"outbound\":","  \"heap_copy_peek_whole_replace\": true,\n  \"outbound\":")
+      .replace("Experimental bounded owned heap","Experimental bounded copy-peek and whole-payload replace owned heap")
+}
+pub(crate) fn heap_access_verification(report:String)->String{
+    report.replace("deterministic normal scope cleanup\"","deterministic normal scope cleanup\", \"exact typed nonconsuming copied payload and live target check before/after RHS\", \"full payload clearing before exact in-place replacement, same generation and occupancy\"")
+}
 // The exceptional heap profile has identical syscall and mapping authority;
 // distinguish its actual cleanup checks without changing ordinary heap evidence.
 pub(crate) fn exceptional_heap_security(report:String,finally:bool)->String{

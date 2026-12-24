@@ -157,6 +157,7 @@ pub fn check(
         stdout: false,
         heap_pages: None,
         heap_transfer: false,
+        heap_access: false,
         gc_pages: None,
         gc_layout: None,
         listener: Some(ir::Listener {

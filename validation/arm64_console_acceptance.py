@@ -28,6 +28,7 @@ ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
 VERSION_DELTA=[]
+STATS.update(dict(heap_access_x86_oracles=0,heap_access_values=0,heap_access_fatal=0,heap_access_source_rejections=0,heap_access_live_occupancy=0,heap_access_elf_regions_verified=0))
 STATS.update(dict(heap_transfer_x86_oracles=0,heap_transfer_values=0,heap_transfer_fatal=0,heap_transfer_source_rejections=0,heap_transfer_live_occupancy=0,heap_transfer_elf_regions_verified=0))
 STATS.update(dict(typed_gc_elf_regions_verified=0,typed_gc_value_programs=0,typed_gc_fatal_programs=0,typed_gc_source_rejections=0,typed_gc_x86_oracles=0,typed_gc_live_occupancy=0,prior_arm_gc_exact_artifacts=0,gc_elf_regions_verified=0,gc_value_programs=0,gc_fatal_programs=0,gc_source_rejections=0,gc_x86_program_oracles=0,gc_live_occupancy=0,prior_arm_local_loan_exact_artifacts=0,local_loan_values=0,local_loan_rejections=0,local_loan_x86_oracles=0,prior_arm_version_only_metadata=0,prior_arm_heap_exception_exact_artifacts=0,heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
@@ -47,7 +48,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False,heap_transfer=False):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False,heap_transfer=False,heap_access=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -101,7 +102,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
                 assert (kind,flags,align)==(8,3,65536)
                 writable.append((va,size))
         assert writable==[arena_region]
-        STATS["heap_transfer_elf_regions_verified" if heap_transfer else "typed_gc_elf_regions_verified" if typed_gc else "gc_elf_regions_verified" if gc else "heap_elf_regions_verified" if heap else "arena_elf_regions_verified"]+=1
+        STATS["heap_access_elf_regions_verified" if heap_access else "heap_transfer_elf_regions_verified" if heap_transfer else "typed_gc_elf_regions_verified" if typed_gc else "gc_elf_regions_verified" if gc else "heap_elf_regions_verified" if heap else "arena_elf_regions_verified"]+=1
     digest=sha(b)
     reports={}
     for suffix in ("security","verification","sbom","provenance"):
@@ -110,7 +111,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-typed-managed-graph-v1" if typed_gc else "console-managed-graph-v1" if gc else "console-local-loans-finally-v1" if loans and finalizers else "console-local-loans-exceptions-v1" if loans and exceptions else "console-local-loans-v1" if loans else "console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-transfer-v1" if heap_transfer else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-typed-managed-graph-v1" if typed_gc else "console-managed-graph-v1" if gc else "console-local-loans-finally-v1" if loans and finalizers else "console-local-loans-exceptions-v1" if loans and exceptions else "console-local-loans-v1" if loans else "console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-access-v1" if heap_access else "console-owned-heap-transfer-v1" if heap_transfer else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
@@ -197,6 +198,11 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         assert "bounded root tracing, fixed point and zero-on-sweep" in reports["verification"]["runtime_checks"]
     else:
         assert "gc_pages_effective" not in r
+    assert (r.get("heap_copy_peek_whole_replace") is True)==heap_access
+    if heap_access:
+        assert sum(seg.count(b"memory.heap.access=copy-peek-whole-replace-v1\n") for seg in immutable)==1
+        assert "exact typed nonconsuming copied payload and live target check before/after RHS" in reports["verification"]["runtime_checks"]
+        assert "full payload clearing before exact in-place replacement, same generation and occupancy" in reports["verification"]["runtime_checks"]
     assert (r.get("heap_affine_function_transfer") is True)==heap_transfer
     if heap_transfer:
         assert sum(seg.count(b"memory.heap.ownership=affine-by-value-functions-v1\n") for seg in immutable)==1
@@ -265,7 +271,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False,heap_transfer=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False,heap_transfer=False,heap_access=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -274,7 +280,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap,loans,gc,typed_gc,heap_transfer)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap,loans,gc,typed_gc,heap_transfer,heap_access)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -2452,6 +2458,116 @@ def heap_transfer_corpus(f):
             finally:
                 child.kill();child.communicate()
 
+def heap_access_corpus(f):
+    oracle=getattr(f,"http_x86_oracle",None)
+    def case(name,body,defs='',want='',status=0,negative=False,pages=1,imports='import std.io\nimport std.heap\n',transfer=False,diag=None):
+        src=imports+defs+'\nfn main(){\n'+body+'\n}\n'
+        mf=heap_manifest(pages) if pages is not None else '[security]\ndefault="deny"\n[console]\nstdout=true\n'
+        if negative:
+            f.reject(src,manifest=mf,reason=diag)
+            STATS["heap_access_source_rejections"]+=1
+            return
+        exe=f.program(src,want.encode(),status,manifest=mf,heap=pages,heap_transfer=transfer,heap_access=True)
+        source=exe.parent.parent.parent/"main.xeo"
+        ok([f.xeo,"check","--target","linux-aarch64",source])
+        if oracle:
+            out=source.parent/"baseline";ok([oracle,"build",source,"-o",out])
+            r=proc([out]);assert (r.returncode,r.stdout)==(status,want.encode()),name
+            STATS["heap_access_x86_oracles"]+=1
+        STATS["heap_access_fatal" if status else "heap_access_values"]+=1
+    for tp,lo,hi in [('Int8',-128,127),('Int16',-32768,32767),('Int32',-2147483648,2147483647),('Int',-9223372036854775808,9223372036854775807),('UInt8',0,255),('UInt16',0,65535),('UInt32',0,4294967295),('UInt64',0,18446744073709551615)]:
+     case('boundary-'+tp,f'var h=heap.box({tp}({lo})) let before=heap.peek(h) heap.replace(h,{tp}({hi})) io.println(before) io.println(heap.peek(h)) io.println(heap.unbox(h))',want=f'{lo}\n{hi}\n{hi}\n')
+    case('Bool-copy','var h=heap.box(false) let before=heap.peek(h) heap.replace(h,true) io.println(before) io.println(heap.peek(h)) io.println(heap.unbox(h))',want='false\ntrue\ntrue\n')
+    case('nominal-copy','var h=heap.box(Key(42)) let before=heap.peek(h) heap.replace(h,Key(68)) io.println(unwrap(before)) io.println(unwrap(heap.peek(h))) io.println(unwrap(heap.unbox(h)))','type Key=distinct UInt64',want='42\n68\n68\n')
+    case('immutable-parameter-peek','let a=heap.box(UInt64(24)) io.println(read(a))','fn read(b:HeapBox<UInt64>)->UInt64{return heap.peek(b)}',want='24\n',transfer=True)
+    case('moved-parameter-mutable-local','let a=heap.box(UInt64(11)) let b=change(a) io.println(heap.peek(b)) io.println(heap.unbox(b))','fn change(p:HeapBox<UInt64>)->HeapBox<UInt64>{var b=p heap.replace(b,heap.peek(b)+UInt64(5)) return b}',want='16\n16\n',transfer=True)
+    case('snapshot-and-full-fixed-width-array','var a=heap.box(make(UInt64(1))) let saved=heap.peek(a) heap.replace(a,make(UInt64(9))) let after=heap.peek(a) let final=heap.unbox(a) io.println(saved[UInt64(15)].d) io.println(after[UInt64(15)].d) io.println(final[UInt64(0)].a)','struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64} fn make(n:UInt64)->[Quad;16]{return ['+','.join(f'Quad(a:n+UInt64({i}),b:n+UInt64({i+1}),c:n+UInt64({i+2}),d:n+UInt64({i+3}))' for i in range(16))+']}',want='19\n27\n9\n')
+    case('array-contextual-replace','let initial:[UInt64;3]=[1,2,3] var h=heap.box(initial) let saved=heap.peek(h) heap.replace(h,[4,5,6]) io.println(saved[UInt64(2)]) io.println(heap.peek(h)[UInt64(2)]) io.println(heap.unbox(h)[UInt64(0)])',want='3\n6\n4\n')
+    case('self-peek-rhs','var h=heap.box(UInt64(10)) heap.replace(h,heap.peek(h)+heap.peek(h)+UInt64(1)) io.println(heap.peek(h))',want='21\n')
+    case('rhs-consumes-other-owner','var a=heap.box(UInt64(10)) let b=heap.box(UInt64(20)) heap.replace(a,heap.peek(a)+heap.unbox(b)) io.println(heap.peek(a))',want='30\n')
+    case('rhs-evaluated-exactly-once','var a=heap.box(UInt64(4)) heap.replace(a,next(heap.peek(a))) io.println(heap.peek(a))','fn next(v:UInt64)->UInt64{io.println("rhs") return v+1}',want='rhs\n5\n')
+    case('full-capacity-1000-replacements','var a=heap.box(UInt64(1)) var b=heap.box(UInt64(2)) var c=heap.box(UInt64(3)) var d=heap.box(UInt64(4)) var n:UInt64=0 while n<1000{heap.replace(a,heap.peek(a)+UInt64(1)) heap.replace(b,heap.peek(b)+UInt64(2)) heap.replace(c,heap.peek(c)+UInt64(3)) heap.replace(d,heap.peek(d)+UInt64(4)) n+=1} io.println(heap.peek(a)) io.println(heap.peek(b)) io.println(heap.peek(c)) io.println(heap.peek(d))',want='1001\n2002\n3003\n4004\n')
+    case('secondary-heap-copy-survives-owner-drop','var h=heap.box(UInt64(77)) let copy=heap.peek(h) let consumed=heap.unbox(h) let fresh=heap.box(UInt64(9)) io.println(copy) io.println(consumed) io.println(heap.unbox(fresh))',want='77\n77\n9\n')
+    case('peek-leaves-owner-live-exact-capacity','let a=heap.box(UInt64(1)) let b=heap.box(UInt64(2)) let c=heap.box(UInt64(3)) let d=heap.box(UInt64(4)) io.println(heap.peek(a)) let extra=heap.box(UInt64(5))',want='1\n',status=98)
+    for seed in range(8):
+     rng=random.Random(7700+seed); vals=[10,20,30,40];stm=[f'var b{i}=heap.box(UInt64({v}))' for i,v in enumerate(vals)];exp=[];snapshots=[]
+     for step in range(90):
+      i,j=rng.randrange(4),rng.randrange(4);v=rng.randrange(1,10000);op=rng.randrange(4)
+      if op==0:stm.append(f'heap.replace(b{i},UInt64({v}))');vals[i]=v
+      elif op==1:stm.append(f'heap.replace(b{i},heap.peek(b{j})+UInt64({v}))');vals[i]=vals[j]+v
+      elif op==2:stm.append(f'let s{step}=heap.peek(b{i})');snapshots.append((step,vals[i]))
+      else:stm.append(f'io.println(heap.peek(b{i}))');exp.append(str(vals[i])+'\n')
+     for step,v in snapshots:stm.append(f'io.println(s{step})');exp.append(str(v)+'\n')
+     for i,v in enumerate(vals):stm.append(f'io.println(heap.unbox(b{i}))');exp.append(str(v)+'\n')
+     case('differential-copy-replace-'+str(seed),'\n'.join(stm),want=''.join(exp))
+    for name,body,defs in [
+     ('peek-after-move','let a=heap.box(UInt64(1)) let b=a io.println(heap.peek(a))',''),
+     ('peek-after-unbox','let a=heap.box(UInt64(1)) let b=heap.unbox(a) io.println(heap.peek(a))',''),
+     ('replace-after-move','var a=heap.box(UInt64(1)) let b=a heap.replace(a,UInt64(2))',''),
+     ('replace-immutable','let a=heap.box(UInt64(1)) heap.replace(a,UInt64(2))',''),
+     ('replace-immutable-param','let a=heap.box(UInt64(1)) change(a)','fn change(b:HeapBox<UInt64>){heap.replace(b,UInt64(2))}'),
+     ('replace-moves-target-itself','var a=heap.box(UInt64(1)) heap.replace(a,heap.unbox(a))',''),
+     ('replace-nested-consume-target','var a=heap.box(UInt64(1)) heap.replace(a,take(a))','fn take(b:HeapBox<UInt64>)->UInt64{return heap.unbox(b)}'),
+     ('replace-conditionally-moves-target','var a=heap.box(true) heap.replace(a,true || heap.unbox(a))',''),
+     ('replace-wrong-primitive-width','var a=heap.box(UInt64(1)) heap.replace(a,UInt8(2))',''),
+     ('replace-wrong-nominal','var a=heap.box(A(1)) heap.replace(a,B(2))','type A=distinct UInt8 type B=distinct UInt8'),
+     ('replace-wrong-array-size','let v:[UInt64;2]=[1,2] var a=heap.box(v) heap.replace(a,[1,2,3])',''),
+     ('replace-wrong-array-type','let v:[UInt64;2]=[1,2] var a=heap.box(v) heap.replace(a,[UInt8(1),UInt8(2)])',''),
+     ('peek-temp-owner','io.println(heap.peek(heap.box(UInt64(1))))',''),
+     ('replace-temp-owner','heap.replace(heap.box(UInt64(1)),UInt64(2))',''),
+     ('peek-non-owner','let a=UInt64(1) io.println(heap.peek(a))',''),
+     ('replace-non-owner','var a=UInt64(1) heap.replace(a,UInt64(2))',''),
+     ('peek-reference','let a=heap.box(UInt64(1)) let r=&a io.println(heap.peek(r))',''),
+     ('peek-exception-mode','let a=heap.box(UInt64(1)) try{io.println(heap.peek(a))}finally{}',''),
+     ('replace-exception-mode','var a=heap.box(UInt64(1)) try{heap.replace(a,UInt64(2))}finally{}',''),
+     ('generic-owner-access','let a=heap.box(UInt64(1)) io.println(read::<UInt64>(a))','fn read<T>(a:HeapBox<T>)->T{return heap.peek(a)}'),
+     ]:case(name,body,defs,negative=True)
+    case('replace-not-return-expression','let a=heap.box(UInt64(1)) change(a)','fn change(b:HeapBox<UInt64>){var a=b return heap.replace(a,UInt64(2))}',negative=True)
+    case('missing-explicit-heap-grant','var a=heap.box(UInt64(1)) heap.replace(a,UInt64(2))',pages=None,negative=True)
+    case('missing-heap-import','let a=heap.box(UInt64(1)) io.println(heap.peek(a))',imports='import std.io\n',negative=True)
+    case('array-self-copy','let v:[UInt8;2]=[1,2] var h=heap.box(v) let old=heap.peek(h) heap.replace(h,heap.peek(h)) io.println(old[UInt64(0)]) io.println(heap.unbox(h)[UInt64(1)])',want='1\n2\n')
+    case('max-aggregate-owning-parameter-copy','var h=heap.box(make(UInt64(1))) let a=snap(h) io.println(a[UInt64(15)].d)','struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64} fn make(n:UInt64)->[Quad;16]{return ['+','.join(f'Quad(a:n+UInt64({i}),b:n+UInt64({i+1}),c:n+UInt64({i+2}),d:n+UInt64({i+3}))' for i in range(16))+']} fn snap(h:HeapBox<[Quad;16]>)->[Quad;16]{return heap.peek(h)}',want='19\n',transfer=True)
+    case('replace-no-stdout','var h=heap.box(1) heap.replace(h,2) let n=heap.peek(h)',imports='import std.heap\n')
+    case('nested-replace-not-value','var a=heap.box(UInt64(1)) let x=heap.replace(a,UInt64(2))',negative=True)
+    case('generic-local-owner-access','io.println(f::<UInt64>(UInt64(1)))','fn f<T>(v:T)->T{let h=heap.box(v) return heap.peek(h)}',negative=True)
+    case('borrow-mixture','var a=heap.box(1) var b=2 let r=&mut b heap.replace(a,*r)',negative=True)
+    # Observe actual cell occupancy, unchanged generation/width, exact
+    # 64-word cleared padding and another live owner through replacement.
+    for stage in ("before","after","consumed"):
+        d=f.folder();src=d/"map.xeo";mf=d/"xeo.toml"
+        prefix='import std.heap import std.io fn main(){var h=heap.box(UInt64(42)) let other=heap.box(UInt64(23)) let old=heap.peek(h) '
+        tail=('heap.replace(h,UInt64(68)) ' if stage!="before" else '')+('let gone=heap.unbox(h) ' if stage=="consumed" else '')
+        src.write_text(prefix+tail+'io.println(old) while true{}}')
+        mf.write_text(heap_manifest(1))
+        ok([f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/map";inspect(exe,src,True,mf,heap=1,heap_access=True)
+        if f.native:
+            b=exe.read_bytes();phoff=struct.unpack_from("<Q",b,32)[0];count=struct.unpack_from("<H",b,56)[0]
+            bases=[va for kind,flags,off,va,pa,fs,ms,align in (struct.unpack_from("<IIQQQQQQ",b,phoff+56*i) for i in range(count)) if kind==1 and flags&2]
+            assert len(bases)==1
+            child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(child.stdout,selectors.EVENT_READ);assert sel.select(10);assert child.stdout.readline()==b"42\n"
+                with open(f"/proc/{child.pid}/mem","rb",buffering=0) as mem:
+                    base=struct.unpack("<Q",os.pread(mem.fileno(),8,bases[0]))[0]
+                    cells=[struct.unpack("<128Q",os.pread(mem.fileno(),1024,base+1024*i)) for i in range(4)]
+                    expected=[(1,1,42) if stage=="before" else (1,1,68) if stage=="after" else (1,0,0),(1,1,23),(0,0,0),(0,0,0)]
+                    for cell,want in zip(cells,expected):
+                        assert cell[:3]==want and cell[3:]==(0,)*125,(stage,cell)
+                pg=os.sysconf("SC_PAGE_SIZE");assert pg in (4096,16384,65536) and base%pg==0
+                maps=Path(f"/proc/{child.pid}/maps").read_text()
+                covering=[]
+                for line in maps.splitlines():
+                    fields=line.split();lo,hi=(int(x,16) for x in fields[0].split("-"))
+                    if lo<=base and hi>=base+pg:covering.append(fields)
+                assert len(covering)==1 and covering[0][1]=="rw-p" and len(covering[0])==5,maps
+                status=Path(f"/proc/{child.pid}/status").read_text()
+                assert "NoNewPrivs:\t1" in status and "Seccomp:\t2" in status
+                STATS["heap_access_live_occupancy"]+=1;STATS["native_programs_executed"]+=1
+            finally:
+                child.kill();child.communicate()
+
 def heap_exception_corpus(f):
     E="type Failure=distinct Int"
     F=E+" fn fail(n:Int)->Int throws Failure{let h=heap.box(n) throw Failure(n)}"
@@ -2836,6 +2952,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     heap_corpus(f)
     heap_exception_corpus(f)
     heap_transfer_corpus(f)
+    heap_access_corpus(f)
     gc_corpus(f)
     typed_gc_corpus(f)
     for name in ("postgresql_schema/billing.xeo",):
@@ -2887,7 +3004,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","affine_proof/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","inferred_loans.xeo","managed_graph/main.xeo","typed_managed_graph/main.xeo","owned_heap_transfer/main.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","affine_proof/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","inferred_loans.xeo","managed_graph/main.xeo","typed_managed_graph/main.xeo","owned_heap_transfer/main.xeo","owned_heap_access/main.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2909,7 +3026,7 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo","owned_heap/exceptional.xeo","inferred_loans.xeo","managed_graph/main.xeo","typed_managed_graph/main.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo","owned_heap/exceptional.xeo","inferred_loans.xeo","managed_graph/main.xeo","typed_managed_graph/main.xeo","owned_heap_transfer/main.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2926,17 +3043,17 @@ def prior_arm_pure_compare(f,baseline):
             if suffix in (".sbom.json",".provenance.json"):
                 old_doc=json.loads(a);new_doc=json.loads(b)
                 if suffix==".sbom.json":
-                    assert old_doc["components"][0]["version"]=="0.75.0"
-                    assert new_doc["components"][0]["version"]=="0.76.0"
-                    old_doc["components"][0]["version"]="0.76.0"
+                    assert old_doc["components"][0]["version"]=="0.76.0"
+                    assert new_doc["components"][0]["version"]=="0.77.0"
+                    old_doc["components"][0]["version"]="0.77.0"
                 else:
-                    assert old_doc["compiler_version"]=="0.75.0" and new_doc["compiler_version"]=="0.76.0"
-                    old_doc["compiler_version"]="0.76.0"
+                    assert old_doc["compiler_version"]=="0.76.0" and new_doc["compiler_version"]=="0.77.0"
+                    old_doc["compiler_version"]="0.77.0"
                 assert old_doc==new_doc,(name,suffix)
                 # Also require raw identity aside from one exact serialized
                 # version field. Record original hashes without normalization.
-                marker=b'"version":"0.75.0"' if suffix==".sbom.json" else b'"compiler_version":"0.75.0"'
-                assert a.count(marker)==1 and a.replace(marker,marker.replace(b"0.75.0",b"0.76.0"))==b,(name,suffix)
+                marker=b'"version":"0.76.0"' if suffix==".sbom.json" else b'"compiler_version":"0.76.0"'
+                assert a.count(marker)==1 and a.replace(marker,marker.replace(b"0.76.0",b"0.77.0"))==b,(name,suffix)
                 VERSION_DELTA.append({"example":name,"sidecar":suffix,"old_sha256":sha(a),"new_sha256":sha(b)})
                 STATS["prior_arm_version_only_metadata"]+=1
             else:

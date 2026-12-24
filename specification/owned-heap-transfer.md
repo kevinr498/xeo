@@ -74,3 +74,5 @@ also probe invalid and stale handles and post-sandbox memory syscall
 denials. The two local-only 0.72 acceptance cases formerly asserting
 parameter and return rejection are now explicit native success cases;
 four restriction cases were added, with other prior checks retained.
+
+[0.77 whole-payload access](owned-heap-access.md) adds non-consuming copied reads and checked mutable replacement while preserving the affine ownership model.

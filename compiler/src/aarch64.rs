@@ -581,6 +581,8 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     else{require(p.gc_layout.is_none()&&p.functions.iter().all(|f|!f.name.starts_with("$gc_")),"sealed managed intrinsic without active budget")?;}
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     let heap=p.heap_pages.is_some();
+    let access=p.functions.iter().any(|f|heap_access_stmts(&f.body));
+    require(p.heap_access==access,"exact heap access metadata must match actual checked operations")?;
     let transfer=p.functions.iter().any(|f| f.args.iter().any(Type::heap)||f.result.heap());
     require(p.heap_transfer==transfer,"exact heap function transfer metadata must match owning signatures")?;
     require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
@@ -593,9 +595,9 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     let loan_mode=uses_local_loans(p);
     if loan_mode {require(!heap && !finite && !uses_arena(p),"local loans cannot mix with heap, arena or proof profiles")?;}
     let exception = uses_exceptions(p);
-    if transfer {
+    if transfer || access {
         require(heap && !exception && !loan_mode && !finite && p.gc_pages.is_none() && !uses_arena(p),
-            "heap function transfer requires isolated ordinary bounded heap")?;
+            "heap function transfer/access requires isolated ordinary bounded heap")?;
     }
     if heap {
         require(!finite && !uses_arena(p),"owned heap cannot mix with finite proofs or arena")?;
@@ -614,6 +616,9 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         "entry must take no arguments and return Unit",
     )?;
     for f in &p.functions {
+        if heap_access_stmts(&f.body) {
+            require(!f.name.contains("::<"),"heap access requires concrete nongeneric function")?;
+        }
         if loan_mode {require(f.args.iter().all(|t|copy_value(t)||reference_type(t)) && (f.result==Type::Unit||copy_value(&f.result)) && no_affine_in_loan_profile(&f.body),"local loans require copy-safe values, no affine owners")?;}
         require(
             f.throws.len() <= 16
@@ -894,6 +899,11 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
             validate_expr(p,slots,v)?;
             require(p.heap_pages.is_some() && heap_payload(&e.ty) && matches!(&v.ty,Type::HeapBox(inner) if inner.as_ref()==&e.ty),"invalid exact heap consume payload")
         }
+        E::HeapPeek(slot)=>{
+            require(p.heap_access && p.heap_pages.is_some() && heap_payload(&e.ty),"invalid exact heap peek payload")?;
+            read_slot(slots,*slot,&Type::HeapBox(Box::new(e.ty.clone())))
+        }
+        E::HeapReplace{..}=>Err(unsupported("heap.replace must be a standalone Unit statement")),
         E::ArenaAllocate(v) => {
             validate_expr(p, slots, v)?;
             require(
@@ -1115,8 +1125,22 @@ fn validate_stmts(
                 read_reference(slots, *slot, &e.ty, true)?;
             }
             S::Expr(e) => {
-                validate_expr(p,slots,e)?;
-                require(!heap_value(&e.ty),"discarded heap owner expression")?;
+                if let E::HeapReplace{slot,value}=&e.kind {
+                    require(p.heap_access && p.heap_pages.is_some() && e.ty==Type::Unit && heap_payload(&value.ty),
+                        "heap.replace requires standalone Unit and exact copy-safe payload")?;
+                    let owner=Type::HeapBox(Box::new(value.ty.clone()));
+                    read_slot(slots,*slot,&owner)?;
+                    let mut arg_slot=0;
+                    for arg in &f.args {
+                        require(arg_slot!=*slot || !heap_value(arg),"owning parameter bindings are immutable")?;
+                        arg_slot+=arg.words();
+                    }
+                    validate_expr(p,slots,value)?;
+                    read_slot(slots,*slot,&owner)?;
+                } else {
+                    validate_expr(p,slots,e)?;
+                    require(!heap_value(&e.ty),"discarded heap owner expression")?;
+                }
             }
             S::Return(e) => {
                 if let Some(e) = e {
@@ -1298,6 +1322,7 @@ pub fn uses_arena(p: &ir::Program) -> bool {
     fn expr(e: &Expr) -> bool {
         match &e.kind {
             E::ArenaAllocate(_) | E::ArenaExtract(_) | E::ArenaDrop(_) => true,
+            E::HeapReplace{value:v,..}|E::HeapAllocate(v)|E::HeapUnbox(v)=>expr(v),
             E::Call(_, args) => args.iter().any(expr),
             E::Construct(fields) | E::EnumConstruct { fields, .. } => {
                 fields.iter().any(|(_, v)| expr(v))
@@ -1333,11 +1358,32 @@ pub fn uses_arena(p: &ir::Program) -> bool {
         .any(|f| !f.arena_slots.is_empty() || stmts(&f.body))
 }
 
+// Exact access presence across retained code, including nested RHS and unused functions.
+fn heap_access_stmts(b:&[S])->bool{
+    fn expr(e:&Expr)->bool{match &e.kind{
+        E::HeapPeek(_)|E::HeapReplace{..}=>true,
+        E::Call(_,args)=>args.iter().any(expr),
+        E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v)),
+        E::HeapAllocate(v)|E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v),
+        E::Index{base,index}|E::Binary(_,base,index)=>expr(base)||expr(index),
+        _=>false
+    }}
+    b.iter().any(|s|match s{
+        S::Store(_,v)|S::StoreRef(_,v)|S::Expr(v)|S::Throw(_,v)=>expr(v),
+        S::Return(v)=>v.as_ref().is_some_and(expr),
+        S::If(c,a,b)=>expr(c)||heap_access_stmts(a)||heap_access_stmts(b),
+        S::While(c,b)=>expr(c)||heap_access_stmts(b),
+        S::Try(b,cs,f,_)=>heap_access_stmts(b)||cs.iter().any(|c|heap_access_stmts(&c.body))||f.as_ref().is_some_and(|f|heap_access_stmts(&f.body)),
+        S::Match(v,arms)=>expr(v)||arms.iter().any(|a|heap_access_stmts(&a.body)),_=>false
+    })
+}
+
 // Exact heap allocation presence; a heap owner signature alone cannot
 // authorize a mapping. Walk all retained executable IR, including unused functions.
 fn uses_heap(p:&ir::Program)->bool{
     fn expr(e:&Expr)->bool{match &e.kind{
         E::HeapAllocate(_)=>true,
+        E::HeapReplace{value,..}=>expr(value),
         E::Call(_,args)=>args.iter().any(expr),
         E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v)),
         E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v),
@@ -1449,7 +1495,10 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         g.out.push_str(IO_RUNTIME);
     }
     if arena {g.out.push_str(ARENA_RUNTIME);}
-    if p.heap_pages.is_some(){g.out.push_str(include_str!("aarch64_heap.S"));}
+    if p.heap_pages.is_some(){
+        g.out.push_str(include_str!("aarch64_heap.S"));
+        if p.heap_access {g.out.push_str(include_str!("aarch64_heap_access.S"));}
+    }
     if p.gc_pages.is_some(){
         if let Some(layout)=&p.gc_layout{
             writeln!(g.out,".set .Lgc_type_count, {}",layout.types.len()).unwrap();
@@ -2127,6 +2176,27 @@ impl Generator {
                 self.frame_address("x0",temp,words,0);
                 if !e.ty.aggregate(){self.emit("ldr x0,[x0]");}
             }
+            E::HeapPeek(slot)=>{
+                let words=e.ty.words();let temp=self.scratch(words);
+                self.slot_address(*slot);self.emit("ldr x0,[x9]");
+                self.frame_address("x1",temp,words,0);
+                self.imm("x2",words as u64);
+                self.emit("bl .Lheap_peek");
+                self.frame_address("x0",temp,words,0);
+                if !e.ty.aggregate(){self.emit("ldr x0,[x0]");}
+            }
+            E::HeapReplace{slot,value}=>{
+                // Exact RHS snapshot first, then the still-live target handle.
+                self.expr(value);
+                if !value.ty.aggregate(){
+                    let temp=self.scratch(1);self.slot_address(temp);self.emit("str x0,[x9]");self.emit("mov x0,x9");
+                }
+                self.emit("mov x1,x0");
+                self.slot_address(*slot);self.emit("ldr x0,[x9]");
+                self.imm("x2",value.ty.words() as u64);
+                self.emit("bl .Lheap_replace");
+                self.emit("mov x0,xzr");
+            }
             E::ArenaAllocate(v) => {
                 self.expr(v);
                 self.emit("bl .Larena_allocate");
@@ -2558,6 +2628,51 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_access_target_rejects_forged_root_payload_and_rhs(){
+        let manifest=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n").unwrap();
+        let parse=|src|crate::check_with_manifest(src,Some(&manifest)).unwrap();
+        let base=parse("import std.heap fn main(){var h=heap.box(1) let before=heap.peek(h) heap.replace(h,2) let after=heap.peek(h) let n=heap.unbox(h)}");
+        assert!(base.heap_access && generate(&base).is_ok());
+        let owner=Type::HeapBox(Box::new(Type::INT));
+        for i in 0..13{
+            let mut p=base.clone();
+            let f=&mut p.functions[p.main];
+            let replacement=f.body[2].clone();
+            match i {
+                0=>p.heap_access=false,
+                1=>p.heap_pages=None,
+                2=>{let S::Store(_,e)=&mut f.body[1] else{panic!()};e.kind=E::HeapPeek(usize::MAX);},
+                3=>{let S::Store(_,e)=&mut f.body[1] else{panic!()};e.ty=Type::BOOL;},
+                4=>{let S::Store(_,e)=&mut f.body[1] else{panic!()};e.kind=E::HeapPeek(1);},
+                5=>{let S::Expr(e)=&mut f.body[2] else{panic!()};let E::HeapReplace{slot,..}=&mut e.kind else{panic!()};*slot=1;},
+                6=>{let S::Expr(e)=&mut f.body[2] else{panic!()};let E::HeapReplace{value,..}=&mut e.kind else{panic!()};**value=Expr{ty:Type::BOOL,kind:E::Bool(true)};},
+                7=>{let S::Expr(e)=&mut f.body[2] else{panic!()};let E::HeapReplace{value,..}=&mut e.kind else{panic!()};**value=Expr{ty:Type::INT,kind:E::HeapUnbox(Box::new(Expr{ty:owner.clone(),kind:E::MoveLocal(0)}))};},
+                8=>{let S::Expr(e)=replacement else{panic!()};f.body[2]=S::Return(Some(e));f.body.truncate(3);},
+                9=>{f.body.swap(2,4);},
+                10=>{let S::Expr(e)=&mut f.body[2] else{panic!()};e.ty=Type::INT;},
+                11=>{f.name="main::<Int>".into();},
+                12=>p.gc_pages=Some(1),
+                _=>unreachable!()
+            }
+            f.scratch=ir::scratch_words(&f.body);
+            assert!(generate(&p).is_err(),"heap access mutation {i}");
+        }
+        let mut p=parse("import std.heap fn main(){let h=heap.box(1)}");
+        p.heap_access=true;assert!(generate(&p).is_err());
+        let mut p=parse("import std.heap fn peek(h:HeapBox<Int>)->Int{return heap.peek(h)} fn main(){let x=heap.box(1) let y=peek(x)}");
+        let f=p.functions.iter_mut().find(|f|f.name=="peek").unwrap();
+        f.body.insert(0,S::Expr(Expr{ty:Type::Unit,kind:E::HeapReplace{slot:0,value:Box::new(Expr{ty:Type::INT,kind:E::Int(9)})}}));
+        f.scratch=ir::scratch_words(&f.body);
+        assert!(generate(&p).is_err(),"replacement of immutable incoming owner");
+        let mut p=parse("import std.heap fn main(){var a=heap.box(true) heap.replace(a,false)}");
+        let f=&mut p.functions[p.main];
+        let S::Expr(e)=&mut f.body[1] else{panic!()};let E::HeapReplace{value,..}=&mut e.kind else{panic!()};
+        **value=Expr{ty:Type::BOOL,kind:E::Binary(crate::ast::Bin::Or,Box::new(Expr{ty:Type::BOOL,kind:E::Bool(true)}),Box::new(Expr{ty:Type::BOOL,kind:E::HeapUnbox(Box::new(Expr{ty:Type::HeapBox(Box::new(Type::BOOL)),kind:E::MoveLocal(0)}))}))};
+        f.scratch=ir::scratch_words(&f.body);
+        assert!(generate(&p).is_err(),"conditional RHS consumption");
+    }
 
     #[test]
     fn heap_transfer_target_rejects_forged_signature_move_and_cleanup(){

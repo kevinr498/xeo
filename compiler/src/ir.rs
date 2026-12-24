@@ -12,6 +12,8 @@ pub struct Program {
     pub heap_pages: Option<u8>,
     /// At least one checked concrete function has an affine HeapBox parameter/result.
     pub heap_transfer: bool,
+    /// Checked whole-owner copy/read or in-place replacement is used.
+    pub heap_access: bool,
     pub gc_pages: Option<u8>,
     pub gc_layout: Option<GcLayout>,
     pub listener: Option<Listener>,
@@ -94,6 +96,11 @@ pub enum ExprKind {
     ArenaDrop(Box<Expr>),
     HeapAllocate(Box<Expr>),
     HeapUnbox(Box<Expr>),
+    HeapPeek(usize),
+    HeapReplace {
+        slot: usize,
+        value: Box<Expr>,
+    },
     Borrow {
         slot: usize,
         mutable: bool,
@@ -198,6 +205,8 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             }
             ExprKind::HeapAllocate(v) => expr(v) + usize::from(!v.ty.aggregate()),
             ExprKind::HeapUnbox(v) => expr(v) + e.ty.words(),
+            ExprKind::HeapPeek(_) => e.ty.words(),
+            ExprKind::HeapReplace { value, .. } => expr(value) + usize::from(!value.ty.aggregate()),
             ExprKind::Index { base, index } => base.ty.words() + expr(base) + expr(index),
             ExprKind::ArrayLength(v) => expr(v),
             ExprKind::ArenaAllocate(v)
@@ -244,7 +253,12 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
 /// reborrowed and therefore cannot alias any borrowable local slot.
 pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
     match &e.kind {
-        ExprKind::Local(slot) | ExprKind::MoveLocal(slot) => *slot == root && exclusive,
+        ExprKind::Local(slot) | ExprKind::MoveLocal(slot) | ExprKind::HeapPeek(slot) => {
+            *slot == root && exclusive
+        }
+        ExprKind::HeapReplace { slot, value } => {
+            *slot == root || conflicts_with_loan(value, root, exclusive)
+        }
         ExprKind::Borrow { slot, mutable } => *slot == root && (exclusive || *mutable),
         ExprKind::Call(_, args) => args.iter().any(|v| conflicts_with_loan(v, root, exclusive)),
         ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields
@@ -290,7 +304,11 @@ pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) 
             }
             effect |= throwing.contains(id);
         }
-        ExprKind::MoveLocal(_) => affine = true,
+        ExprKind::MoveLocal(_) | ExprKind::HeapPeek(_) => affine = true,
+        ExprKind::HeapReplace { value, .. } => {
+            visit(value);
+            affine = true;
+        }
         ExprKind::HeapAllocate(v)
         | ExprKind::HeapUnbox(v)
         | ExprKind::ArenaAllocate(v)
