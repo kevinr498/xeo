@@ -175,6 +175,22 @@ pub(super) fn verify(c: &Connection, a: &ApprovedTenantPlan) -> CResult<()> {
     }
     Ok(())
 }
+// Tenant shape and migration ownership are independent. A tenant application
+// must never own its tables; a migration owner must retain the same live
+// ENABLE/FORCE flags, policy and constraint shape as its sealed schema.
+fn relation_expectation(tenant: bool, migration_owner: bool) -> [&'static str; 9] {
+    [
+        "r",
+        "p",
+        b(tenant),
+        b(tenant),
+        "t",
+        b(!migration_owner),
+        "t",
+        "t",
+        "t",
+    ]
+}
 pub(super) fn verify_table(
     c: &Connection,
     schema: &Schema,
@@ -186,10 +202,10 @@ pub(super) fn verify_table(
 ) -> CResult<()> {
     let table = &m.table;
     let key = m.tenant_key.as_deref();
-    if migration_owner == key.is_some() {
+    if (!migration_owner && key.is_none()) || schema.is_tenant_scoped() != key.is_some() {
         return Err(E::Table);
     }
-    one(c,b"SELECT c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,NOT c.relispartition,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid=c.relowner AND r.rolname=CURRENT_USER),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&["r","p",b(!migration_owner),b(!migration_owner),"t",b(!migration_owner),"t","t","t"],E::Table)?;
+    one(c,b"SELECT c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,NOT c.relispartition,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid=c.relowner AND r.rolname=CURRENT_USER),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&relation_expectation(key.is_some(),migration_owner),E::Table)?;
     if !migration_owner {
         one(c,b"SELECT pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'DELETE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRUNCATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'REFERENCES'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRIGGER'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'MAINTAIN'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT WITH GRANT OPTION'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&[b(select),b(insert),"f","f","f","f","f","f","f","f"],E::Privilege)?;
     }
@@ -461,4 +477,24 @@ fn verify_fk_triggers(c: &Connection, schema: &Schema, m: &Model) -> CResult<()>
         return Err(E::Constraint);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+    #[test]
+    fn migration_owner_does_not_change_tenant_rls_shape() {
+        assert_eq!(
+            relation_expectation(true, false),
+            ["r", "p", "t", "t", "t", "t", "t", "t", "t"]
+        );
+        assert_eq!(
+            relation_expectation(true, true),
+            ["r", "p", "t", "t", "t", "f", "t", "t", "t"]
+        );
+        assert_eq!(
+            relation_expectation(false, true),
+            ["r", "p", "f", "f", "t", "f", "t", "t", "t"]
+        );
+    }
 }

@@ -1,4 +1,4 @@
-//! Explicit ordinary PostgreSQL migration; never an application authority.
+//! Explicit ordinary or tenant-scoped PostgreSQL migration; never application authority.
 //! A trusted host approves compiler-sealed schemas and exact reviewed digests.
 use super::*;
 use tenant_catalog::{one, rows};
@@ -89,8 +89,7 @@ impl ApprovedMigration {
         plan_hash: &str,
         sql_hash: &str,
     ) -> std::result::Result<Self, MigrationError> {
-        if old.is_tenant_scoped()
-            || new.is_tenant_scoped()
+        if old.is_tenant_scoped() != new.is_tenant_scoped()
             || role.starts_with("xeo_tenant_")
             || old_hash == new_hash
             || ![old_hash, new_hash, plan_hash, sql_hash]
@@ -205,6 +204,7 @@ fn catalog(
             &["origin"],
             C::Privilege,
         )?;
+        one(c,b"SELECT pg_catalog.current_setting('row_security'),NOT pg_catalog.has_parameter_privilege(CURRENT_USER,'session_replication_role','SET')\0",&[],&["on","t"],C::Privilege)?;
         one(
             c,
             b"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_event_trigger WHERE evtenabled<>'D')\0",
@@ -446,6 +446,101 @@ mod tests {
                 Err(MigrationError::Approval)
             ));
         }
+        std::fs::remove_file(ca).unwrap();
+    }
+
+    #[test]
+    fn tenant_migration_approval_is_same_scope_and_never_tenant_role() {
+        use xeo_compiler::db::parse_schema;
+        let old = parse_schema(include_str!(
+            "../../../examples/postgresql_tenant_migration/old.xeo"
+        ))
+        .unwrap();
+        let new = parse_schema(include_str!(
+            "../../../examples/postgresql_tenant_migration/new.xeo"
+        ))
+        .unwrap();
+        let ordinary = parse_schema(include_str!(
+            "../../../examples/postgresql_migration/new.xeo"
+        ))
+        .unwrap();
+        let oh = hash(old.snapshot_json().as_bytes()).unwrap();
+        let nh = hash(new.snapshot_json().as_bytes()).unwrap();
+        let sh = hash(compare(&old, &new).sql().unwrap().as_bytes()).unwrap();
+        let ordinary_hash = hash(ordinary.snapshot_json().as_bytes()).unwrap();
+        let ca = std::env::temp_dir().join(format!(
+            "xeo-tenant-migration-test-ca-{}",
+            std::process::id()
+        ));
+        std::fs::write(&ca, "fixture").unwrap();
+        let plan = "b".repeat(64);
+        let a = ApprovedMigration::new(
+            1,
+            "testdb",
+            "migration_owner",
+            &ca,
+            &old,
+            &new,
+            &oh,
+            &nh,
+            &plan,
+            &sh,
+        )
+        .unwrap();
+        assert!(a.old.is_tenant_scoped() && a.new.is_tenant_scoped());
+        assert_eq!(a.statements.len(), 3);
+        assert!(a
+            .statements
+            .iter()
+            .all(|x| x.to_bytes().starts_with(b"ALTER TABLE ")
+                && !x.to_str().unwrap().contains("POLICY")
+                && !x.to_str().unwrap().contains("DISABLE")
+                && !x.to_str().unwrap().contains("GRANT")));
+        assert!(matches!(
+            ApprovedMigration::new(
+                1,
+                "testdb",
+                "xeo_tenant_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &ca,
+                &old,
+                &new,
+                &oh,
+                &nh,
+                &plan,
+                &sh
+            ),
+            Err(MigrationError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedMigration::new(
+                1,
+                "testdb",
+                "migration_owner",
+                &ca,
+                &old,
+                &ordinary,
+                &oh,
+                &ordinary_hash,
+                &plan,
+                &sh
+            ),
+            Err(MigrationError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedMigration::new(
+                1,
+                "testdb",
+                "migration_owner",
+                &ca,
+                &new,
+                &old,
+                &nh,
+                &oh,
+                &plan,
+                &sh
+            ),
+            Err(MigrationError::Approval)
+        ));
         std::fs::remove_file(ca).unwrap();
     }
 }

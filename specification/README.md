@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.42
+# Xeo language specification — draft 0.43
 
 **Secure by design. Correct by construction.**
 
@@ -50,6 +50,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.40 offline safe migration planning](postgresql-migration-plan.md)
 - [Implemented 0.41 explicit ordinary live migration/status](postgresql-migration-runtime.md)
 - [Implemented 0.42 ordinary PostgreSQL application role authority](postgresql-application-role.md)
+- [Implemented 0.43 tenant-aware reviewed migration](postgresql-tenant-migration.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

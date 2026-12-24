@@ -42,8 +42,16 @@ fn fixture_source(which: &str, source: &str) -> (Schema, ApprovedTenantPlan, Pas
         tenant.role_name(),
         format!("xeo_tenant_{}", env(&format!("XEO_PG_TENANT_{which}_HEX")))
     );
+    let port = std::env::var("XEO_PG_TENANT_PORT")
+        .unwrap_or_else(|_| "55433".into())
+        .parse::<u16>()
+        .unwrap();
+    assert!(
+        matches!(port, 55433 | 55434),
+        "isolated tenant test port only"
+    );
     let approval = ApprovedTenantPlan::new(
-        55433,
+        port,
         &env("XEO_PG_TEST_DB"),
         &PathBuf::from(env("XEO_PG_TEST_CA")),
         &tenant,
@@ -324,8 +332,16 @@ fn tenant_drift_replication_role() {
 #[test]
 #[ignore = "isolated tenant fixture after applying exact additive migration"]
 fn migration_old_tenant_runtime_rejects_added_columns() {
+    migration_old_rejects("A")
+}
+#[test]
+#[ignore = "isolated tenant fixture after applying exact additive migration"]
+fn migration_old_tenant_runtime_rejects_added_columns_b() {
+    migration_old_rejects("B")
+}
+fn migration_old_rejects(which: &str) {
     let (_, a, p, _) = fixture_source(
-        "A",
+        which,
         include_str!("../../../examples/postgresql_tenant_migration/old.xeo"),
     );
     assert!(matches!(
@@ -339,13 +355,23 @@ fn migration_old_tenant_runtime_rejects_added_columns() {
 #[test]
 #[ignore = "isolated tenant fixture after applying exact additive migration"]
 fn migration_new_tenant_runtime_accepts() {
+    migration_new_accepts("A")
+}
+#[test]
+#[ignore = "isolated tenant fixture after applying exact additive migration"]
+fn migration_new_tenant_runtime_accepts_b() {
+    migration_new_accepts("B")
+}
+fn migration_new_accepts(which: &str) {
     let (s, a, p, u) = fixture_source(
-        "A",
+        which,
         include_str!("../../../examples/postgresql_tenant_migration/new.xeo"),
     );
     let mut t = begin_tenant_plan(&a, &p).unwrap();
     let seed = t.lookup_next(&lookup(&s, "find_customer", u, 7)).unwrap();
-    assert!(matches!(seed.value(),Value::Text(x) if x=="seed-a@example.invalid"));
+    assert!(
+        matches!(seed.value(),Value::Text(x) if x==if which=="A"{"seed-a@example.invalid"}else{"seed-b@example.invalid"})
+    );
     t.insert_next(&customer(&s, u, 11)).unwrap();
     assert!(
         matches!(t.lookup_next(&lookup(&s,"find_customer",u,11)).unwrap().value(),Value::Text(x) if x=="new@example")

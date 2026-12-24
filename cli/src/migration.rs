@@ -112,7 +112,7 @@ fn review(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let canonical=format!("{{\n  \"format\":\"xeo-postgresql-migration-v1\",\n  \"compiler_version\":\"{}\",\n  \"old\":{},\n  \"new\":{},\n  \"status\":\"{}\",\n  \"changes\":[{}],\n  \"sql_sha256\":{},\n  \"database_connected\":false,\n  \"migration_applied\":false,\n  \"limitations\":[\"offline comparison only; actual target drift not checked\",\"ALTER TABLE may take ACCESS EXCLUSIVE locks and width checks may scan existing rows; no zero-downtime guarantee\",\"offline report authorizes no execution; optional migrate supports reviewed ordinary additions only, no destructive execution or rollback plans\",\"tenant catalog and older runtime expectations require coordinated rollout\"]\n}}\n",env!("CARGO_PKG_VERSION"),report_input(&old),report_input(&new),diff.status(),changes,json_string(sql_hash.as_deref()));
+    let canonical=format!("{{\n  \"format\":\"xeo-postgresql-migration-v1\",\n  \"compiler_version\":\"{}\",\n  \"old\":{},\n  \"new\":{},\n  \"status\":\"{}\",\n  \"changes\":[{}],\n  \"sql_sha256\":{},\n  \"database_connected\":false,\n  \"migration_applied\":false,\n  \"limitations\":[\"offline comparison only; actual target drift not checked\",\"ALTER TABLE may take ACCESS EXCLUSIVE locks and width checks may scan existing rows; no zero-downtime guarantee\",\"offline report authorizes no execution; optional migrate supports reviewed ordinary or tenant-scoped additions only, no destructive execution or rollback plans\",\"tenant catalog and older runtime expectations require coordinated rollout\"]\n}}\n",env!("CARGO_PKG_VERSION"),report_input(&old),report_input(&new),diff.status(),changes,json_string(sql_hash.as_deref()));
     let plan_hash = hash(canonical.as_bytes())?;
     let report = format!(
         "{},\n  \"plan_sha256\":\"{plan_hash}\"\n}}\n",
@@ -298,11 +298,10 @@ pub(super) fn apply(read_only: bool, args: &[OsString]) -> Result<i32, String> {
     let (diff, sql_hash, plan_hash, _) = review(&old, &new)?;
     if flags["--plan-sha256"].to_str() != Some(&plan_hash)
         || diff.status() != "planned"
-        || old.schema.is_tenant_scoped()
-        || new.schema.is_tenant_scoped()
+        || old.schema.is_tenant_scoped() != new.schema.is_tenant_scoped()
     {
         return Err(fail(
-            "reviewed exact non-tenant additive plan required; no connection attempted",
+            "reviewed exact same-scope additive plan required; no connection attempted",
         ));
     }
     let c = config(&super::broker::snapshot(
