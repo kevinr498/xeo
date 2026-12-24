@@ -618,6 +618,15 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                 ));
             }
         }
+        // Lower from original immutable parameter scope; result does not exist
+        // yet. The exact typed expression is both proved and emitted as gate.
+        let requires = if let Some(pre) = &f.requires {
+            let predicate = checker.expr(pre)?;
+            checker.same(&Type::BOOL, &predicate.ty, &pre.span)?;
+            Some(predicate)
+        } else {
+            None
+        };
         let (body, returns) = checker.block(&f.body, false)?;
         let native_slots = checker.slots;
         if let Some(contract) = &f.ensures {
@@ -643,6 +652,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                 &sig.args,
                 &sig.ret,
                 returned,
+                requires.as_ref(),
                 &post,
                 &mut proof_budget,
             )?;
@@ -689,6 +699,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             args: sig.args.clone(),
             result: sig.ret.clone(),
             throws: sig.throws.clone(),
+            requires,
             locals: native_slots,
             scratch,
             arena_slots: checker.arena_slots,

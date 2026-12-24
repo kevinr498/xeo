@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.20.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
+const HELP:&str="Xeo 0.21.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,7 +22,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.20.0 (experimental linux-x86_64)");
+        println!("xeo 0.21.0 (experimental linux-x86_64)");
         return Ok(0);
     }
     let (cmd, tail) =
@@ -129,6 +129,10 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             println!("No finite postconditions declared; general formal verification unsupported.");
         } else {
             for proof in &ir.proofs {
+                if proof.has_requires {
+                    println!("  {}: VERIFIED finite typed IR conditional postcondition ({} valuations: {} admitted, {} excluded; {} evaluated nodes; mandatory native precondition gate)",proof.function,proof.valuations,proof.admitted,proof.excluded,proof.evaluated_nodes);
+                    continue;
+                }
                 println!("  {}: VERIFIED finite typed IR postcondition ({} valuations, {} evaluated nodes)",proof.function,proof.valuations,proof.evaluated_nodes);
             }
             println!(
@@ -312,9 +316,12 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let mut proof_rows = Vec::new();
     let mut proof_sha = None;
     let mut proof_evidence = None;
+    let conditional_proofs = ir.proofs.iter().any(|p| p.has_requires);
     if !ir.proofs.is_empty() {
-        let mut canonical =
-            format!("xeo-finite-model-v1\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n");
+        let version = if conditional_proofs { 2 } else { 1 };
+        let mut canonical = format!(
+            "xeo-finite-model-v{version}\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+        );
         for proof in &ir.proofs {
             let param_text = proof
                 .parameters
@@ -322,22 +329,47 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 .map(|(n, t)| format!("{n}:{t}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            canonical.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
-                proof.function,
-                param_text,
-                proof.return_type,
-                proof.valuations,
-                proof.expression_nodes,
-                proof.evaluated_nodes
-            ));
+            if conditional_proofs {
+                canonical.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    proof.function,
+                    param_text,
+                    proof.return_type,
+                    proof.has_requires,
+                    proof.valuations,
+                    proof.admitted,
+                    proof.excluded,
+                    proof.requires_evaluated_nodes,
+                    proof.expression_nodes,
+                    proof.evaluated_nodes
+                ));
+            } else {
+                canonical.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\n",
+                    proof.function,
+                    param_text,
+                    proof.return_type,
+                    proof.valuations,
+                    proof.expression_nodes,
+                    proof.evaluated_nodes
+                ));
+            }
             let params = proof
                 .parameters
                 .iter()
                 .map(|(n, t)| format!("{{\"name\": \"{n}\", \"type\": \"{t}\"}}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            proof_rows.push(format!("{{\"function\": \"{}\", \"parameters\": [{}], \"return_type\": \"{}\", \"valuations\": {}, \"expression_nodes\": {}, \"evaluated_nodes\": {}, \"property\": \"total normal return and declared Boolean ensures for every modeled input\"}}",proof.function,params,proof.return_type,proof.valuations,proof.expression_nodes,proof.evaluated_nodes));
+            if conditional_proofs {
+                let property = if proof.has_requires {
+                    "precondition total over full finite domain; admitted inputs return normally and satisfy ensures; excluded inputs outside body/postcondition proof domain"
+                } else {
+                    "total normal return and declared Boolean ensures for every modeled input"
+                };
+                proof_rows.push(format!("{{\"function\": \"{}\", \"parameters\": [{}], \"return_type\": \"{}\", \"has_requires\": {}, \"valuations\": {}, \"admitted\": {}, \"excluded\": {}, \"requires_evaluated_nodes\": {}, \"expression_nodes\": {}, \"evaluated_nodes\": {}, \"property\": \"{property}\"}}",proof.function,params,proof.return_type,proof.has_requires,proof.valuations,proof.admitted,proof.excluded,proof.requires_evaluated_nodes,proof.expression_nodes,proof.evaluated_nodes));
+            } else {
+                proof_rows.push(format!("{{\"function\": \"{}\", \"parameters\": [{}], \"return_type\": \"{}\", \"valuations\": {}, \"expression_nodes\": {}, \"evaluated_nodes\": {}, \"property\": \"total normal return and declared Boolean ensures for every modeled input\"}}",proof.function,params,proof.return_type,proof.valuations,proof.expression_nodes,proof.evaluated_nodes));
+            }
         }
         let proof_path = stage.0.join("proof.effective");
         fs::write(&proof_path, canonical.as_bytes()).map_err(|e| e.to_string())?;
@@ -463,7 +495,18 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
-        format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_finite_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_evaluated_nodes\": {visits},\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"all finite parameter values enumerated, including endpoints; no preconditions\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
+        if conditional_proofs {
+            let admitted = ir.proofs.iter().map(|p| p.admitted).sum::<usize>();
+            let excluded = ir.proofs.iter().map(|p| p.excluded).sum::<usize>();
+            let pre_visits = ir
+                .proofs
+                .iter()
+                .map(|p| p.requires_evaluated_nodes)
+                .sum::<usize>();
+            format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_total_preconditions_and_conditional_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_admitted\": {admitted},\n  \"total_excluded\": {excluded},\n  \"total_requires_evaluated_nodes\": {pre_visits},\n  \"total_evaluated_nodes\": {visits},\n  \"precondition_failure_exit\": 78,\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"every finite parameter value checked for total precondition; body and postcondition proved for nonempty admitted set\", \"native callee entry gate rejects excluded input before body; caller argument evaluation may have occurred\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"mandatory checked precondition at callee entry; fatal exit78 on false\", \"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
+        } else {
+            format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_finite_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_evaluated_nodes\": {visits},\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"all finite parameter values enumerated, including endpoints; no preconditions\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
+        }
     } else if site {
         let budget = connection_budget.unwrap();
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_literal_site_entry_check\", \"exact_approved_port_and_all_three_asset_name_checks\", \"bounded_regular_UTF8_asset_snapshots\", \"asset_payloads_and_site_manifest_evidence_embedded\", \"literal_connection_budget_1_to_16\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4 each connection\", \"4096-byte request ceiling\", \"three exact static GET request-line matches\", \"strict header allowlist and exact local Host\", \"observed trailing bytes rejected\", \"16 read and 32 send attempts per connection\", \"2048-byte response chunks and complete bounded response send\", \"close fd4 before reuse\", \"clear scratch, selected response and reset poll record\", \"accepted connection budget {budget}\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
@@ -478,7 +521,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.20.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.21.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
     let asset_provenance = if let Some(site_sha) = site_manifest_sha.as_ref() {
         format!(
             "  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n",
@@ -495,7 +538,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .as_ref()
         .map(|p| format!("  \"finite_proof_evidence_sha256\": \"{p}\",\n"))
         .unwrap_or_default();
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.20.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.21.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let mut sidecars = vec![
         (".security.json", security),
         (".verification.json", verification),

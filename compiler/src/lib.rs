@@ -54,6 +54,13 @@ pub fn check_with_asset_loader(
     }
     let ast = parser::parse(tokens)?;
     for f in &ast.functions {
+        if f.requires.is_some() && f.ensures.is_none() {
+            return Err(Diagnostic::new(
+                "VERIFY-001",
+                "finite requires must be followed by ensures",
+                f.span.clone(),
+            ));
+        }
         if f.ensures.is_some()
             && (!f.type_params.is_empty() || f.name == "main" || !f.throws.is_empty())
         {

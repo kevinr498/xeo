@@ -440,6 +440,9 @@ impl Expander {
         for error in &mut f.throws {
             self.ty(error, subst, depth)?;
         }
+        if let Some(requires) = &mut f.requires {
+            self.expression(requires, subst, depth)?;
+        }
         if let Some(ensures) = &mut f.ensures {
             self.expression(ensures, subst, depth)?;
         }

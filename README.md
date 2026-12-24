@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.20.0 is an experimental native compiler with console, bounded web profiles and first exhaustive finite-model formal verification**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, exhaustive finite typed-IR postconditions, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.21.0 is an experimental native compiler with console, bounded web profiles and exhaustive finite-model formal verification with guarded preconditions**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, exhaustive finite typed-IR postconditions and mandatory guarded preconditions, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -70,6 +70,19 @@ fn half(x: UInt8) -> UInt8
 
 Run `xeo verify examples/finite_proof/verified.xeo` to check two declared obligations across 65,792 complete typed input valuations. Use `xeo build` and run the resulting native binary. Any counterexample, checked-arithmetic trap, unsupported proof obligation or budget failure rejects the build. Proof is explicitly limited to the modeled typed IR of annotated functions, not the compiler or machine code.
 
+### Guarded conditional verification
+
+```xeo
+fn increment(x: UInt8) -> UInt8
+    requires x < 255
+    ensures result == x + 1
+{
+    return x + 1
+}
+```
+
+The precondition must be total and admit at least one input; every admitted body and postcondition is verified. Every native invocation checks requires at entry; invalid inputs terminate before body. This small model does not prove caller correctness or transactions.
+
 ## Evidence and security
 
 - Lexing, parsing, name resolution, concrete static types and resolved typed IR.
@@ -90,6 +103,7 @@ Run `xeo verify examples/finite_proof/verified.xeo` to check two declared obliga
 - Sequential embedded HTML: literal accepted count1–16, exact fd4 closure and scratch/state reset between clients, bounded per-client and total attempts, first failure reported. See [sequential serving](specification/sequential-html.md).
 - Three-asset site: explicit sibling HTML/CSS/JS, exact routes/MIME, deterministic executable-bound asset manifest and read-only bytes, bounded lifecycle. See [embedded site](specification/embedded-site.md).
 - Exhaustive postconditions: restricted pure finite Bool/Int8/UInt8 functions, exact checked arithmetic, actual domain counts and counterexamples, deterministic resource limits; no SMT or machine-code proof. See [finite postconditions](specification/finite-postconditions.md).
+- Guarded finite preconditions: actual native gate for each call, reject false before body, no vacuous theorem, complete admitted/excluded counts. See [finite preconditions](specification/finite-preconditions.md).
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
 - Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
 
@@ -118,9 +132,10 @@ python3 validation/embedded_html_acceptance.py --compiler target/release/xeo --r
 python3 validation/sequential_html_acceptance.py --compiler target/release/xeo --report validation/results/sequential-html.json
 python3 validation/static_site_acceptance.py --compiler target/release/xeo --report validation/results/static-site.json
 python3 validation/finite_proof_acceptance.py --compiler target/release/xeo --report validation/results/finite-proof.json
+python3 validation/finite_requires_acceptance.py --compiler target/release/xeo --report validation/results/finite-requires.json
 ```
 
-See [the current verified milestone report](validation/milestone-0.20.md), [embedded site](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.21.md), [finite postconditions](validation/milestone-0.20.md), [embedded site](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 
@@ -129,3 +144,5 @@ Follow the [public roadmap](ROADMAP.md) for milestone gates and current status.
 General aggregate ownership/regions and heap storage, generic constraints and inference, general exception-safe ownership and broader effect inference, broader capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
 
 Apache-2.0 source license. A public source repository does not imply a stable production release, published namespace registration, or trademark clearance.
+
+**Database direction (planned):** No executable SQL strings in normal code, compiler-parsed queries with separately bound PostgreSQL parameters, mandatory typed transaction scopes (including reads), rollback-only state and owned transaction leases, RLS and scoped roles, bounded pools and transactional outbox. See [database integrity design](specification/database-integrity.md). No shipped PostgreSQL runtime yet.

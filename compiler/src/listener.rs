@@ -34,6 +34,7 @@ pub fn check(
         || !f.args.is_empty()
         || f.result.name != "Unit"
         || !f.throws.is_empty()
+        || f.requires.is_some()
         || f.ensures.is_some()
         || f.body.len() != 1
     {
@@ -165,6 +166,7 @@ pub fn check(
             args: vec![],
             result: Type::Unit,
             throws: vec![],
+            requires: None,
             locals: 0,
             scratch: 0,
             arena_slots: vec![],

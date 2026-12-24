@@ -23,14 +23,17 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.15: Exact one-shot loopback TCP listener | **Complete (experimental)** | Manifest one approved port, literal source entry, trusted loopback provisioning, descriptor isolation, exact kernel filter and real TCP denial tests |
 | Broader capability security | Planned | General inbound/outbound destinations, multiple ports, filesystem scopes, package attenuation; fail-closed OS enforcement |
 | 0.20: Exhaustive finite typed-IR postconditions | **Complete (experimental)** | Complete Bool/Int8/UInt8 domain enumeration, exact checked semantics, deterministic counterexamples and source-bound proof evidence |
-| Broader formal verification | Planned | Preconditions/caller obligations, general verification conditions, SMT, refinement types and contracts; no silently unresolved proofs |
+| 0.21: Total finite preconditions & native entry guard | **Complete (experimental)** | Complete requires domain, nonempty admitted set, conditional proof, native fatal guard for all calls and exact evidence |
+| Broader formal verification | Planned | Static caller obligations, general verification conditions, SMT, refinement types and contracts; no silently unresolved proofs |
 | 0.16: Bounded loopback HTTP root response | **Complete (experimental)** | Strict GET / HTTP/1.1 request subset, exact headers/framing, bounded partial I/O, manifest policy and native kernel tests |
 | 0.17: Single compile-time embedded HTML asset | **Complete (experimental)** | Explicit sibling path, immutable snapshot, SHA-256 and read-only evidence, real bounded 16KiB native HTML response, no runtime filesystem |
 | 0.18: Bounded sequential embedded HTML connections | **Complete (experimental)** | Literal count1–16, exact fd4 closure/reset, failure isolation and actual native multiple-client tests |
 | 0.19: Three-asset static website | **Complete (experimental)** | Explicit HTML/CSS/JS snapshots, exact native route table, MIME/length, read-only asset manifest, finite connections |
 | Native web | Planned | General asset directories, routes, cache/compression, concurrent/long-running serving, typed APIs, TLS, SSR and browser target |
-| Native PostgreSQL | Planned | Audited secure connection, typed queries, migrations, bounded pooling and actual RLS/tenant tests |
+| Native PostgreSQL | Next / planned | Strict model and deterministic DDL, parsed typed parameterized SQL only, mandatory typed transaction scopes, audited secure connection, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |
 
 See [the detailed feature matrix and engineering roadmap](specification/roadmap.md), [security model](specification/security.md), [web architecture](specification/web.md), [database architecture](specification/database.md), and [all requirements](requirements/acceptance-map.md). High-stakes guarantees require independent review; new capabilities are never enabled until enforcement and negative tests pass.
+
+[Mandatory database integrity requirements](specification/database-integrity.md) expand the PostgreSQL release gates. No raw executable SQL strings in normal code. All query execution, including reads, scoped to checked transaction ownership and database capabilities.

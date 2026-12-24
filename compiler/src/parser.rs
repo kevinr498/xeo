@@ -350,6 +350,11 @@ impl Parser {
                 }
             }
         }
+        let requires = if self.eat(&T::Requires) {
+            Some(self.expression(0)?)
+        } else {
+            None
+        };
         let ensures = if self.eat(&T::Ensures) {
             Some(self.expression(0)?)
         } else {
@@ -363,6 +368,7 @@ impl Parser {
             args,
             result,
             throws,
+            requires,
             ensures,
             body,
             span: start..end,

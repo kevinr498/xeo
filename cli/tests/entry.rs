@@ -1241,3 +1241,102 @@ fn finite_postcondition_cli_enforces_all_entrypoints_and_binds_exact_proof_evide
         .windows(b"XEO_FINITE_PROOF_V1".len())
         .any(|w| w == b"XEO_FINITE_PROOF_V1"));
 }
+
+#[test]
+fn finite_requires_cli_v2_evidence_and_fatal_gate_vs_compile_failure() {
+    let d = Dir::new();
+    let src = d.0.join("conditional.xeo");
+    let good="import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn plain(x:Bool)->Bool ensures result==x{return x} fn main(){io.println(inc(UInt8(254)))}";
+    fs::write(&src, good).unwrap();
+    for entry in ["verify", "check"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("255 admitted, 1 excluded")
+                && stdout.contains("mandatory native precondition gate")
+        );
+    }
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let exe = d.0.join("build/conditional");
+    let report = d.0.join("build/conditional.verification.json");
+    let provenance = d.0.join("build/conditional.provenance.json");
+    let bytes = fs::read(&exe).unwrap();
+    let r = fs::read_to_string(&report).unwrap();
+    let source_hash = hash(&src);
+    assert_eq!(field(&r, "source_sha256"), source_hash);
+    assert_eq!(field(&r, "executable_sha256"), hash(&exe));
+    assert!(
+        r.contains("\"total_valuations\": 258")
+            && r.contains("\"total_admitted\": 257")
+            && r.contains("\"total_excluded\": 1")
+            && r.contains("\"precondition_failure_exit\": 78")
+            && r.contains("\"total_requires_evaluated_nodes\": 768")
+            && r.contains("\"total_evaluated_nodes\": 2306")
+    );
+    let canonical=format!("xeo-finite-model-v2\nsource.sha256={source_hash}\nmodel=checked-typed-ir\ninc\tx:UInt8\tUInt8\ttrue\t256\t255\t1\t768\t9\t2298\nplain\tx:Bool\tBool\tfalse\t2\t2\t0\t0\t4\t8\n");
+    let path = d.0.join("canonical");
+    fs::write(&path, &canonical).unwrap();
+    let sha = hash(&path);
+    assert_eq!(field(&r, "proof_evidence_sha256"), sha);
+    assert_eq!(
+        field(
+            &fs::read_to_string(&provenance).unwrap(),
+            "finite_proof_evidence_sha256"
+        ),
+        sha
+    );
+    let marker = format!("XEO_FINITE_PROOF_V2\0{canonical}\0{sha}\0");
+    assert!(bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&exe).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(&report).unwrap(), r);
+    let out = cmd().arg("run").arg(&src).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"255\n");
+    // A well-proved conditional contract permits compilation even if an
+    // unverified caller passes excluded data, but actual callee gate rejects.
+    let excluded = good.replace("UInt8(254)", "UInt8(255)");
+    fs::write(&src, &excluded).unwrap();
+    assert!(cmd()
+        .arg("verify")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let out = cmd().arg("run").arg(&src).output().unwrap();
+    assert_eq!(out.status.code(), Some(78));
+    assert!(out.stdout.is_empty());
+    let last = fs::read(&exe).unwrap();
+    let report_last = fs::read_to_string(&report).unwrap();
+    let invalid = good.replace("x<255", "x<=255");
+    fs::write(&src, &invalid).unwrap();
+    for entry in ["check", "verify", "build", "run"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("VERIFY-002") && err.contains("x=255") && err.contains("body traps"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("VERIFY-002"));
+    assert_eq!(fs::read(&exe).unwrap(), last);
+    assert_eq!(fs::read_to_string(&report).unwrap(), report_last);
+}

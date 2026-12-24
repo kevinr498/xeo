@@ -48,6 +48,10 @@ pub fn generate(program: &ir::Program) -> String {
     )
     .unwrap();
     g.out.push_str(".Lstartup_fail:\n  mov edi, 125\n  jmp .Lexit\n.Larithmetic_fail:\n  mov edi, 70\n  jmp .Lexit\n.Lio_fail:\n  mov edi, 74\n.Lexit:\n  mov eax, 60\n  syscall\n  ud2\n");
+    if program.functions.iter().any(|f| f.requires.is_some()) {
+        g.out
+            .push_str(".Lcontract_fail:\n  mov edi, 78\n  jmp .Lexit\n");
+    }
     for (i, f) in program.functions.iter().enumerate() {
         g.function(i, f)
     }
@@ -265,6 +269,13 @@ impl Generator {
                 ))
             }
             slot += ty.words();
+        }
+        if let Some(predicate) = &f.requires {
+            // Always guard at callee entry, not merely known call sites. All
+            // immutable parameter slots now contain canonical typed values.
+            self.expr(predicate);
+            self.emit("test rax, rax");
+            self.emit("jz .Lcontract_fail");
         }
         self.stmts(&f.body);
         if f.result == Type::Unit {

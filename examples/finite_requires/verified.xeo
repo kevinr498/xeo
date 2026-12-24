@@ -1,0 +1,17 @@
+import std.io
+fn increment(x: UInt8) -> UInt8
+    requires x < 255
+    ensures result > x && UInt16(result) == UInt16(x) + 1
+{
+    return x + 1
+}
+fn divide(a: UInt8, b: UInt8) -> UInt8
+    requires b != 0
+    ensures result <= a
+{
+    return a / b
+}
+fn main() {
+    io.println(increment(UInt8(254)))
+    io.println(divide(UInt8(42), UInt8(2)))
+}

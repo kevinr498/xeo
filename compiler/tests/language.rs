@@ -1655,7 +1655,7 @@ fn finite_postconditions_reject_counterexamples_runtime_traps_and_unsupported_pa
         "type Err=distinct Int fn f()->Bool throws Err ensures true{return true} fn main(){}",
         "type ID=distinct UInt8 fn f(x:UInt8)->UInt8 ensures true{return unwrap(ID(x))} fn main(){}",
         "fn f(x:UInt8)->Bool ensures true{return x < UInt16(255)} fn main(){}",
-        "fn f(x:UInt8)->UInt8 requires x>0 ensures true{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires x>0{return x} fn main(){}",
     ] {assert!(xeo_compiler::check(src).is_err(),"unsupported accepted: {src}");}
     let m = xeo_compiler::manifest::Manifest::parse(
         "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]",
@@ -1687,5 +1687,127 @@ fn finite_postcondition_budget_is_conservative_and_fail_closed() {
         })
         .collect::<String>()
         + "fn main(){}";
+    assert_eq!(xeo_compiler::check(&src).unwrap_err().code, "VERIFY-003");
+}
+
+#[test]
+fn finite_requires_total_domain_nonvacuous_conditional_counts() {
+    let src = r#"fn increment(x:UInt8)->UInt8 requires x<255 ensures result>x {return x+1}
+        fn divide(a:UInt8,b:UInt8)->UInt8 requires b!=0 ensures result<=a {return a/b}
+        fn guard(x:UInt8)->UInt8 requires x!=0 && 255/x>0 ensures result>0 {return 255/x}
+        fn signed(x:Int8)->Int8 requires x != -128 ensures result == -x {return -x}
+        fn constant()->Bool requires true ensures result {return true}
+        fn ordinary(x:Bool)->Bool ensures result==x {return x}
+        fn main(){}"#;
+    let ir = xeo_compiler::check(src).unwrap();
+    let counts = ir
+        .proofs
+        .iter()
+        .map(|p| (p.valuations, p.admitted, p.excluded, p.has_requires))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        [
+            (256, 255, 1, true),
+            (65536, 65280, 256, true),
+            (256, 255, 1, true),
+            (256, 255, 1, true),
+            (1, 1, 0, true),
+            (2, 2, 0, false)
+        ]
+    );
+    assert_eq!(ir.proofs[0].requires_evaluated_nodes, 768);
+    assert_eq!(ir.proofs[1].requires_evaluated_nodes, 196608);
+    assert!(ir.proofs[2].requires_evaluated_nodes < 256 * 9);
+    assert_eq!(ir.proofs[5].requires_evaluated_nodes, 0);
+    for p in &ir.proofs {
+        assert_eq!(p.admitted + p.excluded, p.valuations);
+        assert!(p.evaluated_nodes <= p.valuations * p.expression_nodes);
+    }
+    assert!(ir.functions[0].requires.is_some());
+    assert_eq!(ir.functions[0].locals, 1);
+    assert!(ir.functions[5].requires.is_none());
+}
+#[test]
+fn finite_requires_rejects_traps_vacuity_and_unsupported_syntax() {
+    for (src, reason, input) in [
+        (
+            "fn f(x:UInt8)->UInt8 requires x<255 || x+1>0 ensures true{return x} fn main(){}",
+            "precondition traps",
+            "x=255",
+        ),
+        (
+            "fn f(x:UInt8)->UInt8 requires x/0>0 ensures true{return x} fn main(){}",
+            "precondition traps",
+            "x=0",
+        ),
+        (
+            "fn f(x:UInt8)->UInt8 requires x>255 ensures true{return x} fn main(){}",
+            "vacuous proof rejected",
+            "admits no finite input",
+        ),
+        (
+            "fn f()->Bool requires false ensures true{return true} fn main(){}",
+            "vacuous proof rejected",
+            "admits no finite input",
+        ),
+        (
+            "fn f(x:UInt8)->UInt8 requires x>0 ensures result!=255{return x} fn main(){}",
+            "postcondition is false",
+            "x=255",
+        ),
+        (
+            "fn f(x:UInt8)->UInt8 requires x>0 ensures true{return x+1} fn main(){}",
+            "body traps",
+            "x=255",
+        ),
+        (
+            "fn f(x:UInt8)->UInt8 requires x>0 ensures result/(x-1)>0{return x} fn main(){}",
+            "postcondition traps",
+            "x=1",
+        ),
+        (
+            "fn f(x:Int8)->Int8 requires x%-1==0 ensures true{return x} fn main(){}",
+            "precondition traps",
+            "x=-128",
+        ),
+    ] {
+        let d = xeo_compiler::check(src).unwrap_err();
+        assert_eq!(d.code, "VERIFY-002", "{d:?}");
+        assert!(
+            d.message.contains(reason) && d.message.contains(input),
+            "{d:?}"
+        );
+    }
+    for src in [
+        "fn f(x:UInt8)->UInt8 requires x>0{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true requires x>0{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires true requires true ensures true{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires x ensures true{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires result>0 ensures true{return x} fn main(){}",
+        "fn f(result:UInt8)->UInt8 requires true ensures true{return result} fn main(){}",
+        "fn f(a:UInt8,b:UInt8,c:UInt8)->UInt8 requires true ensures true{return a} fn main(){}",
+        "fn f(x:Int)->Int requires true ensures true{return x} fn main(){}",
+        "fn f<T>(x:T)->T requires true ensures true{return x} fn main(){let z=f::<UInt8>(1)}",
+        "fn main() requires true ensures true{}",
+        "type E=distinct Int fn f(x:UInt8)->UInt8 throws E requires true ensures true{return x} fn main(){}",
+        "fn helper()->Bool{return true} fn f(x:UInt8)->UInt8 requires true || helper() ensures true{return x} fn main(){}",
+        "fn helper()->UInt8{return 1} fn f(x:UInt8)->UInt8 requires x==0 ensures true{return helper()} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires true ensures true{let y=x return y} fn main(){}",
+    ]{assert!(xeo_compiler::check(src).is_err(),"unsupported accepted: {src}");}
+    let m = xeo_compiler::manifest::Manifest::parse(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]",
+    )
+    .unwrap();
+    assert!(xeo_compiler::check_with_manifest(
+        "import std.web fn main() requires true ensures true{web.serve(8080,\"x\")}",
+        Some(&m)
+    )
+    .is_err());
+}
+#[test]
+fn finite_requires_budget_charges_all_inputs_even_if_almost_all_excluded() {
+    let dead = vec!["true"; 60].join(" && ");
+    let src=(0..3).map(|i|format!("fn f{i}(a:UInt8,b:UInt8)->Bool requires a==0 && b==0 ensures true || ({dead}) {{return true}} ")).collect::<String>()+"fn main(){}";
     assert_eq!(xeo_compiler::check(&src).unwrap_err().code, "VERIFY-003");
 }

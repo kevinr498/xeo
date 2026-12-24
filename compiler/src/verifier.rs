@@ -16,6 +16,10 @@ pub struct Proof {
     pub parameters: Vec<(String, Type)>,
     pub return_type: Type,
     pub valuations: usize,
+    pub admitted: usize,
+    pub excluded: usize,
+    pub has_requires: bool,
+    pub requires_evaluated_nodes: usize,
     pub expression_nodes: usize,
     pub evaluated_nodes: usize,
 }
@@ -194,14 +198,20 @@ pub fn verify(
     args: &[Type],
     ret: &Type,
     body: &ir::Expr,
+    pre: Option<&ir::Expr>,
     post: &ir::Expr,
     budget: &mut Budget,
 ) -> Result<Proof> {
     validate_signature(f, args, ret)?;
     let mut locals = args.to_vec();
     locals.push(ret.clone());
+    let pre_nodes = pre
+        .map(|e| shape(e, args))
+        .transpose()
+        .map_err(|e| unsupported(f, e))?
+        .unwrap_or(0);
     let n = shape(body, args)
-        .and_then(|a| shape(post, &locals).map(|b| a + b))
+        .and_then(|a| shape(post, &locals).map(|b| a + b + pre_nodes))
         .map_err(|e| unsupported(f, e))?;
     let domains = args.iter().map(domain).collect::<Vec<_>>();
     let valuations = domains.iter().map(Vec::len).product::<usize>();
@@ -220,6 +230,8 @@ pub fn verify(
     budget.obligations += 1;
     budget.nodes += required;
     let mut evaluated = 0;
+    let mut admitted = 0;
+    let mut pre_steps = 0;
     let mut steps = 0;
     for index in 0..valuations {
         let mut combination = index;
@@ -237,6 +249,28 @@ pub fn verify(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        evaluated += 1;
+        if let Some(predicate) = pre {
+            let before = steps;
+            let allowed = eval(predicate, &values, &mut steps)
+                .and_then(boolean)
+                .map_err(|trap| {
+                    Diagnostic::new(
+                        "VERIFY-002",
+                        format!(
+                            "{} counterexample ({}): precondition traps: {trap}",
+                            f.name,
+                            input(&values)
+                        ),
+                        f.requires.as_ref().unwrap().span.clone(),
+                    )
+                })?;
+            pre_steps += steps - before;
+            if !allowed {
+                continue;
+            }
+        }
+        admitted += 1;
         let result = eval(body, &values, &mut steps).map_err(|trap| {
             Diagnostic::new(
                 "VERIFY-002",
@@ -273,7 +307,16 @@ pub fn verify(
                 f.ensures.as_ref().unwrap().span.clone(),
             ));
         }
-        evaluated += 1;
+    }
+    if admitted == 0 {
+        return Err(Diagnostic::new(
+            "VERIFY-002",
+            format!(
+                "{}: precondition admits no finite input; vacuous proof rejected",
+                f.name
+            ),
+            f.requires.as_ref().unwrap().span.clone(),
+        ));
     }
     debug_assert_eq!(evaluated, valuations);
     debug_assert!(steps <= required);
@@ -287,6 +330,10 @@ pub fn verify(
             .collect(),
         return_type: ret.clone(),
         valuations: evaluated,
+        admitted,
+        excluded: evaluated - admitted,
+        has_requires: pre.is_some(),
+        requires_evaluated_nodes: pre_steps,
         expression_nodes: n,
         evaluated_nodes: steps,
     })

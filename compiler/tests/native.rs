@@ -11,6 +11,11 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 // Do not let another native fixture acquire a port while a generated server
 // is assembling/linking or while a fixture's client connection is active.
 static NETWORK_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Rust's parallel test threads share this process's descriptors. Even with
+// CLOEXEC, a concurrent fork can temporarily retain a just-released listener
+// reservation until its child execs. Serialize *all* child creation in this
+// test binary, including release+spawn, not merely network-test bodies.
+static PROCESS_SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // Reserve outside the host's outbound ephemeral source-port range. A
 // dropped bind(0) reservation can otherwise be claimed immediately by an
 // unrelated outbound connection (including another test's loopback client).
@@ -118,6 +123,7 @@ fn link_asm(text: &str) -> (Dir, PathBuf) {
     let o = dir.0.join("a.o");
     let exe = dir.0.join("native");
     fs::write(&a, text).unwrap();
+    let _spawn_guard = PROCESS_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     let r = Command::new("as")
         .arg("--64")
         .arg("-o")
@@ -146,8 +152,17 @@ fn link_asm(text: &str) -> (Dir, PathBuf) {
 }
 fn run_asm(text: &str) -> Output {
     let (_dir, exe) = link_asm(text);
-    release_reserved_port();
-    Command::new(&exe).output().unwrap()
+    let child = {
+        let _spawn_guard = PROCESS_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        release_reserved_port();
+        Command::new(&exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
 }
 fn run(s: &str) -> Output {
     run_asm(&assembly(s).unwrap().1)
@@ -1492,7 +1507,7 @@ fn listener_asm(port: u16) -> String {
 // code, so a probe that never reached the seccomp boundary cannot be confused
 // with a filter failure. Production assembly and the actual startup tests
 // are unchanged.
-fn run_probe_asm(text: &str) -> Output {
+fn diagnostic_listener_startup(text: &str) -> String {
     let marker = "  # No application code or arbitrary syscall execution beyond this point.";
     let (pre, post) = text
         .split_once(marker)
@@ -1516,16 +1531,24 @@ fn run_probe_asm(text: &str) -> Output {
     instrumented.push_str(post);
     let old = ".Lstartup_fail:\n";
     instrumented = instrumented.replacen(old, &format!("{labels}{old}"), 1);
-    // The security probe is solely about the post-sandbox filter. Bind an
-    // atomically allocated kernel ephemeral port in its TEST-ONLY startup;
-    // production exact-port provisioning is tested separately unchanged.
-    let address = instrumented
+    instrumented
+}
+fn instrument_listener_startup(text: &str) -> String {
+    atomic_listener_port(&diagnostic_listener_startup(text))
+}
+// For isolated startup/timeout/filter fixtures only, use a kernel-allocated
+// loopback port. Exact manifest-approved port binding is exercised by actual
+// client tests and the unmodified occupied-port startup test.
+fn atomic_listener_port(text: &str) -> String {
+    let address = text
         .lines()
         .find(|line| line.starts_with("  .byte ") && line.ends_with(", 127, 0, 0, 1"))
-        .expect("missing listener sockaddr")
-        .to_owned();
-    assert_eq!(instrumented.matches(&address).count(), 1);
-    instrumented = instrumented.replacen(&address, "  .byte 0, 0, 127, 0, 0, 1", 1);
+        .expect("missing listener sockaddr");
+    assert_eq!(text.matches(address).count(), 1);
+    text.replacen(address, "  .byte 0, 0, 127, 0, 0, 1", 1)
+}
+fn run_probe_asm(text: &str) -> Output {
+    let instrumented = instrument_listener_startup(text);
     let result = run_asm(&instrumented);
     assert!(!matches!(result.status.code(),Some(101..=109)),"native probe startup failed at stage {:?} (1=no_new_privs,2..4=stdio,5=close_range,6=socket,7=bind,8=listen,9=seccomp)",result.status.code());
     result
@@ -1616,16 +1639,28 @@ fn listener_startup_conflict_and_timeout_fail_closed() {
     let occupied = reserve_test_port();
     let asm = listener_asm(occupied.local_addr().unwrap().port());
     assert_eq!(run_asm(&asm).status.code(), Some(125));
-    let asm = listener_asm(free_loopback_port());
-    assert_eq!(run_asm(&asm).status.code(), Some(75));
-    let asm = listener_asm(free_loopback_port());
+    // The idle and invalid-seccomp fixtures do not need a client or any
+    // particular port. Atomically allocate in their test-only sockaddr.
+    let asm = listener_asm(12345);
+    assert_eq!(run_probe_asm(&asm).status.code(), Some(75));
     let invalid = asm.replacen(
         "  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]",
         "  mov esi, 99\n  lea rdx, [rip + .Lseccomp_program]",
         1,
     );
     assert_ne!(invalid, asm);
-    assert_eq!(run_asm(&invalid).status.code(), Some(125));
+    // Distinguish the ninth startup branch (seccomp installation) from
+    // earlier socket/bind failures, then retain the real fatal125 check.
+    assert_eq!(
+        run_asm(&instrument_listener_startup(&invalid))
+            .status
+            .code(),
+        Some(109)
+    );
+    assert_eq!(
+        run_asm(&atomic_listener_port(&invalid)).status.code(),
+        Some(125)
+    );
 }
 
 fn http_asm(port: u16, body: &str) -> String {
@@ -1652,9 +1687,12 @@ fn http_exchange(
         thread,
         time::{Duration, Instant},
     };
-    let (_d, exe) = link_asm(asm);
-    release_reserved_port();
-    let mut child = Command::new(exe).spawn().unwrap();
+    let (_d, exe) = link_asm(&diagnostic_listener_startup(asm));
+    let mut child = {
+        let _spawn_guard = PROCESS_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        release_reserved_port();
+        Command::new(exe).spawn().unwrap()
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut peer = loop {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
@@ -1983,9 +2021,12 @@ fn many_exchange(
         thread,
         time::{Duration, Instant},
     };
-    let (_d, exe) = link_asm(asm);
-    release_reserved_port();
-    let mut child = Command::new(exe).spawn().unwrap();
+    let (_d, exe) = link_asm(&diagnostic_listener_startup(asm));
+    let mut child = {
+        let _spawn_guard = PROCESS_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        release_reserved_port();
+        Command::new(exe).spawn().unwrap()
+    };
     let mut replies = Vec::new();
     for request in requests {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2301,4 +2342,61 @@ fn native_verified_functions_agree_with_all_finite_valuations() {
         out.stdout,
         b"65536\n256\nverified native differential complete\n"
     );
+}
+
+#[test]
+fn native_precondition_gate_matches_all_admitted_inputs() {
+    let src = r#"import std.io
+        fn divide(a:UInt8,b:UInt8)->UInt8
+            requires b!=0 ensures result<=a
+        {return a/b}
+        fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x {return x+1}
+        fn signed(x:Int8)->Int8 requires x!=-128 ensures result == -x {return -x}
+        fn main(){
+            var a:UInt16=0
+            var checked:UInt32=0
+            while a<256{
+                var b:UInt16=1
+                while b<256{if UInt16(divide(UInt8(a),UInt8(b))) != a/b{io.println("mismatch");return;}checked+=1 b+=1}
+                a+=1
+            }
+            var x:UInt16=0
+            while x<255{if UInt16(inc(UInt8(x))) != x+1{io.println("increment mismatch");return;}x+=1}
+            var s:Int16=-127
+            while s<=127{if Int16(signed(Int8(s))) != -s{io.println("signed mismatch");return;}s+=1}
+            io.println(checked)
+            io.println("admitted native differential complete")
+        }"#;
+    let (ir, asm) = assembly(src).unwrap();
+    assert_eq!(
+        ir.proofs.iter().map(|p| p.admitted).collect::<Vec<_>>(),
+        [65280, 255, 255]
+    );
+    assert_eq!(asm.matches("jz .Lcontract_fail").count(), 3);
+    let out = run_asm(&asm);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"65280\nadmitted native differential complete\n"
+    );
+}
+#[test]
+fn native_false_precondition_is_fatal_before_body_even_from_other_callers() {
+    let bads=[
+        "import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(\"before\") io.println(inc(UInt8(255))) io.println(\"after\")}",
+        "import std.io fn div(a:UInt8,b:UInt8)->UInt8 requires b!=0 ensures result<=a{return a/b} fn relay(x:UInt8)->UInt8{return div(UInt8(1),x)} fn main(){io.println(\"before\") io.println(relay(UInt8(0)))}",
+        "import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn invoke<T>(v:T)->UInt8{return inc(UInt8(v))} fn main(){io.println(\"before\") io.println(invoke::<UInt8>(255))}",
+        "import std.io type E=distinct Int fn fail() throws E{throw E(1)} fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(\"before\") try{io.println(inc(UInt8(255))) fail()}catch E{io.println(\"caught\")}}",
+        "import std.io fn arg()->UInt8{io.println(\"before\") return 255} fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(inc(arg()))}",
+    ];
+    for src in bads {
+        let out = run(src);
+        assert_eq!(out.status.code(), Some(78), "{src}: {:?}", out.status);
+        assert_eq!(out.stdout, b"before\n");
+    }
+    let valid=run("import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(inc(UInt8(254)))}");
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, b"255\n");
+    let bad=run("fn guarded(x:Int8)->Int8 requires x!=-128 ensures result == -x{return -x} fn main(){let z=guarded(Int8(-128))}");
+    assert_eq!(bad.status.code(), Some(78));
 }

@@ -1,0 +1,56 @@
+# Database integrity and executable SQL boundary — mandatory design requirements
+
+Status: **target specification, not implemented database guarantees**. Complements [native database architecture](database.md), requirements 40–60 and capability/verification rules. PostgreSQL is the reference. The database layer is part of the language/compiler and trusted modular runtime, not an optional convention. Security guarantees describe supported interfaces and documented assumptions, not immunity to every database or application vulnerability.
+
+## SQL instructions are not strings
+
+Ordinary application strings never become executable SQL. There is no raw SQL-string execution endpoint, unchecked interpolation, concatenation, dynamic arbitrary identifier or multi-statement escape hatch. Design direction:
+
+```xeo
+transaction db(read_only: true) {
+    let customers = db.query {
+        SELECT id, name, email
+        FROM customers
+        WHERE name = $name
+    }.all()
+}
+```
+
+Syntax is illustrative until grammar is specified/tested. Native parser resolves queries against a versioned schema; validates table/column/relationships, nominal identifier identity, nullability and cardinality, projection and operation/capability. Compile deterministic SQL from trusted typed IR, with PostgreSQL extended protocol Parse/Bind/Execute and separately typed bound parameter values. No user input interpreted as instructions. Dynamic sorting only statically enumerated typed column references and directions resolved to approved query shapes. Constrain any future procedure calls to approved typed signatures; the compiler does not prove the internals of external SQL routines or protect malicious DB extensions.
+
+Acceptance: reject raw SQL string execution, concatenation/interpolation, dynamic user identifiers, unknown columns, incompatible typed/nominal values, unsupported multi-statements. Real PostgreSQL tests confirm input with SQL syntax is bound data, never executed; no string-to-SQL bypass through other ordinary language interfaces. Avoid claims of universal SQL-injection immunity: guarantees limited to supported parameterized APIs, vetted procedures, trusted compiler/runtime and DB roles; no arbitrary external SQL capability.
+
+## Mandatory transaction ownership and cleanup
+
+Every ordinary database operation, including read-only query, occurs in an explicit or compiler-generated scoped transaction. Autocommit outside a transaction is not an application escape hatch. Read-only scope must not mutate or acquire undeclared write privileges. Writes require a write-capable typed handle. Administrative/schema operations are separately scoped and use a distinct migration identity.
+
+```xeo
+fn createInvoice(tx: &mut Transaction<Write>, customer: CustomerId, amount: Money)
+    -> Invoice throws DatabaseError
+{
+    return tx.insert Invoice { customerId: customer, amount: amount }
+}
+```
+
+Transaction handles affine ownership-managed resources, never forgeable, duplicable, leaked across requests/scopes, or usable after commit/rollback. Specify state machine Active, RollbackOnly, Committed, RolledBack, UnknownOutcome. Commit/rollback consume appropriate state; reject double resolution and reuse. Scope manages exactly one leased DB connection; successful block commits only Active, on recoverable failure roll back before propagation to outer catch. If a PostgreSQL operation or language exception fails anywhere within a transaction, catching it inside cannot permit accidental commit; mark rollback-only before the catch. An Err or declared failed result from the transaction rolls back. Early control transfer out of the transaction without its explicit successful completion also rolls back; future syntax and type checking must distinguish it from successful completion. Only explicitly modeled and confirmed savepoint rollback can restore a valid sub-scope. Test insert customer then fail before invoice creation, including language error caught inside transaction, and confirm zero retained rows after rollback before reaching outer handler. On cancellation/deadline/network failure, cleanly resolve or discard connection; never return unresolved transaction or unverified session state to pool. Ambiguous commit outcome is typed UnknownOutcome, not falsely reported rollback or success. Fatal process-level termination cannot guarantee client-side rollback, but PostgreSQL disconnection semantics and subsequent outcome reconciliation matter. No silent retry or production DDL at startup.
+
+## Concurrency and financial integrity
+
+Expose typed read committed/repeatable read/serializable and read-only, explicit locking, optimistic versions, checked atomic increments/decrements and financial arithmetic, declared unique/foreign key/check/refinement constraints, deadlock/error typing, scoped deadlines, bounded retries and idempotency. Retry only explicit retry-safe operations with an enforced policy; do not replay non-idempotent payments, email, uncertain commits or external effects. Cross-tenant records protected by authorized tenant identity, tenant-key composite FKs/unique indexes, DB role and RLS/FORCE RLS where appropriate; no implicit cross-tenant admin or client-supplied tenant authority. Schema fingerprint/range and migration checks fail closed; never destructive auto-apply.
+
+## Durable external effects
+
+A transactional outbox records typed events, email requests, webhooks and queue messages within the same PostgreSQL transaction. Dispatch only after commit, retry with durable idempotency keys and receiver deduplication where supported; track ambiguous delivery and compensating actions. External services do not universally participate in a database transaction; do not assert atomic external effect or universal exactly-once delivery. Prohibit unmanaged external effects in retryable DB scopes. Tests use failure windows before/after commit and dispatch, duplicate redelivery, network failure and reconciliation.
+
+## Formal properties and real evidence
+
+Support verified conservation, nonnegative balances, valid state transitions, authorization, tenant isolation, idempotency and resource lifetime where model plus real enforcement suffice. Require explicit isolation level, concurrent transaction/external writer assumptions, schema constraints, trust boundary, and scope of proof. Never claim in-memory-only proof establishes actual DB invariant. Compiler/type validation, database constraints and RLS, guarded runtime operations, concurrency isolation, formal proof all separate and identified in report.
+
+Implementation order:
+1. Compiler-parsed model-only unit, strict nominal types/nullability, deterministic reviewable PostgreSQL DDL and schema snapshot; validate generated constraints against real temporary PostgreSQL.
+2. Compile-time typed relational query grammar and trusted SQL/parameter metadata, reject unsupported queries and raw strings; actual DB syntax/type compatibility tested.
+3. Secure capability-limited native PostgreSQL connection/typed protocol using established audited protocol/TLS components, actual extended-protocol parameter binding and result decoding. Explicit scoped read-only and write transactions with owned resource state and rollback handling. No real app-level execution until secure gates work. Network/role/TLS real tests.
+4. Migration planner and separate elevated identity, schema drift and compatibility; no automatic destructive changes. Real schema and RLS tests, ownership, cancellation and connection cleanup; bounded pooling and fleet limits.
+5. Isolation/locks/retries/outbox/idempotency + formal DB invariants with actual PostgreSQL failure/concurrency tests. Independent security review before any production assurance.
+
+These are implementation gates, not claims of shipped support. Model/schema artifacts are not executable query/transaction runtime. A compromised credential, PostgreSQL bug, unsafe stored procedure, untrusted host or incorrect business specification remains a possible failure. Never disable security for benchmarks.

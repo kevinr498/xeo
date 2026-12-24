@@ -271,7 +271,13 @@ pub fn embed_finite_proof(
     {
         return Err("error[VERIFY-004]: invalid proof evidence digest".into());
     }
-    let mut evidence = b"XEO_FINITE_PROOF_V1\0".to_vec();
+    let mut evidence = if canonical.starts_with(b"xeo-finite-model-v2\n") {
+        b"XEO_FINITE_PROOF_V2\0".to_vec()
+    } else if canonical.starts_with(b"xeo-finite-model-v1\n") {
+        b"XEO_FINITE_PROOF_V1\0".to_vec()
+    } else {
+        return Err("error[VERIFY-004]: unsupported proof evidence format".into());
+    };
     evidence.extend_from_slice(canonical);
     evidence.push(0);
     evidence.extend_from_slice(hash.as_bytes());

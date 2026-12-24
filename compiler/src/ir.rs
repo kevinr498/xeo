@@ -35,6 +35,8 @@ pub struct Function {
     pub args: Vec<Type>,
     pub result: Type,
     pub throws: Vec<usize>,
+    /// Verified total predicate evaluated at every native callee entry.
+    pub requires: Option<Expr>,
     // Total qword count, not variable count.
     pub locals: usize,
     pub scratch: usize,
