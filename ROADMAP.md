@@ -52,6 +52,7 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.41: Explicit reviewed migration execution and status | **Complete (experimental ordinary only)** | Separate restricted owner, TLS, actual catalog/history/lock gate, committed DDL + history and verified read-only status/replay |
 | 0.42: Ordinary application role authority guard | **Complete (experimental)** | Actual PG17 role/owner/unused privilege denial across five entrypoints, ordinary tenant profile bypass refused, real adversarial native/direct-host checks |
 | 0.43: Explicit reviewed tenant migration/status | **Complete (experimental bounded)** | Separate non-tenant migration owner and actual FORCE RLS/catalog preservation, history, distinct A/B postmigration data and access tests |
+| 0.44: Compiler-sealed transactional outbox | **Complete (experimental ordinary host enqueue)** | Exact event/key identities, sealed final enqueue with business writes, actual table catalog and lock gate, duplicate rollback and independent visibility tests; no dispatch |
 | Native Xeo PostgreSQL | Next / planned | General typed reads/writes, query expressions and calls, application capabilities, mandatory owned transaction scopes and broader DML, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

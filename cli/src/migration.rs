@@ -298,6 +298,8 @@ pub(super) fn apply(read_only: bool, args: &[OsString]) -> Result<i32, String> {
     let (diff, sql_hash, plan_hash, _) = review(&old, &new)?;
     if flags["--plan-sha256"].to_str() != Some(&plan_hash)
         || diff.status() != "planned"
+        || old.schema.has_outbox()
+        || new.schema.has_outbox()
         || old.schema.is_tenant_scoped() != new.schema.is_tenant_scoped()
     {
         return Err(fail(

@@ -69,6 +69,18 @@ pub fn compare(old: &Schema, new: &Schema) -> Diff {
             sql: None,
         };
     }
+    if old.has_outbox() || new.has_outbox() {
+        return Diff {
+            changes: vec![Change {
+                kind: "outbox_migration_unsupported",
+                risk: Risk::Unsupported,
+                table: None,
+                field: None,
+                supported: false,
+            }],
+            sql: None,
+        };
+    }
     let mut changes = Vec::new();
     let mut sql = String::from("-- Xeo generated PostgreSQL additive migration v1; review before applying.\nBEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\n");
     let mut add = |kind, risk, table: Option<&str>, field: Option<&str>, supported| {

@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.43
+# Xeo language specification — draft 0.44
 
 **Secure by design. Correct by construction.**
 
@@ -51,6 +51,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.41 explicit ordinary live migration/status](postgresql-migration-runtime.md)
 - [Implemented 0.42 ordinary PostgreSQL application role authority](postgresql-application-role.md)
 - [Implemented 0.43 tenant-aware reviewed migration](postgresql-tenant-migration.md)
+- [Implemented 0.44 compiler-sealed transactional outbox enqueue](postgresql-outbox.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

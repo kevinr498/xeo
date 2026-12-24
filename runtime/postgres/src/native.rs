@@ -332,9 +332,9 @@ impl Connection {
     // Ordinary application roles have no DDL/ownership authority. This is
     // not a complete grant inventory or proof of hostile-admin resistance;
     // exact declared statements still come from sealed compiler plans.
-    fn application_role(&self, approved: &ApprovedLoopback) -> Result<()> {
+    fn application_role(&self, approved: &ApprovedLoopback, outbox: bool) -> Result<()> {
         self.restricted_role(approved)?;
-        application_role::verify(self, approved)
+        application_role::verify(self, approved, outbox)
     }
     fn insert(&self, bound: &BoundInsert) -> std::result::Result<(), WriteReason> {
         self.insert_mixed(bound).map_err(|e| match e {
@@ -507,7 +507,7 @@ pub fn read(
     query_name: &str,
     params: &[TypedValue],
 ) -> Result<Vec<Row>> {
-    if schema.is_tenant_scoped() {
+    if schema.is_tenant_scoped() || schema.has_outbox() {
         return Err(Error::Configuration);
     }
     let q = schema
@@ -539,7 +539,7 @@ pub fn read(
             return Err(Error::Begin);
         }
         c.read_only()?;
-        c.application_role(approved)?;
+        c.application_role(approved, false)?;
         c.query(q, params)
     })();
     match work {
@@ -583,12 +583,19 @@ struct BoundInsert {
     values: Vec<CString>,
 }
 fn bind_insert(plan: &Insert, params: &[TypedValue]) -> Result<BoundInsert> {
-    if params.len() != plan.parameters().len() {
+    bind_sealed_insert(plan.parameters(), plan.sql(), params)
+}
+fn bind_sealed_insert(
+    parameters: &[xeo_compiler::db::QueryParameter],
+    sql: String,
+    params: &[TypedValue],
+) -> Result<BoundInsert> {
+    if params.len() != parameters.len() {
         return Err(Error::ParameterCount);
     }
     let mut values = Vec::with_capacity(params.len());
     let mut oids = Vec::with_capacity(params.len());
-    for (p, want) in params.iter().zip(plan.parameters()) {
+    for (p, want) in params.iter().zip(parameters) {
         if p.ty != want.ty {
             return Err(Error::ParameterType);
         }
@@ -598,7 +605,7 @@ fn bind_insert(plan: &Insert, params: &[TypedValue]) -> Result<BoundInsert> {
         values.push(CString::new(p.value.encoded()).map_err(|_| Error::ParameterValue)?);
         oids.push(want.ty.scalar.postgres_oid());
     }
-    let sql = cstr(&plan.sql()).map_err(|_| Error::ParameterValue)?;
+    let sql = cstr(&sql).map_err(|_| Error::ParameterValue)?;
     Ok(BoundInsert { sql, oids, values })
 }
 /// Exactly two approved INSERTs, no raw SQL or later plan selection. Both
@@ -634,7 +641,7 @@ pub fn write_pair(
             return Err(WriteError::Begin);
         }
         c.transaction_mode(b"off").map_err(|_| WriteError::Begin)?;
-        c.application_role(&approved.endpoint)
+        c.application_role(&approved.endpoint, false)
             .map_err(|_| WriteError::Begin)?;
         stage = WriteStage::First;
         c.insert(&first)
@@ -723,7 +730,7 @@ pub fn begin_write(
             return Err(Error::Begin);
         }
         c.transaction_mode(b"off")?;
-        c.application_role(&approved.endpoint)?;
+        c.application_role(&approved.endpoint, false)?;
         Ok(())
     })();
     if result.is_err() {
@@ -956,16 +963,18 @@ fn begin_serializable(
     password: &Password,
     application_name: &str,
     ordinary_application: bool,
+    outbox: bool,
 ) -> MixedResult<Connection> {
     let c = Connection::connect_mode(endpoint, password, application_name)
         .map_err(MixedError::Connect)?;
-    begin_serializable_on(&c, endpoint, ordinary_application)?;
+    begin_serializable_on(&c, endpoint, ordinary_application, outbox)?;
     Ok(c)
 }
 fn begin_serializable_on(
     c: &Connection,
     endpoint: &ApprovedLoopback,
     ordinary_application: bool,
+    outbox: bool,
 ) -> MixedResult<()> {
     let mut begun = false;
     let result = (|| {
@@ -977,7 +986,7 @@ fn begin_serializable_on(
         c.transaction_mode(b"off")?;
         c.check_setting(b"SHOW transaction_isolation\0", b"serializable")?;
         if ordinary_application {
-            c.application_role(endpoint)
+            c.application_role(endpoint, outbox)
         } else {
             c.restricted_role(endpoint)
         }
@@ -999,6 +1008,7 @@ pub fn begin_read_insert(
         password,
         "xeo-experimental-read-insert",
         true,
+        false,
     )?;
     Ok(ReadInsertTransaction {
         lookup: approved.lookup.clone(),
@@ -1219,6 +1229,31 @@ pub struct OwnedTransactionPlan {
     tenant: Option<[u8; 16]>,
     state: PlanState,
 }
+// Only a sealed compiler model can supply this name. No public raw SQL
+// or caller-chosen lock mode. Quote redundantly for the host boundary.
+fn lock_outbox_target(c: &Connection, table: &str, write: bool) -> Result<()> {
+    let sql = CString::new(format!(
+        "LOCK TABLE \"public\".\"{}\" IN {} MODE",
+        table.replace('"', "\"\""),
+        if write {
+            "ROW EXCLUSIVE"
+        } else {
+            "ACCESS SHARE"
+        }
+    ))
+    .map_err(|_| Error::Begin)?;
+    if c.status() != PQTRANS_INTRANS {
+        return Err(Error::Begin);
+    }
+    let r = Reply(NonNull::new(unsafe { PQexec(c.ptr(), sql.as_ptr()) }).ok_or(Error::Begin)?);
+    if unsafe { PQresultStatus(r.0.as_ptr()) } != PGRES_COMMAND_OK
+        || !equal(unsafe { PQcmdStatus(r.0.as_ptr()) }, b"LOCK TABLE")
+        || c.status() != PQTRANS_INTRANS
+    {
+        return Err(Error::Begin);
+    }
+    Ok(())
+}
 pub fn begin_transaction_plan(
     approved: &ApprovedTransactionPlan,
     password: &Password,
@@ -1228,12 +1263,52 @@ pub fn begin_transaction_plan(
         password,
         "xeo-experimental-transaction-plan",
         true,
+        approved.outbox_schema.is_some(),
     )
     .map_err(|e| match e {
         MixedError::Connect(e) => PlanError::Connect(e),
         MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
         _ => unreachable!("private begin returns only connection or begin errors"),
     })?;
+    if let Some(schema) = &approved.outbox_schema {
+        let guard = (|| {
+            use tenant_catalog::CatalogMode;
+            // Lock each approved target in deterministic physical table order
+            // before catalog checks or business statements. A read-only
+            // target needs only ACCESS SHARE; writes need ROW EXCLUSIVE.
+            for (t, m) in schema.models().iter().enumerate() {
+                let select = approved
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s,PlanStep::Lookup(p)if p.table()==m.table));
+                let insert = approved
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s,PlanStep::Insert(p)if p.table()==m.table));
+                let enqueue = approved
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s,PlanStep::Enqueue(p)if p.table()==m.table));
+                if !(select || insert || enqueue) {
+                    continue;
+                }
+                lock_outbox_target(&c, &m.table, insert || enqueue)?;
+                let mode = if enqueue {
+                    CatalogMode::OutboxEnqueue
+                } else {
+                    CatalogMode::OutboxBusiness
+                };
+                tenant_catalog::verify_table(&c, schema, t, m, select, insert || enqueue, mode)
+                    .map_err(|_| Error::Begin)?;
+            }
+            Ok::<(), Error>(())
+        })();
+        if guard.is_err() {
+            return Err(PlanError::Begin {
+                cleanup_confirmed: c.rollback(true).is_ok(),
+            });
+        }
+    }
     Ok(OwnedTransactionPlan {
         steps: approved.steps.clone(),
         tenant: None,
@@ -1375,6 +1450,16 @@ impl OwnedTransactionPlan {
             _ => Err(MixedFailure::OutOfOrder),
         })
     }
+    /// The approved final outbox insertion. Duplicate identity/key is a
+    /// normal PostgreSQL unique violation and irreversibly poisons the scope.
+    pub fn enqueue_next(&mut self, params: &[TypedValue]) -> PlanResult<()> {
+        self.checked_step(StepKind::Enqueue, |c, step| match step {
+            PlanStep::Enqueue(p) => bind_sealed_insert(p.parameters(), p.sql(), params)
+                .map_err(MixedFailure::InsertBinding)
+                .and_then(|b| c.insert_mixed(&b)),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
     pub fn commit(self) -> PlanResult<PlanReceipt> {
         match self.state {
             PlanState::Failed {
@@ -1413,10 +1498,16 @@ impl OwnedTransactionPlan {
                     .iter()
                     .filter(|s| s.kind() == StepKind::Lookup)
                     .count();
+                let enqueues = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.kind() == StepKind::Enqueue)
+                    .count();
                 let recycled = connection.finish_committed();
                 Ok(PlanReceipt {
                     lookups,
-                    inserts: completed - lookups,
+                    inserts: completed - lookups - enqueues,
+                    enqueues,
                     recycled,
                 })
             }
@@ -1526,6 +1617,7 @@ pub fn begin_tenant_plan(
         &approved.endpoint,
         password,
         "xeo-experimental-tenant-plan",
+        false,
         false,
     )
     .map_err(|e| match e {

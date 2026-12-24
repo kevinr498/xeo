@@ -147,6 +147,7 @@ pub struct Model {
     pub fields: Vec<Field>,
     /// Present only in compiler-checked tenant-scoped schema units.
     pub tenant_key: Option<String>,
+    pub outbox: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
@@ -155,6 +156,7 @@ pub struct Schema {
     queries: Vec<Query>,
     inserts: Vec<Insert>,
     lookups: Vec<Lookup>,
+    enqueues: Vec<Enqueue>,
     tenant_nominal: Option<String>,
 }
 /// Immutable, compiler-validated INSERT plan. No public constructor or
@@ -205,8 +207,32 @@ impl Insert {
         )
     }
 }
+/// Sealed outbox-only capability; no conversion to ordinary Insert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enqueue(Insert);
+impl Enqueue {
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+    pub fn model(&self) -> &str {
+        self.0.model()
+    }
+    pub fn table(&self) -> &str {
+        self.0.table()
+    }
+    pub fn parameters(&self) -> &[QueryParameter] {
+        self.0.parameters()
+    }
+    pub fn bindings(&self) -> &[(String, usize)] {
+        self.0.bindings()
+    }
+    pub fn sql(&self) -> String {
+        self.0.sql()
+    }
+}
 #[derive(Debug)]
 struct RawInsert {
+    enqueue: bool,
     name: String,
     params: Vec<(String, String)>,
     model: String,
@@ -308,6 +334,7 @@ struct RawField {
 }
 #[derive(Debug)]
 struct RawModel {
+    outbox: bool,
     tenant_scoped: bool,
     name: String,
     table: String,
@@ -472,6 +499,18 @@ impl Parser {
                         ));
                     }
                 }
+                let outbox = matches!(&self.current().kind,T::Ident(n) if n=="outbox");
+                if outbox {
+                    self.keyword("outbox")?;
+                    self.expect(&T::At, "'@table' after @outbox")?;
+                    if tenant_scoped || application || write {
+                        return Err(err(
+                            "DB-019",
+                            "outbox is only supported in ordinary schema and trusted host plans",
+                            self.current().span.clone(),
+                        ));
+                    }
+                }
                 let span = self.keyword("table")?;
                 self.expect(&T::LParen, "'('")?;
                 let token = self.current().clone();
@@ -502,6 +541,7 @@ impl Parser {
                     }
                 }
                 models.push(RawModel {
+                    outbox,
                     tenant_scoped,
                     name,
                     table,
@@ -542,7 +582,16 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
-            } else if matches!(&self.current().kind,T::Ident(n) if n=="insert") {
+            } else if matches!(&self.current().kind,T::Ident(n) if n=="insert"||n=="enqueue") {
+                if (application || write)
+                    && matches!(&self.current().kind,T::Ident(n) if n=="enqueue")
+                {
+                    return Err(err(
+                        "DB-019",
+                        "enqueue declarations are trusted host schema-only",
+                        self.current().span.clone(),
+                    ));
+                }
                 if application {
                     return Err(err(
                         "DB-011",
@@ -816,7 +865,8 @@ impl Parser {
         })
     }
     fn insert(&mut self) -> Result<RawInsert> {
-        let span = self.keyword("insert")?;
+        let enqueue = matches!(&self.current().kind,T::Ident(n) if n=="enqueue");
+        let span = self.keyword(if enqueue { "enqueue" } else { "insert" })?;
         let name = self.ident()?.0;
         self.expect(&T::LParen, "'('")?;
         let mut params = Vec::new();
@@ -865,6 +915,7 @@ impl Parser {
         }
         self.expect(&T::RBrace, "'}'")?;
         Ok(RawInsert {
+            enqueue,
             name,
             params,
             model,
@@ -1037,6 +1088,14 @@ fn resolve(
         }
     }
     let tenant_scoped = raw.iter().any(|m| m.tenant_scoped);
+    let outboxes = raw.iter().filter(|m| m.outbox).count();
+    if outboxes > 1
+        || (outboxes > 0 && tenant_scoped)
+        || raw.iter().any(|m| m.outbox != (m.table == "outbox_events"))
+    {
+        return Err(err("DB-019","exactly one optional ordinary @outbox must use reserved physical table outbox_events; tenant or unmarked mappings forbidden",0..0));
+    }
+
     if tenant_scoped {
         if raw.iter().any(|m| !m.tenant_scoped) {
             return Err(err(
@@ -1168,7 +1227,38 @@ fn resolve(
                 m.span.clone(),
             ));
         }
+        if m.outbox {
+            let valid = fields.len() == 4
+                && fields.iter().map(|f| f.name.as_str()).eq([
+                    "id",
+                    "idempotency_key",
+                    "topic",
+                    "payload",
+                ])
+                && fields
+                    .iter()
+                    .all(|f| !f.nullable && !f.index && f.reference.is_none())
+                && fields[0].primary
+                && !fields[0].unique
+                && fields[0].ty.scalar == Scalar::Uuid
+                && fields[0].ty.nominal.is_some()
+                && !fields[1].primary
+                && fields[1].unique
+                && fields[1].ty.scalar == Scalar::Uuid
+                && fields[1].ty.nominal.is_some()
+                && fields[0].ty.nominal != fields[1].ty.nominal
+                && fields[2..].iter().all(|f| {
+                    !f.primary
+                        && !f.unique
+                        && f.ty.scalar == Scalar::String
+                        && f.ty.nominal.is_none()
+                });
+            if !valid {
+                return Err(err("DB-019","outbox requires exact id primary and idempotency_key unique distinct UUID nominals, topic and payload String; no other fields or annotations",m.span.clone()));
+            }
+        }
         models.push(Model {
+            outbox: m.outbox,
             name: m.name.clone(),
             table: m.table.clone(),
             fields,
@@ -1184,6 +1274,19 @@ fn resolve(
                     return Err(err("DB-018","tenant-key nominal is reserved for @tenantKey fields, not entity or reference fields",raw_field.span.clone()));
                 }
             }
+        }
+    }
+    if let Some(outbox) = models.iter().find(|m| m.outbox) {
+        if models
+            .iter()
+            .flat_map(|m| m.fields.iter())
+            .any(|f| f.reference.as_ref().is_some_and(|r| r.model == outbox.name))
+        {
+            return Err(err(
+                "DB-019",
+                "foreign keys to the outbox are unsupported",
+                0..0,
+            ));
         }
     }
     // Resolve all references against the complete closed schema, then emit
@@ -1244,6 +1347,11 @@ fn resolve(
             .iter()
             .find(|m| m.name == raw.model)
             .ok_or_else(|| fail(format!("unknown query model '{}'", raw.model)))?;
+        if model.outbox {
+            return Err(fail(
+                "outbox has no ordinary query or lookup authority".into(),
+            ));
+        }
         let mut parameters = Vec::new();
         let mut param_names = BTreeSet::new();
         for (name, ty) in &raw.params {
@@ -1354,6 +1462,7 @@ fn resolve(
     queries.sort_by(|a, b| a.name.cmp(&b.name));
     lookups.sort_by(|a, b| a.name().cmp(b.name()));
     let mut inserts = Vec::new();
+    let mut enqueues = Vec::new();
     for raw in raw_inserts {
         let fail = |message: String| err("DB-011", message, raw.span.clone());
         if !logical_name(&raw.name) || !names.insert(raw.name.clone()) {
@@ -1366,6 +1475,11 @@ fn resolve(
             .iter()
             .find(|m| m.name == raw.model)
             .ok_or_else(|| fail(format!("unknown INSERT model '{}'", raw.model)))?;
+        if model.outbox != raw.enqueue {
+            return Err(fail(
+                "outbox requires enqueue; enqueue requires marked outbox".into(),
+            ));
+        }
         let mut parameters = Vec::new();
         let mut param_names = BTreeSet::new();
         for (name, ty) in &raw.params {
@@ -1450,14 +1564,32 @@ fn resolve(
         } else {
             None
         };
-        inserts.push(Insert {
+        if raw.enqueue && (parameters.len() != 4 || bindings.len() != 4 || used.len() != 4) {
+            return Err(fail(
+                "enqueue requires four distinct explicit typed parameters".into(),
+            ));
+        }
+        let insert = Insert {
             name: raw.name,
             model: model.name.clone(),
             table: model.table.clone(),
             parameters,
             bindings,
             tenant_parameter,
-        });
+        };
+        if raw.enqueue {
+            enqueues.push(Enqueue(insert));
+        } else {
+            inserts.push(insert);
+        }
+    }
+    enqueues.sort_by(|a, b| a.name().cmp(b.name()));
+    if outboxes > 0 && enqueues.is_empty() {
+        return Err(err(
+            "DB-019",
+            "marked outbox requires at least one sealed enqueue declaration",
+            0..0,
+        ));
     }
     inserts.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -1467,6 +1599,7 @@ fn resolve(
         queries,
         inserts,
         lookups,
+        enqueues,
         tenant_nominal,
     })
 }
@@ -1494,6 +1627,12 @@ fn tenant_predicate(key: &str) -> String {
 impl Schema {
     pub fn tenant_nominal(&self) -> Option<&str> {
         self.tenant_nominal.as_deref()
+    }
+    pub fn has_outbox(&self) -> bool {
+        self.models.iter().any(|m| m.outbox)
+    }
+    pub fn enqueues(&self) -> &[Enqueue] {
+        &self.enqueues
     }
     pub fn is_tenant_scoped(&self) -> bool {
         self.tenant_nominal.is_some()
@@ -1633,6 +1772,8 @@ impl Schema {
             }
             let tenant_metadata = if let Some(key) = &m.tenant_key {
                 format!(", \"tenant_scoped\": true, \"tenant_key\": \"{key}\"")
+            } else if m.outbox {
+                ", \"outbox\": true".into()
             } else {
                 String::new()
             };
@@ -1805,6 +1946,28 @@ impl Schema {
             }
             json.push_str(&rows.join(",\n"));
             json.push_str("\n    ]\n  }");
+        }
+        if self.has_outbox() {
+            for old in [
+                "xeo-postgresql-schema-v1",
+                "xeo-postgresql-schema-v2",
+                "xeo-postgresql-schema-v3",
+                "xeo-postgresql-schema-v4",
+            ] {
+                json = json.replacen(old, "xeo-postgresql-schema-v7", 1);
+            }
+            json.push_str(",\n  \"outbox\": {\"table\": \"outbox_events\", \"id\": \"id\", \"idempotency_key\": \"idempotency_key\", \"duplicate_behavior\": \"rollback_transaction\", \"external_dispatch_supported\": false},\n  \"enqueues\": [\n");
+            let rows=self.enqueues.iter().map(|q|{
+                let params=q.parameters().iter().enumerate().map(|(i,p)|{
+                    let nominal=p.ty.nominal.as_ref().map(|n|format!("\"{n}\"")).unwrap_or("null".into());
+                    format!("{{\"name\":\"{}\",\"position\":{},\"type\":\"{}\",\"nominal\":{nominal},\"underlying\":\"{}\",\"postgres_type\":\"{}\",\"postgres_oid\":{},\"nullable\":false}}",p.name,i+1,p.ty.name(),p.ty.scalar.logical_name(),p.ty.scalar.postgres_type(),p.ty.scalar.postgres_oid())
+                }).collect::<Vec<_>>().join(",");
+                let bindings=q.bindings().iter().map(|(f,p)|format!("{{\"field\":\"{f}\",\"parameter_position\":{p}}}")).collect::<Vec<_>>().join(",");
+                let sql=q.sql().replace('"',"\\\"");
+                format!("    {{\"name\":\"{}\",\"model\":\"{}\",\"table\":\"{}\",\"sql\":\"{sql}\",\"parameters\":[{params}],\"bindings\":[{bindings}],\"expected_affected_rows\":1,\"requires_transaction\":true,\"read_write_transaction_required\":true,\"required_capability\":\"Enqueue\",\"execution_supported\":false}}",q.name(),q.model(),q.table())
+            }).collect::<Vec<_>>();
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n  ]");
         }
         json.push_str("\n}\n");
         json
@@ -2653,8 +2816,10 @@ pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
         i: 4,
     }
     .parse(false, false)?;
-    if schema.is_tenant_scoped() {
-        return Err(bad("tenant-aware native execution is not supported"));
+    if schema.is_tenant_scoped() || schema.has_outbox() {
+        return Err(bad(
+            "tenant or outbox native execution is not supported in this profile",
+        ));
     }
     if schema.lookups.len() != 1 || schema.inserts.len() != 1 || !schema.queries.is_empty() {
         return Err(bad(
@@ -3161,7 +3326,7 @@ fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplicatio
     let mut st = tokens[..first].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
-    if schema.is_tenant_scoped() != tenant {
+    if schema.has_outbox() || schema.is_tenant_scoped() != tenant {
         return Err(bad(
             "tenant schema requires explicit tenant plan; ordinary schema requires ordinary plan",
         ));

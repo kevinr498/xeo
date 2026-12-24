@@ -1,0 +1,25 @@
+import std.db
+type InvoiceId = distinct UUID
+type EventId = distinct UUID
+type EventKey = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    cents: UInt64
+}
+@outbox @table("outbox_events")
+model Event {
+    @primary id: EventId
+    @unique idempotency_key: EventKey
+    topic: String
+    payload: String
+}
+lookup obtain_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+insert add_invoice(id:InvoiceId,cents:UInt64) {
+    INSERT INTO Invoice(id,cents) VALUES(:id,:cents)
+}
+enqueue publish_invoice(id:EventId,key:EventKey,topic:String,payload:String) {
+    INSERT INTO Event(id,idempotency_key,topic,payload) VALUES(:id,:key,:topic,:payload)
+}

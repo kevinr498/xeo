@@ -171,7 +171,15 @@ pub(super) fn verify(c: &Connection, a: &ApprovedTenantPlan) -> CResult<()> {
             .steps
             .iter()
             .any(|s| matches!(s,PlanStep::Insert(q) if q.table()==m.table));
-        verify_table(c, &a.schema, index, m, select, insert, false)?;
+        verify_table(
+            c,
+            &a.schema,
+            index,
+            m,
+            select,
+            insert,
+            CatalogMode::TenantApp,
+        )?;
     }
     Ok(())
 }
@@ -191,6 +199,13 @@ fn relation_expectation(tenant: bool, migration_owner: bool) -> [&'static str; 9
         "t",
     ]
 }
+#[derive(Clone, Copy)]
+pub(super) enum CatalogMode {
+    TenantApp,
+    MigrationOwner,
+    OutboxEnqueue,
+    OutboxBusiness,
+}
 pub(super) fn verify_table(
     c: &Connection,
     schema: &Schema,
@@ -198,15 +213,23 @@ pub(super) fn verify_table(
     m: &Model,
     select: bool,
     insert: bool,
-    migration_owner: bool,
+    mode: CatalogMode,
 ) -> CResult<()> {
     let table = &m.table;
     let key = m.tenant_key.as_deref();
-    if (!migration_owner && key.is_none()) || schema.is_tenant_scoped() != key.is_some() {
+    let migration_owner = matches!(mode, CatalogMode::MigrationOwner);
+    let exact_app_grants = matches!(mode, CatalogMode::TenantApp | CatalogMode::OutboxEnqueue);
+    let valid = match mode {
+        CatalogMode::TenantApp => key.is_some() && !m.outbox,
+        CatalogMode::MigrationOwner => !m.outbox,
+        CatalogMode::OutboxEnqueue => schema.has_outbox() && m.outbox && key.is_none(),
+        CatalogMode::OutboxBusiness => schema.has_outbox() && !m.outbox && key.is_none(),
+    };
+    if !valid || schema.is_tenant_scoped() != key.is_some() {
         return Err(E::Table);
     }
     one(c,b"SELECT c.relkind::text,c.relpersistence::text,c.relrowsecurity,c.relforcerowsecurity,NOT c.relispartition,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid=c.relowner AND r.rolname=CURRENT_USER),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite w WHERE w.ev_class=c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&relation_expectation(key.is_some(),migration_owner),E::Table)?;
-    if !migration_owner {
+    if exact_app_grants {
         one(c,b"SELECT pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'DELETE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRUNCATE'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'REFERENCES'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'TRIGGER'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'MAINTAIN'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'SELECT WITH GRANT OPTION'),pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table],&[b(select),b(insert),"f","f","f","f","f","f","f","f"],E::Privilege)?;
     }
     let columns=rows(c,b"SELECT a.attname::text,a.attnum::text,a.atttypid::text,a.attnotnull,a.atttypmod::text,a.atthasdef,a.attidentity::text,a.attgenerated::text,a.attisdropped,a.attcollation::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 AND a.attnum>0 ORDER BY a.attnum\0",&[table])?;
@@ -241,7 +264,7 @@ pub(super) fn verify_table(
     if columns != expected {
         return Err(E::Column);
     }
-    if !migration_owner {
+    if exact_app_grants {
         let privileges=rows(c,b"SELECT a.attname::text,pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'UPDATE'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'REFERENCES'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'SELECT WITH GRANT OPTION'),pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT WITH GRANT OPTION') FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=$1 AND a.attnum>0 ORDER BY a.attnum\0",&[table])?;
         let expected = m
             .fields

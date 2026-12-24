@@ -89,7 +89,9 @@ impl ApprovedMigration {
         plan_hash: &str,
         sql_hash: &str,
     ) -> std::result::Result<Self, MigrationError> {
-        if old.is_tenant_scoped() != new.is_tenant_scoped()
+        if old.has_outbox()
+            || new.has_outbox()
+            || old.is_tenant_scoped() != new.is_tenant_scoped()
             || role.starts_with("xeo_tenant_")
             || old_hash == new_hash
             || ![old_hash, new_hash, plan_hash, sql_hash]
@@ -224,7 +226,15 @@ fn catalog(
             return Err(C::Table);
         }
         for (i, m) in schema.models().iter().enumerate() {
-            tenant_catalog::verify_table(c, schema, i, m, false, false, true)?;
+            tenant_catalog::verify_table(
+                c,
+                schema,
+                i,
+                m,
+                false,
+                false,
+                tenant_catalog::CatalogMode::MigrationOwner,
+            )?;
         }
         Ok(())
     })();

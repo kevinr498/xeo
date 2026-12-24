@@ -195,7 +195,7 @@ impl ApprovedWritePair {
         first: &str,
         second: &str,
     ) -> std::result::Result<Self, WriteError> {
-        if schema.is_tenant_scoped() {
+        if schema.is_tenant_scoped() || schema.has_outbox() {
             return Err(WriteError::Approval);
         }
         if first == second {
@@ -239,7 +239,7 @@ impl ApprovedReadInsert {
         lookup: &str,
         insert: &str,
     ) -> Result<Self> {
-        if schema.is_tenant_scoped() {
+        if schema.is_tenant_scoped() || schema.has_outbox() {
             return Err(Error::Configuration);
         }
         let lookup = schema
@@ -313,11 +313,13 @@ impl MixedReceipt {
 pub enum StepKind {
     Lookup,
     Insert,
+    Enqueue,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepSpec<'a> {
     Lookup(&'a str),
     Insert(&'a str),
+    Enqueue(&'a str),
 }
 pub const MAX_TRANSACTION_STEPS: usize = 16;
 #[derive(Clone)]
@@ -325,12 +327,14 @@ pub const MAX_TRANSACTION_STEPS: usize = 16;
 enum PlanStep {
     Lookup(xeo_compiler::db::Lookup),
     Insert(xeo_compiler::db::Insert),
+    Enqueue(xeo_compiler::db::Enqueue),
 }
 impl PlanStep {
     fn kind(&self) -> StepKind {
         match self {
             Self::Lookup(_) => StepKind::Lookup,
             Self::Insert(_) => StepKind::Insert,
+            Self::Enqueue(_) => StepKind::Enqueue,
         }
     }
 }
@@ -338,6 +342,7 @@ impl PlanStep {
 pub enum PlanApprovalError {
     Length,
     RequiresMixedKinds,
+    RequiresFinalEnqueue,
     UnknownStep { step: usize, kind: StepKind },
     Configuration,
 }
@@ -348,6 +353,7 @@ pub enum PlanApprovalError {
 pub struct ApprovedTransactionPlan {
     endpoint: ApprovedLoopback,
     steps: Vec<PlanStep>,
+    outbox_schema: Option<xeo_compiler::db::Schema>,
 }
 impl ApprovedTransactionPlan {
     pub fn new(
@@ -364,7 +370,11 @@ impl ApprovedTransactionPlan {
         let steps = resolve_plan_steps(schema, specs)?;
         let endpoint = ApprovedLoopback::new(port, database, role, ca)
             .map_err(|_| PlanApprovalError::Configuration)?;
-        Ok(Self { endpoint, steps })
+        Ok(Self {
+            endpoint,
+            steps,
+            outbox_schema: schema.has_outbox().then(|| schema.clone()),
+        })
     }
     pub fn len(&self) -> usize {
         self.steps.len()
@@ -387,6 +397,7 @@ fn resolve_plan_steps(
     let mut steps = Vec::with_capacity(specs.len());
     let mut lookup = false;
     let mut insert = false;
+    let mut enqueue = 0;
     for (i, s) in specs.iter().enumerate() {
         let step = match *s {
             StepSpec::Lookup(name) => {
@@ -417,10 +428,28 @@ fn resolve_plan_steps(
                         .clone(),
                 )
             }
+            StepSpec::Enqueue(name) => {
+                enqueue += 1;
+                PlanStep::Enqueue(
+                    schema
+                        .enqueues()
+                        .iter()
+                        .find(|p| p.name() == name)
+                        .ok_or(PlanApprovalError::UnknownStep {
+                            step: i + 1,
+                            kind: StepKind::Enqueue,
+                        })?
+                        .clone(),
+                )
+            }
         };
         steps.push(step);
     }
-    if !lookup || !insert {
+    if schema.has_outbox() {
+        if !insert || enqueue != 1 || steps.last().map(PlanStep::kind) != Some(StepKind::Enqueue) {
+            return Err(PlanApprovalError::RequiresFinalEnqueue);
+        }
+    } else if !lookup || !insert || enqueue != 0 {
         return Err(PlanApprovalError::RequiresMixedKinds);
     }
 
@@ -474,13 +503,14 @@ impl ApprovedTenantPlan {
         schema: &xeo_compiler::db::Schema,
         specs: &[StepSpec<'_>],
     ) -> std::result::Result<Self, PlanApprovalError> {
-        if !schema.is_tenant_scoped() {
+        if !schema.is_tenant_scoped() || schema.has_outbox() {
             return Err(PlanApprovalError::Configuration);
         }
         let steps = resolve_plan_steps(schema, specs)?;
         if steps.iter().any(|p| match p {
             PlanStep::Lookup(q) => q.tenant_parameter().is_none(),
             PlanStep::Insert(q) => q.tenant_parameter().is_none(),
+            PlanStep::Enqueue(_) => true,
         }) {
             return Err(PlanApprovalError::Configuration);
         }
@@ -548,22 +578,31 @@ impl std::error::Error for PlanError {}
 pub struct PlanReceipt {
     lookups: usize,
     inserts: usize,
+    enqueues: usize,
     recycled: bool,
 }
 impl PlanReceipt {
     pub fn lookups(&self) -> usize {
         self.lookups
     }
+    /// Total successful row insertions, including committed enqueue rows.
     pub fn affected_rows(&self) -> usize {
+        self.inserts + self.enqueues
+    }
+    pub fn business_inserts(&self) -> usize {
         self.inserts
     }
+    pub fn enqueued(&self) -> usize {
+        self.enqueues
+    }
+
     /// True only if the already confirmed transaction's connection passed
     /// the pool reset gate and was returned to the idle queue.
     pub fn connection_recycled(&self) -> bool {
         self.recycled
     }
     pub fn completed(&self) -> usize {
-        self.lookups + self.inserts
+        self.lookups + self.inserts + self.enqueues
     }
 }
 /// Bounded local synchronous pool policy. No minimum idle connections or
@@ -1130,5 +1169,90 @@ mod tests {
         assert_eq!(parse_uuid(&format_uuid(&uuid)), Some(uuid));
         assert!(decode(&f[0].ty, "not uuid").is_err());
         assert!(decode(&f[3].ty, "x\0y").is_err());
+    }
+}
+
+#[cfg(test)]
+mod outbox_approval_tests {
+    use super::*;
+    use xeo_compiler::db::parse_schema;
+    #[test]
+    fn outbox_approval_requires_business_insert_and_exact_final_enqueue() {
+        use StepSpec::*;
+        let schema = parse_schema(include_str!(
+            "../../../examples/postgresql_outbox/billing.xeo"
+        ))
+        .unwrap();
+        let ca =
+            std::env::temp_dir().join(format!("xeo-outbox-approval-ca-{}", std::process::id()));
+        std::fs::write(&ca, "fixture").unwrap();
+        let approve = |steps: &[StepSpec<'_>]| {
+            ApprovedTransactionPlan::new(1, "testdb", "outbox_writer", &ca, &schema, steps)
+        };
+        let a = approve(&[Insert("add_invoice"), Enqueue("publish_invoice")]).unwrap();
+        assert_eq!(a.step_kind(0), Some(StepKind::Insert));
+        assert_eq!(a.step_kind(1), Some(StepKind::Enqueue));
+        assert!(a.outbox_schema.is_some());
+        assert!(approve(&[
+            Insert("add_invoice"),
+            Lookup("obtain_invoice"),
+            Enqueue("publish_invoice")
+        ])
+        .is_ok());
+        for steps in [
+            vec![Lookup("obtain_invoice"), Enqueue("publish_invoice")],
+            vec![Enqueue("publish_invoice"), Insert("add_invoice")],
+            vec![Insert("add_invoice"), Lookup("obtain_invoice")],
+            vec![
+                Insert("add_invoice"),
+                Enqueue("publish_invoice"),
+                Enqueue("publish_invoice"),
+            ],
+            vec![Insert("add_invoice"), Insert("publish_invoice")],
+            vec![Insert("add_invoice"), Enqueue("add_invoice")],
+        ] {
+            assert!(approve(&steps).is_err(), "{steps:?}");
+        }
+        assert!(matches!(
+            ApprovedWritePair::new(
+                1,
+                "testdb",
+                "outbox_writer",
+                &ca,
+                &schema,
+                "add_invoice",
+                "publish_invoice"
+            ),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedReadInsert::new(
+                1,
+                "testdb",
+                "outbox_writer",
+                &ca,
+                &schema,
+                "obtain_invoice",
+                "add_invoice"
+            ),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            ApprovedTenantPlan::new(
+                1,
+                "testdb",
+                &ca,
+                &AuthorizedTenant::new([0; 16]),
+                &schema,
+                &[Insert("add_invoice"), Enqueue("publish_invoice")]
+            ),
+            Err(PlanApprovalError::Configuration)
+        ));
+        let mut steps = vec![Insert("add_invoice"); 15];
+        steps.push(Enqueue("publish_invoice"));
+        assert!(approve(&steps).is_ok());
+        steps.insert(0, Insert("add_invoice"));
+        assert!(matches!(approve(&steps), Err(PlanApprovalError::Length)));
+        std::fs::remove_file(ca).unwrap();
     }
 }
