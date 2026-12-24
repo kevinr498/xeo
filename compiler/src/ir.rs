@@ -16,6 +16,7 @@ pub struct Program {
 pub struct Listener {
     pub port: u16,
     pub payload: String,
+    pub http: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Function {

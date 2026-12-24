@@ -489,3 +489,93 @@ fn actual_loopback_listener_manifest_and_inherited_descriptor_isolation() {
     assert!(child.wait().unwrap().success());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }
+
+#[test]
+fn http_policy_profile_and_evidence_differ_from_raw_listener() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let d = Dir::new();
+    let reserve = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reserve.local_addr().unwrap().port();
+    let source = d.0.join("server.xeo");
+    let manifest = d.0.join("xeo.toml");
+    let raw = format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]");
+    fs::write(&manifest, &raw).unwrap();
+    let m = xeo_compiler::manifest::Manifest::parse(&raw).unwrap();
+    let binary = d.0.join("build/server");
+    let report = d.0.join("build/server.security.json");
+    let evidence = d.0.join("canonical");
+    let mut hashes = Vec::new();
+    for (module, canonical) in [
+        ("net", m.canonical_policy_with_listener(false, Some(port))),
+        ("web", m.canonical_policy_with_http(port)),
+    ] {
+        fs::write(
+            &source,
+            format!("import std.{module} fn main(){{{module}.serve({port},\"hello\")}}"),
+        )
+        .unwrap();
+        assert!(cmd()
+            .arg("build")
+            .arg(&source)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let r = fs::read_to_string(&report).unwrap();
+        fs::write(&evidence, &canonical).unwrap();
+        let digest = hash(&evidence);
+        assert_eq!(field(&r, "effective_manifest_sha256"), digest);
+        let marker = format!("XEO_CAPABILITY_POLICY_V1\0{canonical}\0{digest}\0");
+        assert!(fs::read(&binary)
+            .unwrap()
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes()));
+        assert_eq!(
+            field(&r, "profile"),
+            if module == "web" {
+                "loopback-http-one-shot"
+            } else {
+                "loopback-one-shot"
+            }
+        );
+        assert_eq!(r.contains("recvfrom"), module == "web");
+        hashes.push(digest);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    let first = fs::read(&binary).unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(first, fs::read(&binary).unwrap());
+    assert_eq!(
+        Command::new(&binary).output().unwrap().status.code(),
+        Some(125)
+    );
+    drop(reserve);
+    let mut child = Command::new(&binary).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peer = loop {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            break s;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes,b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+    assert!(child.wait().unwrap().success());
+}

@@ -40,7 +40,7 @@ pub fn check_with_manifest(
         ));
     }
     let ast = parser::parse(tokens)?;
-    if ast.network {
+    if ast.network || ast.web {
         return listener::check(&ast, manifest);
     }
     if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {

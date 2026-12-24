@@ -155,4 +155,11 @@ impl Manifest {
         }
         policy
     }
+    /// HTTP has additional bounded receive/send permissions; do not conflate
+    /// its effective policy fingerprint with the raw TCP serving profile.
+    pub fn canonical_policy_with_http(&self, effective_tcp: u16) -> String {
+        let mut policy = self.canonical_policy_with_listener(false, Some(effective_tcp));
+        policy.push_str("network.inbound.protocol=http-one-shot-v1\n");
+        policy
+    }
 }

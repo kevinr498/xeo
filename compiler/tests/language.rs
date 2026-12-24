@@ -1348,3 +1348,45 @@ fn loopback_listener_requires_exact_manifest_and_unconditional_literal_entry() {
         assert!(Manifest::parse(src).is_err(), "{src}");
     }
 }
+
+#[test]
+fn http_entry_is_closed_and_exactly_authorized() {
+    use xeo_compiler::{check_with_manifest, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]").unwrap();
+    let valid = "import std.web fn main(){web.serve(8080,\"café\")}";
+    let listener = check_with_manifest(valid, Some(&m))
+        .unwrap()
+        .listener
+        .unwrap();
+    assert!(listener.http);
+    assert_eq!(listener.port, 8080);
+    assert_eq!(listener.payload, "café");
+    assert!(check_with_manifest(valid, None).is_err());
+    assert_ne!(
+        m.canonical_policy_with_http(8080),
+        m.canonical_policy_with_listener(false, Some(8080))
+    );
+    for src in [
+        "import std.web fn main(){}",
+        "fn main(){web.serve(8080,\"hi\")}",
+        "import std.web fn main(){web.serve(8081,\"hi\")}",
+        "import std.web fn main(){web.serve(8080+0,\"hi\")}",
+        "import std.web fn main(){web.serve(8080,\"\")}",
+        "import std.web fn main(){web.serve(8080,1)}",
+        "import std.web fn main(){net.serve(8080,\"hi\")}",
+        "import std.net fn main(){web.serve(8080,\"hi\")}",
+        "import std.web import std.net fn main(){web.serve(8080,\"hi\")}",
+        "import std.web import std.io fn main(){web.serve(8080,\"hi\")}",
+        "import std.web fn main(){if true{web.serve(8080,\"hi\")}}",
+        "import std.web fn main(){web.serve(8080,\"hi\") return;}",
+        "import std.web fn main(){web.serve(8080,\"hi\")} fn extra(){}",
+    ] {
+        assert!(check_with_manifest(src, Some(&m)).is_err(), "{src}");
+    }
+    let over = "é".repeat(513);
+    assert!(check_with_manifest(
+        &format!("import std.web fn main(){{web.serve(8080,\"{over}\")}}"),
+        Some(&m)
+    )
+    .is_err());
+}

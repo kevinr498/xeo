@@ -171,6 +171,7 @@ pub struct Function {
 pub struct Program {
     pub stdout: bool,
     pub network: bool,
+    pub web: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,

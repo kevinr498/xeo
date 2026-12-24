@@ -1,0 +1,4 @@
+import std.web
+fn main() {
+  web.serve(18081, "Hello from Xeo HTTP!")
+}

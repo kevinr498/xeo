@@ -82,12 +82,19 @@ _start:
   syscall
   cmp rax, 4
   jne .Lwait_fail
-  mov eax, 44
-  mov edi, 4
-  lea rsi, [rip + .Lpayload]
 "#,
     );
-    writeln!(out,"  mov edx, {}\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  cmp rax, {}\n  jne .Lsend_fail",listener.payload.len(),listener.payload.len()).unwrap();
+    let payload = if listener.http {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", listener.payload.len(), listener.payload)
+    } else {
+        listener.payload.clone()
+    };
+    if listener.http {
+        out.push_str(include_str!("http_runtime.S"));
+    } else {
+        out.push_str("  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lpayload]\n");
+        writeln!(out,"  mov edx, {}\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  cmp rax, {}\n  jne .Lsend_fail",payload.len(),payload.len()).unwrap();
+    }
     out.push_str(
         r#"  xor edi, edi
   jmp .Lexit
@@ -116,7 +123,7 @@ _start:
         listener.port & 255
     )
     .unwrap();
-    for chunk in listener.payload.as_bytes().chunks(32) {
+    for chunk in payload.as_bytes().chunks(32) {
         writeln!(
             out,
             "  .byte {}",
@@ -127,6 +134,18 @@ _start:
                 .join(", ")
         )
         .unwrap();
+    }
+    if listener.http {
+        writeln!(out, ".set .Lresponse_len, {}", payload.len()).unwrap();
+        out.push_str(".Lrequest_line:\n  .ascii \"GET / HTTP/1.1\\r\\n\"\n.Lheader_user_agent:\n  .ascii \"user-agent\"\n.Lheader_connection:\n  .ascii \"connection\"\n.Lheader_accept:\n  .ascii \"accept\"\n.Lhost_table:\n");
+        for host in [
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            format!("localhost:{}", listener.port),
+            format!("127.0.0.1:{}", listener.port),
+        ] {
+            writeln!(out, "  .long {}\n  .ascii \"{host}\"", host.len()).unwrap();
+        }
     }
     out.push_str(".balign 8\n.Lseccomp_filter:\n");
     // Exact classic BPF: check native architecture, then syscall number.
@@ -140,7 +159,15 @@ _start:
         *count += 1;
     }
     fn allow(out: &mut String, count: &mut usize, nr: u32, args: &[(usize, &str)]) {
-        let body = 6 * args.len() + 1;
+        let body = args
+            .iter()
+            .map(|(_, v)| match *v {
+                "500|5000" => 7,
+                "1..2048" => 8,
+                _ => 6,
+            })
+            .sum::<usize>()
+            + 1;
         emit(
             out,
             count,
@@ -155,8 +182,23 @@ _start:
             emit(out, count, 0x15, 1, 0, "0");
             emit(out, count, 0x06, 0, 0, "0x80000000");
             emit(out, count, 0x20, 0, 0, &offset.to_string());
-            emit(out, count, 0x15, 1, 0, value);
-            emit(out, count, 0x06, 0, 0, "0x80000000");
+            match *value {
+                "500|5000" => {
+                    emit(out, count, 0x15, 2, 0, "500");
+                    emit(out, count, 0x15, 1, 0, "5000");
+                    emit(out, count, 0x06, 0, 0, "0x80000000");
+                }
+                "1..2048" => {
+                    emit(out, count, 0x15, 0, 1, "0");
+                    emit(out, count, 0x06, 0, 0, "0x80000000");
+                    emit(out, count, 0x25, 0, 1, "2048");
+                    emit(out, count, 0x06, 0, 0, "0x80000000");
+                }
+                _ => {
+                    emit(out, count, 0x15, 1, 0, value);
+                    emit(out, count, 0x06, 0, 0, "0x80000000");
+                }
+            }
         }
         emit(out, count, 0x06, 0, 0, "0x7fff0000");
     }
@@ -169,7 +211,11 @@ _start:
         &mut out,
         &mut count,
         7,
-        &[(0, ".Lpollfd"), (1, "1"), (2, "5000")],
+        &[
+            (0, ".Lpollfd"),
+            (1, "1"),
+            (2, if listener.http { "500|5000" } else { "5000" }),
+        ],
     );
     allow(
         &mut out,
@@ -177,15 +223,37 @@ _start:
         288,
         &[(0, "3"), (1, "0"), (2, "0"), (3, "0x80800")],
     );
-    let len = listener.payload.len().to_string();
+    if listener.http {
+        allow(
+            &mut out,
+            &mut count,
+            45,
+            &[
+                (0, "4"),
+                (1, ".Lrecv_chunk"),
+                (2, "512"),
+                (3, "0"),
+                (4, "0"),
+                (5, "0"),
+            ],
+        );
+    }
+    let len = payload.len().to_string();
     allow(
         &mut out,
         &mut count,
         44,
         &[
             (0, "4"),
-            (1, ".Lpayload"),
-            (2, &len),
+            (
+                1,
+                if listener.http {
+                    ".Lsend_chunk"
+                } else {
+                    ".Lpayload"
+                },
+            ),
+            (2, if listener.http { "1..2048" } else { &len }),
             (3, "0x4000"),
             (4, "0"),
             (5, "0"),
@@ -197,6 +265,10 @@ _start:
         ".balign 8\n.Lseccomp_program:\n  .short {count}\n  .zero 6\n  .quad .Lseccomp_filter"
     )
     .unwrap();
-    out.push_str(".section .data\n.balign 8\n.Lpollfd:\n  .long 3\n  .short 1\n  .short 0\n.section .note.GNU-stack,\"\",@progbits\n");
+    out.push_str(".section .data\n.balign 8\n.Lpollfd:\n  .long 3\n  .short 1\n  .short 0\n");
+    if listener.http {
+        out.push_str(".section .bss\n.balign 8\n.Lrequest:\n  .zero 4096\n.Lrecv_chunk:\n  .zero 512\n.Lsend_chunk:\n  .zero 2048\n");
+    }
+    out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     out
 }

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.15.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal serving.\nGeneral networking, HTTP, filesystem and database capabilities are unsupported.\n";
+const HELP:&str="Xeo 0.16.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,7 +22,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.15.0 (experimental linux-x86_64)");
+        println!("xeo 0.16.0 (experimental linux-x86_64)");
         return Ok(0);
     }
     let (cmd, tail) = if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run")) {
@@ -94,7 +94,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     if cmd == "check" {
         let ir = xeo_compiler::check_with_manifest(&text, manifest)
             .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
-        println!("Checked {} function(s). {} capability checks passed. Formal verification not implemented.",ir.functions.len(),if ir.listener.is_some(){"Literal loopback listener"}else{"Types and console"});
+        println!("Checked {} function(s). {} capability checks passed. Formal verification not implemented.",ir.functions.len(),if ir.listener.as_ref().is_some_and(|l|l.http){"Literal loopback HTTP"}else if ir.listener.is_some(){"Literal loopback listener"}else{"Types and console"});
         return Ok(0);
     }
     if release || profile.is_some() {
@@ -158,9 +158,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             let raw_path = stage.0.join("manifest.input");
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
-            let canonical = input
-                .manifest
-                .canonical_policy_with_listener(ir.stdout, ir.listener.as_ref().map(|l| l.port));
+            let canonical = match &ir.listener {
+                Some(l) if l.http => input.manifest.canonical_policy_with_http(l.port),
+                _ => input.manifest.canonical_policy_with_listener(
+                    ir.stdout,
+                    ir.listener.as_ref().map(|l| l.port),
+                ),
+            };
             let canonical_path = stage.0.join("manifest.effective");
             fs::write(&canonical_path, canonical.as_bytes()).map_err(|e| e.to_string())?;
             let canonical_hash = digest(&canonical_path)?;
@@ -232,12 +236,17 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         "null"
     };
-    let profile = if listener_port.is_some() {
+    let http = ir.listener.as_ref().is_some_and(|l| l.http);
+    let profile = if http {
+        "loopback-http-one-shot"
+    } else if listener_port.is_some() {
         "loopback-one-shot"
     } else {
         "console-bootstrap"
     };
-    let syscall_names = if listener_port.is_some() {
+    let syscall_names = if http {
+        r#"["poll(fixed record, count=1, timeout=500 or 5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "recvfrom(fd=4, fixed 512-byte buffer, flags=0, NULL addresses)", "sendto(fd=4, fixed 2048-byte buffer, length=1..2048, MSG_NOSIGNAL, NULL destination)", "exit"]"#
+    } else if listener_port.is_some() {
         r#"["poll(fixed fd3 record, count=1, timeout=5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "sendto(fd=4, exact literal pointer/length, MSG_NOSIGNAL, NULL destination)", "exit"]"#
     } else if auth {
         r#"["write(fd=1)", "exit"]"#
@@ -245,13 +254,15 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         r#"["exit"]"#
     };
     let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
-    let verification = if listener_port.is_some() {
+    let verification = if http {
+        format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_single_literal_http_entry_check\", \"exact_approved_port_and_payload_length_check\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4\", \"4096-byte request ceiling\", \"strict GET / HTTP/1.1 request and header allowlist\", \"exact local Host and no duplicate headers\", \"observed trailing bytes rejected\", \"16 read and 16 send attempts\", \"complete bounded response send\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
+    } else if listener_port.is_some() {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_single_literal_listener_entry_check\", \"exact_approved_port_and_payload_length_check\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4\", \"complete nonblocking literal send\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.15.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"compiler_version\":\"0.15.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.16.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"compiler_version\":\"0.16.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let sidecars = [
         (".security.json", security),
         (".verification.json", verification),
@@ -281,7 +292,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
-    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: not implemented",output.display(),bytes,sha,if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"});
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: not implemented",output.display(),bytes,sha,if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"});
     Ok(0)
 }
 fn exit_code(status: ExitStatus) -> i32 {

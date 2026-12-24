@@ -23,7 +23,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.15: Exact one-shot loopback TCP listener | **Complete (experimental)** | Manifest one approved port, literal source entry, trusted loopback provisioning, descriptor isolation, exact kernel filter and real TCP denial tests |
 | Broader capability security | Planned | General inbound/outbound destinations, multiple ports, filesystem scopes, package attenuation; fail-closed OS enforcement |
 | Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |
-| Native web | Planned | Bounded secure HTTP static serving and embedded assets first, then typed APIs, TLS, SSR and browser target |
+| 0.16: Bounded loopback HTTP root response | **Complete (experimental)** | Strict GET / HTTP/1.1 request subset, exact headers/framing, bounded partial I/O, manifest policy and native kernel tests |
+| Native web | Planned | Embedded assets, routes, multi-client serving, typed APIs, TLS, SSR and browser target |
 | Native PostgreSQL | Planned | Audited secure connection, typed queries, migrations, bounded pooling and actual RLS/tenant tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

@@ -1,0 +1,272 @@
+  # Accepted fd4 is nonblocking. Fixed scratch buffers only.
+  cld
+  mov DWORD PTR [rip + .Lpollfd], 4
+  xor r12d, r12d                  # request byte count
+  mov r13d, 16                    # bounded read attempts
+.Lhttp_read:
+  test r13d, r13d
+  jz .Lwait_fail
+  dec r13d
+  mov WORD PTR [rip + .Lpollfd + 4], 1
+  mov WORD PTR [rip + .Lpollfd + 6], 0
+  mov eax, 7
+  lea rdi, [rip + .Lpollfd]
+  mov esi, 1
+  mov edx, 500
+  syscall
+  cmp rax, 1
+  jne .Lwait_fail
+  test WORD PTR [rip + .Lpollfd + 6], 1
+  jz .Lwait_fail
+  mov eax, 45                     # recvfrom
+  mov edi, 4
+  lea rsi, [rip + .Lrecv_chunk]
+  mov edx, 512
+  xor r10d, r10d
+  xor r8d, r8d
+  xor r9d, r9d
+  syscall
+  cmp rax, -11                    # EAGAIN
+  je .Lhttp_read
+  cmp rax, -4                     # EINTR
+  je .Lhttp_read
+  test rax, rax
+  jle .Lhttp_bad
+  cmp rax, 512
+  ja .Lhttp_bad
+  lea rdx, [r12 + rax]
+  cmp rdx, 4096
+  ja .Lhttp_bad
+  lea rsi, [rip + .Lrecv_chunk]
+  lea rdi, [rip + .Lrequest]
+  add rdi, r12
+  mov rcx, rax
+  rep movsb
+  mov r12, rdx
+  cmp r12, 4
+  jb .Lhttp_read
+  lea rbx, [rip + .Lrequest]
+  xor ecx, ecx
+  lea rdx, [r12 - 4]
+.Lhttp_find_end:
+  cmp DWORD PTR [rbx + rcx], 0x0a0d0a0d
+  je .Lhttp_found_end
+  inc rcx
+  cmp rcx, rdx
+  jbe .Lhttp_find_end
+  cmp r12, 4096
+  jb .Lhttp_read
+  jmp .Lhttp_bad
+.Lhttp_found_end:
+  cmp rcx, rdx                    # reject observed trailing bytes
+  jne .Lhttp_bad
+  cmp r12, 18
+  jb .Lhttp_bad
+  lea rsi, [rip + .Lrequest]
+  lea rdi, [rip + .Lrequest_line]
+  mov ecx, 16
+  repe cmpsb
+  jne .Lhttp_bad
+  # rbx=request start, r14=next line, r12=total, r15=seen flags
+  lea r14, [rbx + 16]
+  lea r12, [rbx + r12]
+  xor r15d, r15d
+.Lhttp_header:
+  lea rax, [r14 + 2]
+  cmp rax, r12
+  ja .Lhttp_bad
+  cmp WORD PTR [r14], 0x0a0d
+  je .Lhttp_headers_done
+  mov rbp, r14                    # name start
+  mov r13, r14                    # scan position
+.Lhttp_name:
+  cmp r13, r12
+  jae .Lhttp_bad
+  mov al, BYTE PTR [r13]
+  cmp al, ':'
+  je .Lhttp_name_done
+  cmp al, 'A'
+  jb .Lhttp_name_dash
+  cmp al, 'Z'
+  ja .Lhttp_name_lower
+  or al, 32
+  mov BYTE PTR [r13], al
+.Lhttp_name_lower:
+  cmp al, 'a'
+  jb .Lhttp_name_dash
+  cmp al, 'z'
+  jbe .Lhttp_name_next
+.Lhttp_name_dash:
+  cmp al, '-'
+  jne .Lhttp_bad
+.Lhttp_name_next:
+  inc r13
+  jmp .Lhttp_name
+.Lhttp_name_done:
+  mov rax, r13
+  sub rax, rbp
+  cmp rax, 4
+  je .Lhttp_name_host
+  cmp rax, 10
+  je .Lhttp_name_user_agent
+  cmp rax, 6
+  je .Lhttp_name_accept
+  jmp .Lhttp_bad
+.Lhttp_name_host:
+  cmp DWORD PTR [rbp], 0x74736f68
+  jne .Lhttp_bad
+  mov r11d, 1
+  jmp .Lhttp_value_start
+.Lhttp_name_user_agent:
+  # both user-agent and connection are ten-byte names
+  lea rdi, [rip + .Lheader_user_agent]
+  mov rsi, rbp
+  mov ecx, 10
+  repe cmpsb
+  je .Lhttp_user_agent_ok
+  lea rdi, [rip + .Lheader_connection]
+  mov rsi, rbp
+  mov ecx, 10
+  repe cmpsb
+  jne .Lhttp_bad
+  mov r11d, 8
+  jmp .Lhttp_value_start
+.Lhttp_user_agent_ok:
+  mov r11d, 2
+  jmp .Lhttp_value_start
+.Lhttp_name_accept:
+  lea rdi, [rip + .Lheader_accept]
+  mov rsi, rbp
+  mov ecx, 6
+  repe cmpsb
+  jne .Lhttp_bad
+  mov r11d, 4
+.Lhttp_value_start:
+  test r15d, r11d
+  jnz .Lhttp_bad
+  or r15d, r11d
+  inc r13
+.Lhttp_skip_space:
+  cmp r13, r12
+  jae .Lhttp_bad
+  cmp BYTE PTR [r13], ' '
+  jne .Lhttp_value_begin
+  inc r13
+  jmp .Lhttp_skip_space
+.Lhttp_value_begin:
+  mov rbp, r13
+.Lhttp_value_scan:
+  lea rax, [r13 + 2]
+  cmp rax, r12
+  ja .Lhttp_bad
+  mov al, BYTE PTR [r13]
+  cmp al, 13
+  je .Lhttp_value_end
+  cmp al, 32
+  jb .Lhttp_bad
+  cmp al, 126
+  ja .Lhttp_bad
+  inc r13
+  jmp .Lhttp_value_scan
+.Lhttp_value_end:
+  cmp BYTE PTR [r13 + 1], 10
+  jne .Lhttp_bad
+  cmp r13, rbp
+  je .Lhttp_bad
+  lea r14, [r13 + 2]
+  # No trailing OWS; strict narrower grammar. Host values exact approved local forms.
+  cmp BYTE PTR [r13 - 1], ' '
+  je .Lhttp_bad
+  cmp r11d, 8
+  je .Lhttp_connection_value
+  cmp r11d, 1
+  jne .Lhttp_header
+  mov rax, r13
+  sub rax, rbp
+  lea rdi, [rip + .Lhost_table]
+  mov edx, 4
+.Lhttp_host_try:
+  mov ecx, DWORD PTR [rdi]
+  add rdi, 4
+  cmp rax, rcx
+  jne .Lhttp_host_next
+  push rdi
+  push rcx
+  mov rsi, rbp
+  repe cmpsb
+  pop rcx
+  pop rdi
+  je .Lhttp_header
+.Lhttp_host_next:
+  add rdi, rcx
+  dec edx
+  jnz .Lhttp_host_try
+  jmp .Lhttp_bad
+.Lhttp_connection_value:
+  mov rax, r13
+  sub rax, rbp
+  cmp rax, 5
+  jne .Lhttp_bad
+  mov eax, DWORD PTR [rbp]
+  or eax, 0x20202020
+  cmp eax, 0x736f6c63             # clos
+  jne .Lhttp_bad
+  mov al, BYTE PTR [rbp + 4]
+  or al, 32
+  cmp al, 'e'
+  jne .Lhttp_bad
+  jmp .Lhttp_header
+.Lhttp_headers_done:
+  cmp rax, r12
+  jne .Lhttp_bad
+  test r15d, 1
+  jz .Lhttp_bad
+  # Send fixed response via scratch buffer, advancing only by actual sent bytes.
+  # Fixed total <=2048; up to 16 bounded poll/send attempts.
+  lea r12, [rip + .Lpayload]
+  mov r13d, OFFSET FLAT:.Lresponse_len
+  mov r14d, 16
+.Lhttp_send:
+  test r13, r13
+  jz .Lhttp_success
+  test r14d, r14d
+  jz .Lsend_fail
+  dec r14d
+  mov WORD PTR [rip + .Lpollfd + 4], 4
+  mov WORD PTR [rip + .Lpollfd + 6], 0
+  mov eax, 7
+  lea rdi, [rip + .Lpollfd]
+  mov esi, 1
+  mov edx, 500
+  syscall
+  cmp rax, 1
+  jne .Lsend_fail
+  test WORD PTR [rip + .Lpollfd + 6], 4
+  jz .Lsend_fail
+  mov rsi, r12
+  lea rdi, [rip + .Lsend_chunk]
+  mov rcx, r13
+  rep movsb
+  mov eax, 44
+  mov edi, 4
+  lea rsi, [rip + .Lsend_chunk]
+  mov rdx, r13
+  mov r10d, 0x4000
+  xor r8d, r8d
+  xor r9d, r9d
+  syscall
+  cmp rax, -11
+  je .Lhttp_send
+  cmp rax, -4
+  je .Lhttp_send
+  test rax, rax
+  jle .Lsend_fail
+  cmp rax, r13
+  ja .Lsend_fail
+  add r12, rax
+  sub r13, rax
+  jmp .Lhttp_send
+.Lhttp_bad:
+  mov edi, 76
+  jmp .Lexit
+.Lhttp_success:

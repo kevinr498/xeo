@@ -47,3 +47,5 @@ Effective is none if unused. Console approved/effective lines remain; listener e
 ## Evidence and limits
 
 SEC-004 malformed/unsupported manifest; SEC-006 missing approval or unsupported source shape/port/literal. Runtime startup125, poll/accept75, send74, forbidden syscall SIGSYS. Actual TCP, /proc/net/tcp loopback, inherited fd checks, kernel negative mutations, source/manifest rejections and fingerprint tests. See [0.15 evidence](../validation/milestone-0.15.md). No production audit, HTTP, TLS, public service or general network capability.
+
+**0.16 implementation update:** A separate [bounded native HTTP root-response profile](http-loopback.md) adds exact std.web literal entry, strict 4096-byte request parser, bounded reads/sends and protocol-specific canonical policy fingerprint (network.inbound.protocol=http-one-shot-v1). Console and raw one-shot TCP remain unchanged; no general-purpose web server, TLS, public service or full browser compatibility claim. Earlier no-HTTP wording refers to the 0.15 raw TCP milestone.

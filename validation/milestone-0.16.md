@@ -1,0 +1,8 @@
+# Verified Xeo 0.16.0 native bounded HTTP root response — December 2026
+
+- Actual native IPv4 loopback HTTP/1.1 GET root only, exact one-port manifest policy; narrow allowlist of four headers, bounded 4096-byte request and 1024-byte UTF-8 body, 16 bounded receive and send attempts, actual partial output handling, no arbitrary user code. One connection and response; malformed input closes without response. No broad HTTP compliance or production claim.
+- **86/86 Rust tests** (7 CLI, 29 language, 50 native), including real fragmented UTF-8 request/response, exact 4096-byte boundary and 1024-byte body, 24 malformed fixtures, timeout, real forced partial sends and attempt-limit failure, 39 malicious syscall/argument probes resulting in SIGSYS. Distinct read-only effective HTTP policy fingerprint; prior raw and console ELF hashes unchanged.
+- **599/599 independent CLI checks**, including **47/47 new HTTP checks**: real fragmented HTTP, exact bytes/framing/UTF-8, Host variants, max size, invalid headers/methods/routes/framing/observed trailing bytes, timeout, compile rejections, exact canonical evidence and reproducibility.
+- Example `examples/http_loopback/serve.xeo`, port18081, ELF **12,720 bytes**, SHA-256 `7db6b1897fdefb40819cc06c7a3427416a1aa4fab5cebbd62448715446eb81ed`; effective policy SHA-256 `5298260c0aa511dd5603617146b629518c678b609b07d80fc5c683a5973cf9a0`. Real HTTP200 Content-Length20 UTF-8 text/plain, Connection close, exact Hello from Xeo HTTP! body. No production audit, formal proof, TLS, general network, multi-client server or frontend asset API.
+
+See [exact semantics](../specification/http-loopback.md).

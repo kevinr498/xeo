@@ -25,7 +25,7 @@ impl Drop for Dir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn run_asm(text: &str) -> Output {
+fn link_asm(text: &str) -> (Dir, PathBuf) {
     let dir = Dir::new();
     let a = dir.0.join("a.s");
     let o = dir.0.join("a.o");
@@ -55,6 +55,10 @@ fn run_asm(text: &str) -> Output {
         .output()
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    (dir, exe)
+}
+fn run_asm(text: &str) -> Output {
+    let (_dir, exe) = link_asm(text);
     Command::new(&exe).output().unwrap()
 }
 fn run(s: &str) -> Output {
@@ -1480,4 +1484,249 @@ fn listener_startup_conflict_and_timeout_fail_closed() {
     );
     assert_ne!(invalid, asm);
     assert_eq!(run_asm(&invalid).status.code(), Some(125));
+}
+
+fn http_asm(port: u16, body: &str) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_manifest(
+        &format!("import std.web fn main(){{web.serve({port},\"{body}\")}}"),
+        Some(&m),
+    )
+    .unwrap()
+    .1
+}
+fn http_exchange(
+    port: u16,
+    asm: &str,
+    segments: &[&[u8]],
+    eof: bool,
+) -> (std::process::ExitStatus, Vec<u8>) {
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let (_d, exe) = link_asm(asm);
+    let mut child = Command::new(exe).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peer = loop {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            break s;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "server exited before connect"
+        );
+        assert!(Instant::now() < deadline, "connect timeout");
+        thread::sleep(Duration::from_millis(5));
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    for chunk in segments {
+        if peer.write_all(chunk).is_err() {
+            break;
+        }
+        if segments.len() > 1 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if eof {
+        let _ = peer.shutdown(Shutdown::Write);
+    }
+    let mut received = Vec::new();
+    if let Err(e) = peer.read_to_end(&mut received) {
+        assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+            "{e}"
+        );
+    }
+    (child.wait().unwrap(), received)
+}
+fn good_http(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+}
+#[test]
+fn native_http_valid_fragmentation_and_bounds() {
+    let port = free_loopback_port();
+    let asm = http_asm(port, "café 🌊");
+    let host = format!("hOsT: 127.0.0.1:{port}\r");
+    let parts = [
+        b"GET / HTTP/1.1\r".as_slice(),
+        b"\n".as_slice(),
+        host.as_bytes(),
+        b"\nUser-Agent: test\r\nAccept: */*\r\nCONNECTION: Close\r\n\r".as_slice(),
+        b"\n".as_slice(),
+    ];
+    let (s, r) = http_exchange(port, &asm, &parts, false);
+    assert!(s.success(), "{s:?}");
+    assert_eq!(r, good_http("café 🌊"));
+    for host in ["localhost", "127.0.0.1"] {
+        let port = free_loopback_port();
+        let asm = http_asm(port, "x");
+        let q = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let (s, r) = http_exchange(port, &asm, &[q.as_bytes()], false);
+        assert!(s.success(), "{s:?}");
+        assert_eq!(r, good_http("x"));
+    }
+    let port = free_loopback_port();
+    let body = "é".repeat(512);
+    let asm = http_asm(port, &body);
+    let prefix = "GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: ";
+    let suffix = "\r\n\r\n";
+    let q = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(4096 - prefix.len() - suffix.len())
+    );
+    assert_eq!(q.len(), 4096);
+    let (s, r) = http_exchange(port, &asm, &[q.as_bytes()], false);
+    assert!(s.success(), "{s:?}");
+    assert_eq!(r, good_http(&body));
+}
+#[test]
+fn native_http_rejects_malformed_and_ambiguous_requests() {
+    let requests: &[&[u8]]=&[
+        b"GET / HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n", b"GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nhOsT: localhost\r\n\r\n",b"GET / HTTP/1.1\r\nHost : localhost\r\n\r\n",b"GET / HTTP/1.1\r\n Host: localhost\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",b"GET / HTTP/1.1\r\nHost: localhost\r\ntRaNsFeR-EnCoDiNg: chunked\r\n\r\n",b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nX", b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET / HTTP/1.1\nHost: localhost\n\n",b"GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: \x00bad\r\n\r\n",b"GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: a\tbad\r\n\r\n",b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",b"GET /../ HTTP/1.1\r\nHost: localhost\r\n\r\n",b"GET /%2e HTTP/1.1\r\nHost: localhost\r\n\r\n",b"GET /?a HTTP/1.1\r\nHost: localhost\r\n\r\n",b"GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\naccept: text/plain\r\n\r\n", b"GET / HTTP/1.1\r\nHost: localhost \r\n\r\n",b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: \r\n\r\n",
+    ];
+    for q in requests {
+        let p = free_loopback_port();
+        let asm = http_asm(p, "x");
+        let (s, r) = http_exchange(p, &asm, &[q], true);
+        assert!(!s.success() && r.is_empty(), "{q:?}: {s:?} {r:?}");
+    }
+    let p = free_loopback_port();
+    let asm = http_asm(p, "x");
+    let q = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nUser-Agent: {}\r\n\r\n",
+        "a".repeat(4096)
+    );
+    let (s, r) = http_exchange(p, &asm, &[q.as_bytes()], true);
+    assert_eq!(s.code(), Some(76));
+    assert!(r.is_empty());
+    let p = free_loopback_port();
+    let asm = http_asm(p, "x");
+    let (s, r) = http_exchange(p, &asm, &[b"GET /"], false);
+    assert_eq!(s.code(), Some(75));
+    assert!(r.is_empty());
+}
+#[test]
+fn native_http_partial_send_advances_and_caps_attempts() {
+    // Instrument only the trusted send syscall length, forcing real partial
+    // sends while preserving the production progress logic and BPF policy.
+    let p = free_loopback_port();
+    let asm = http_asm(p, "hello");
+    let marker = "  mov rdx, r13\n  mov r10d, 0x4000";
+    let short = asm.replacen(
+        marker,
+        "  mov rdx, r13\n  cmp rdx, 16\n  jbe 1f\n  mov edx, 16\n1:\n  mov r10d, 0x4000",
+        1,
+    );
+    assert_ne!(short, asm);
+    let (s, r) = http_exchange(
+        p,
+        &short,
+        &[b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+        false,
+    );
+    assert!(s.success(), "{s:?}");
+    assert_eq!(r, good_http("hello"));
+    let p = free_loopback_port();
+    let asm = http_asm(p, "hello");
+    let short = asm.replacen(marker, "  mov edx, 1\n  mov r10d, 0x4000", 1);
+    let (s, r) = http_exchange(
+        p,
+        &short,
+        &[b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+        false,
+    );
+    assert_eq!(s.code(), Some(74));
+    assert_eq!(r, good_http("hello")[..16]);
+}
+#[test]
+fn native_http_seccomp_rejects_recv_and_send_argument_bypasses() {
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    let recv="  mov eax, 45\n  mov edi, 4\n  lea rsi, [rip + .Lrecv_chunk]\n  mov edx, 512\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d";
+    let send="  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lsend_chunk]\n  mov edx, 5\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d";
+    for (base, changes) in [
+        (
+            recv,
+            vec![
+                "mov edi, 3",
+                "mov rdi,4294967300",
+                "inc rsi",
+                "mov rax,4294967296\n  add rsi,rax\n  mov eax,45",
+                "mov edx,513",
+                "mov rdx,4294967808",
+                "mov r10d,1",
+                "mov r10,4294967296",
+                "mov r8d,1",
+                "mov r9d,1",
+            ],
+        ),
+        (
+            send,
+            vec![
+                "mov edi,3",
+                "mov rdi,4294967300",
+                "inc rsi",
+                "mov rax,4294967296\n  add rsi,rax\n  mov eax,44",
+                "xor edx,edx",
+                "mov edx,2049",
+                "mov rdx,4294967301",
+                "xor r10d,r10d",
+                "mov r10,4294983680",
+                "mov r8d,1",
+                "mov r9d,1",
+            ],
+        ),
+    ] {
+        for bad in changes {
+            let asm = http_asm(free_loopback_port(), "hello");
+            let probe = asm.replacen(
+                marker,
+                &format!("{marker}\n{base}\n  {bad}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+                1,
+            );
+            assert_eq!(run_asm(&probe).status.signal(), Some(31), "{bad}");
+        }
+    }
+    let poll = "  mov eax,7\n  lea rdi,[rip+.Lpollfd]\n  mov esi,1\n  mov edx,500";
+    for bad in [
+        "inc rdi",
+        "mov rax,4294967296\n  add rdi,rax\n  mov eax,7",
+        "mov esi,2",
+        "mov rsi,4294967297",
+        "mov edx,499",
+        "mov edx,5001",
+        "mov rdx,4294967796",
+    ] {
+        let asm = http_asm(free_loopback_port(), "hello");
+        let probe = asm.replacen(
+            marker,
+            &format!("{marker}\n{poll}\n  {bad}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+            1,
+        );
+        assert_eq!(run_asm(&probe).status.signal(), Some(31), "{bad}");
+    }
+    for nr in [0, 1, 3, 39, 41, 42, 49, 50, 54, 257, 0x4000002d] {
+        let asm = http_asm(free_loopback_port(), "hello");
+        let probe = asm.replacen(
+            marker,
+            &format!("{marker}\n  mov eax,{nr}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+            1,
+        );
+        assert_eq!(run_asm(&probe).status.signal(), Some(31), "{nr}");
+    }
 }

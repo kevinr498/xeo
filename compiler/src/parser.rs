@@ -160,6 +160,7 @@ impl Parser {
     fn program(&mut self) -> Result<Program> {
         let mut stdout = false;
         let mut network = false;
+        let mut web = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
@@ -167,6 +168,7 @@ impl Parser {
             let grant = match (a.as_str(), b.as_str()) {
                 ("std", "io") => &mut stdout,
                 ("std", "net") => &mut network,
+                ("std", "web") => &mut web,
                 _ => {
                     return Err(Diagnostic::new(
                         "SEC-001",
@@ -285,6 +287,7 @@ impl Parser {
         Ok(Program {
             stdout,
             network,
+            web,
             distinct,
             structs,
             enums,
