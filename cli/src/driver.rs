@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.22.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nOffline typed PostgreSQL schema generation is supported; database connections, execution, migrations, production HTTP, TLS and general filesystem capabilities are unsupported.\n";
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion only. No ordinary database app runtime, writes, migrations, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -16,13 +16,32 @@ pub fn entry(compiler: bool) -> i32 {
         }
     }
 }
+#[cfg(feature = "libpq")]
+#[path = "broker.rs"]
+mod broker;
 fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    if !compiler
+        && args.first().is_some_and(|a| a == "db")
+        && args.get(1).is_some_and(|a| a == "run")
+    {
+        #[cfg(feature = "libpq")]
+        {
+            return broker::run(&args[2..]);
+        }
+        #[cfg(not(feature = "libpq"))]
+        {
+            return Err("error[DB-009]: database broker requires optional libpq feature".into());
+        }
+    }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print!("{HELP}");
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.22.0 (experimental linux-x86_64)");
+        println!(
+            "xeo {} (experimental linux-x86_64)",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(0);
     }
     let (cmd, tail) = if !compiler && args[0] == "db" {

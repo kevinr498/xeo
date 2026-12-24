@@ -1,0 +1,484 @@
+//! Trusted, explicitly invoked host broker for the finite native DB profile.
+//! No raw SQL, ordinary application privileges, or credential-bearing child.
+use super::{digest, tool, validate_elf};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{self, DirBuilder, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use xeo_compiler::{
+    db::{self, LogicalType, Scalar},
+    db_child,
+};
+use xeo_postgres::{ApprovedLoopback, Password, TypedValue, Value};
+type Result<T> = std::result::Result<T, String>;
+fn fail(msg: &str) -> String {
+    format!("error[DB-009]: {msg}")
+}
+struct Policy {
+    port: u16,
+    database: String,
+    role: String,
+    ca_sha256: String,
+    query: String,
+}
+fn parse_policy(raw: &[u8]) -> Result<Policy> {
+    let text = std::str::from_utf8(raw).map_err(|_| fail("invalid manifest UTF-8"))?;
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(fail("manifest requires ASCII subset"));
+    }
+    let mut section = "";
+    let mut tables = std::collections::BTreeSet::new();
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line
+            .split_once('#')
+            .map(|x| x.0)
+            .unwrap_or(line)
+            .trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "[security]" | "[database.primary]") {
+            if !tables.insert(line) {
+                return Err(fail("duplicate manifest table"));
+            }
+            section = line;
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| fail("invalid manifest assignment"))?;
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
+        if !matches!(
+            (section, k),
+            ("[security]", "default")
+                | (
+                    "[database.primary]",
+                    "port" | "database" | "role" | "ca_sha256" | "query"
+                )
+        ) {
+            return Err(fail("unknown manifest table/key or mixed capability"));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(fail("duplicate manifest key"));
+        }
+    }
+    if tables.len() != 2 || fields.len() != 6 || fields.get("default") != Some(&"\"deny\"") {
+        return Err(fail(
+            "complete deny-by-default database-only manifest required",
+        ));
+    }
+    let raw_port = fields["port"];
+    let port = raw_port
+        .parse::<u16>()
+        .map_err(|_| fail("invalid loopback port"))?;
+    if port == 0 || port.to_string() != raw_port {
+        return Err(fail("invalid canonical loopback port"));
+    }
+    let quoted = |k: &str| -> Result<String> {
+        let v = fields[k]
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("manifest string literal required"))?;
+        if v.is_empty()
+            || v.len() > 64
+            || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fail("invalid manifest literal"));
+        }
+        Ok(v.into())
+    };
+    let ca_sha256 = quoted("ca_sha256")?;
+    if ca_sha256.len() != 64
+        || !ca_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(fail("exact lowercase CA SHA-256 required"));
+    }
+    Ok(Policy {
+        port,
+        database: quoted("database")?,
+        role: quoted("role")?,
+        ca_sha256,
+        query: quoted("query")?,
+    })
+}
+struct Stage(PathBuf);
+impl Stage {
+    fn new(parent: &Path) -> Result<Self> {
+        for i in 0..1000 {
+            let path = parent.join(format!(".xeo-db-stage-{}-{i}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(fail("cannot create private staging directory")),
+            }
+        }
+        Err(fail("cannot allocate private staging directory"))
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn snapshot(path: &Path, max: usize, secret: bool) -> Result<Vec<u8>> {
+    // Stable physical trusted host paths. No symlink/fifo/hardlink, mode
+    // restrictions for password file. Do not log paths or secret contents.
+    let path =
+        crate::policy::canonical_source(path).map_err(|_| fail("invalid credential or CA path"))?;
+    let m = fs::symlink_metadata(&path).map_err(|_| fail("cannot inspect credential or CA"))?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.len() == 0
+        || m.len() > max as u64
+        || secret && (m.mode() & 0o077 != 0 || m.uid() != unsafe { geteuid() })
+    {
+        return Err(fail("invalid credential or CA file attributes"));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000 | 0x800)
+        .open(&path)
+        .map_err(|_| fail("cannot open credential or CA"))?;
+    let o = f
+        .metadata()
+        .map_err(|_| fail("cannot inspect credential or CA"))?;
+    if !o.is_file()
+        || o.dev() != m.dev()
+        || o.ino() != m.ino()
+        || o.nlink() != 1
+        || secret && (o.mode() & 0o077 != 0 || o.uid() != unsafe { geteuid() })
+    {
+        return Err(fail("credential or CA identity changed"));
+    }
+    let mut b = Vec::with_capacity(max + 1);
+    f.take((max + 1) as u64)
+        .read_to_end(&mut b)
+        .map_err(|_| fail("cannot read credential or CA"))?;
+    if b.is_empty() || b.len() > max {
+        return Err(fail("credential or CA size invalid"));
+    }
+    Ok(b)
+}
+fn value(ty: &LogicalType, n: i128) -> Result<TypedValue> {
+    let Scalar::Integer(i) = ty.scalar else {
+        return Err(fail("integer-only native bridge"));
+    };
+    if !i.contains(n) {
+        return Err(fail("integer range invalid"));
+    }
+    let v = match (i.signed, i.bits) {
+        (true, 8) => Value::I8(n as i8),
+        (true, 16) => Value::I16(n as i16),
+        (true, 32) => Value::I32(n as i32),
+        (true, 64) => Value::I64(n as i64),
+        (false, 8) => Value::U8(n as u8),
+        (false, 16) => Value::U16(n as u16),
+        (false, 32) => Value::U32(n as u32),
+        (false, 64) => Value::U64(n as u64),
+        _ => return Err(fail("integer width unsupported")),
+    };
+    TypedValue::new(ty, v).map_err(|_| fail("invalid typed parameter"))
+}
+fn word(v: &Value) -> Option<u64> {
+    Some(match v {
+        Value::I8(n) => *n as u64,
+        Value::I16(n) => *n as u64,
+        Value::I32(n) => *n as u64,
+        Value::I64(n) => *n as u64,
+        Value::U8(n) => *n as u64,
+        Value::U16(n) => *n as u64,
+        Value::U32(n) => *n as u64,
+        Value::U64(n) => *n,
+        _ => return None,
+    })
+}
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn geteuid() -> u32;
+}
+fn wait_input(fd: i32, deadline: Instant) -> Result<()> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(3000) as i32;
+    let mut p = PollFd {
+        fd,
+        events: 1,
+        revents: 0,
+    };
+    if remaining == 0 || unsafe { poll(&mut p, 1, remaining) } != 1 || p.revents & (1 | 16) == 0 {
+        return Err(fail("native child pipe timeout/failure"));
+    }
+    Ok(())
+}
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn request_from(child: &mut ChildGuard, expected: &[u8; db_child::REQUEST_BYTES]) -> Result<()> {
+    let mut out = child
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| fail("missing child request pipe"))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; db_child::REQUEST_BYTES + 1];
+    let mut n = 0;
+    loop {
+        wait_input(out.as_raw_fd(), deadline)?;
+        let k = out
+            .read(&mut buf[n..])
+            .map_err(|_| fail("native child request failure"))?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+        if n > expected.len() {
+            return Err(fail("extra native child request bytes"));
+        }
+    }
+    if n != expected.len() || &buf[..n] != expected {
+        return Err(fail("native child request differs from checked plan"));
+    }
+    Ok(())
+}
+fn finish(child: &mut ChildGuard, reply: &[u8; db_child::RESPONSE_BYTES]) -> Result<i32> {
+    let mut input = child
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| fail("missing child reply pipe"))?;
+    // One bounded PIPE_BUF-sized write to a fresh pipe; no other writer.
+    input
+        .write_all(reply)
+        .map_err(|_| fail("native child reply failure"))?;
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(s) = child
+            .0
+            .try_wait()
+            .map_err(|_| fail("native child wait failure"))?
+        {
+            return s
+                .code()
+                .ok_or_else(|| fail("native child killed by security policy"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(fail("native child did not finish"))
+}
+pub fn run(args: &[OsString]) -> Result<i32> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(fail("native database broker requires Linux x86_64"));
+    }
+    if args.len() != 5 || args[1] != "--ca" || args[3] != "--secret-file" {
+        return Err(fail(
+            "usage: xeo db run SOURCE.xeo --ca FILE --secret-file FILE",
+        ));
+    }
+    let source = crate::policy::canonical_source(Path::new(&args[0]))?;
+    if source.extension().and_then(|x| x.to_str()) != Some("xeo") {
+        return Err(fail("expected Xeo source"));
+    }
+    let parent = source
+        .parent()
+        .ok_or_else(|| fail("invalid source parent"))?;
+    let text = crate::policy::read_source(&source)?;
+    let app =
+        db::parse_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let (_, raw) =
+        crate::policy::discover_raw(parent)?.ok_or_else(|| fail("database manifest required"))?;
+    let policy = parse_policy(&raw)?;
+    if policy.query != app.query().name {
+        return Err(fail("query is not approved by manifest"));
+    }
+    let stage = Stage::new(parent)?;
+    let ca = stage.0.join("approved-ca");
+    fs::write(&ca, snapshot(Path::new(&args[2]), 256 * 1024, false)?)
+        .map_err(|_| fail("cannot stage CA snapshot"))?;
+    if digest(&ca)? != policy.ca_sha256 {
+        return Err(fail("CA digest mismatch"));
+    }
+    let approved = ApprovedLoopback::new(policy.port, &policy.database, &policy.role, &ca)
+        .map_err(|_| fail("invalid approved endpoint"))?;
+    let mut bytes = snapshot(Path::new(&args[4]), 4098, true)?;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    let pass = Password::new(&bytes);
+    for b in &mut bytes {
+        unsafe { std::ptr::write_volatile(b, 0) }
+    }
+    let pass = pass.map_err(|_| fail("invalid password secret"))?;
+    // Bind effective policy, schema and exactly one checked invocation, not a
+    // filename or mutable adjacent report. Password/path never enter the plan.
+    let canonical=format!("xeo-db-broker-v1\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nquery={}\nparameter={}\nexpected={}\n{}",policy.port,policy.database,policy.role,policy.ca_sha256,policy.query,app.parameter(),app.expected(),app.schema().snapshot_json());
+    let plan_file = stage.0.join("plan");
+    fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage plan"))?;
+    let h = digest(&plan_file)?;
+    let mut fp = [0; 32];
+    for (i, b) in fp.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| fail("invalid plan digest"))?;
+    }
+    let a = stage.0.join("child.S");
+    let o = stage.0.join("child.o");
+    let exe = stage.0.join("child");
+    fs::write(&a, db_child::generate(&app, &fp))
+        .map_err(|_| fail("cannot stage child assembly"))?;
+    tool(
+        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+        "GNU assembler",
+    )?;
+    tool(
+        Command::new("ld")
+            .args([
+                "-m",
+                "elf_x86_64",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-s",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o),
+        "GNU linker",
+    )?;
+    validate_elf(&exe)?;
+    let expected_request = db_child::request(&app, &fp);
+    let mut child = ChildGuard(
+        Command::new(&exe)
+            .env_clear()
+            .current_dir(&stage.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| fail("cannot start native child"))?,
+    );
+    request_from(&mut child, &expected_request)?;
+    if child
+        .0
+        .try_wait()
+        .map_err(|_| fail("native child state unavailable"))?
+        .is_some()
+    {
+        return Err(fail("native child exited before database read"));
+    }
+    let param = value(&app.query().parameters[0].ty, app.parameter())?;
+    let rows = xeo_postgres::read(&approved, &pass, app.schema(), &app.query().name, &[param]);
+    let (status, result) = match rows {
+        Ok(rows) if rows.is_empty() => (1, 0),
+        Ok(rows)
+            if rows.len() == 1
+                && rows[0].len() == 1
+                && rows[0][0].logical_type() == &app.query().projection[0].ty =>
+        {
+            (
+                0,
+                word(
+                    rows[0][0]
+                        .value()
+                        .ok_or_else(|| fail("unexpected null decoded result"))?,
+                )
+                .ok_or_else(|| fail("unexpected decoded result type"))?,
+            )
+        }
+        Ok(_) => (2, 0),
+        Err(e) => {
+            eprintln!("error[DB-009]: {e}");
+            (2, 0)
+        }
+    };
+    let exit = finish(&mut child, &db_child::response(&fp, status, result))?;
+    let wanted = match status {
+        1 => 79,
+        2 => 80,
+        0 if result == app.expected_word() => 0,
+        0 => 82,
+        _ => 81,
+    };
+    if exit != wanted {
+        return Err(fail("unexpected native child status"));
+    }
+    if exit == 0 {
+        println!(
+            "Native DB assertion passed (plan SHA-256 {h}; one committed read-only transaction)."
+        );
+    } else {
+        eprintln!("error[DB-009]: native DB assertion failed (status {exit})");
+    }
+    Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    #[test]
+    fn exact_deny_database_manifest() {
+        let valid=format!("[security]\ndefault=\"deny\"\n[database.primary]\nport=55433\ndatabase=\"sample\"\nrole=\"reader\"\nca_sha256=\"{HASH}\"\nquery=\"find\"");
+        assert_eq!(parse_policy(valid.as_bytes()).unwrap().port, 55433);
+        for text in [
+            valid.replace("deny", "allow"),
+            valid.replace("55433", "055433"),
+            valid.replace("55433", "0"),
+            valid.replace("55433", "65536"),
+            valid.replace("query=\"find\"", "query=\"find;DROP\""),
+            valid.replace(HASH, "ABC"),
+            format!("{valid}\nquery=\"other\""),
+            format!("{valid}\n[console]\nstdout=true"),
+            format!("{valid}\n[database.primary]"),
+            valid.replace("role=\"reader\"", "host=\"localhost\""),
+            valid.replace("role=\"reader\"", ""),
+        ] {
+            assert!(parse_policy(text.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn malformed_child_request_is_rejected_before_db_dispatch() {
+        // Test-only malicious stand-in; no actual SQL/DB path reached.
+        for script in [
+            "printf malformed",
+            "printf '0000000000000000000000000000000000000000000000000'",
+        ] {
+            let mut child = ChildGuard(
+                Command::new("sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(request_from(&mut child, &[0; db_child::REQUEST_BYTES]).is_err());
+        }
+    }
+}

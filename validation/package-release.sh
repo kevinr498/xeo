@@ -23,6 +23,10 @@ mkdir -p "$prebuilt/examples" "$evidence"
 cp target/release/xeo target/release/xeoc "$prebuilt/"
 mapfile -t sources < <(git ls-files "examples/*.xeo" | LC_ALL=C sort)
 for source in "${sources[@]}"; do
+  # This example has no standalone executable or schema-only artifact. The
+  # mandatory postgresql_native_acceptance.py harness executes the exact source
+  # through the optional broker, in both original and pristine rebuild.
+  if [[ "$source" == examples/postgresql_native/* ]]; then continue; fi
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
@@ -49,6 +53,10 @@ cd "$verification/$name"
 cargo test --offline --locked > "$root/validation/results/rebuilt-cargo.txt" 2>&1
 cargo build --release --offline --locked >> "$root/validation/results/rebuilt-cargo.txt" 2>&1
 for source in "${sources[@]}"; do
+  # This example has no standalone executable or schema-only artifact. The
+  # mandatory postgresql_native_acceptance.py harness executes the exact source
+  # through the optional broker, in both original and pristine rebuild.
+  if [[ "$source" == examples/postgresql_native/* ]]; then continue; fi
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"

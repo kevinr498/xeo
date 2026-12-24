@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod codegen;
 pub mod db;
+pub mod db_child;
 pub mod diag;
 pub mod ir;
 mod lexer;

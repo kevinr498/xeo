@@ -1,0 +1,14 @@
+import std.db
+
+type RowId = distinct Int32
+@table("native_rows")
+model Row {
+    @primary id: RowId
+    rating: UInt8
+}
+query find(id: RowId) {
+    SELECT rating FROM Row WHERE id = :id
+}
+fn main() {
+    db.expectOne(find, RowId(7), UInt8(42))
+}

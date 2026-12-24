@@ -43,3 +43,5 @@ xeo check and xeo db generate remain offline; build/run/verify/xeoc reject schem
 No typed writes, native driver/TLS/auth/pooling/owned transactions, broad SQL syntax, tenant RLS, migration/real schema check or database invariants proof yet. [Database integrity requirements](database-integrity.md) remain release gates.
 
 **0.24 status:** [Experimental trusted-host PostgreSQL read runtime](postgresql-runtime.md) supports the bounded verified TLS/SCRAM read subset through Rust and libpq. Offline schema/query artifact semantics are unchanged; no Xeo application-source DB capability, mutations, pooling or tenant isolation yet.
+
+**0.25 status:** [Brokered native PostgreSQL integer assertion](postgresql-native-assertion.md) is a closed app-entry profile executed through an optional trusted host broker. It compiles actual native code, has a dedicated manifest, private IPC and no credentials/network/raw SQL in the child. General Xeo language query results, writes, transaction scopes, pooling, tenant isolation and standalone DB deployment remain unsupported.

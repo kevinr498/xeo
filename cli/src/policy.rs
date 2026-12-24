@@ -48,7 +48,7 @@ pub fn canonical_source(path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-pub fn discover(source_dir: &Path) -> Result<Option<ManifestInput>, String> {
+pub fn discover_raw(source_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
     let mut immediate = None;
     for (depth, base) in source_dir.ancestors().enumerate() {
         let candidate = base.join("xeo.toml");
@@ -91,6 +91,12 @@ pub fn discover(source_dir: &Path) -> Result<Option<ManifestInput>, String> {
     if raw.len() > MAX_MANIFEST_BYTES {
         return Err(fail("xeo.toml exceeds 16 KiB limit"));
     }
+    Ok(Some((path, raw)))
+}
+pub fn discover(source_dir: &Path) -> Result<Option<ManifestInput>, String> {
+    let Some((path, raw)) = discover_raw(source_dir)? else {
+        return Ok(None);
+    };
     let text = std::str::from_utf8(&raw).map_err(|_| fail("xeo.toml must be valid UTF-8"))?;
     let manifest = Manifest::parse(text).map_err(fail)?;
     Ok(Some(ManifestInput {

@@ -287,7 +287,7 @@ pub fn parse_schema(source: &str) -> Result<Schema> {
         ));
     }
     let mut parser = Parser { tokens, i: 4 };
-    parser.parse()
+    parser.parse(false).map(|(schema, _)| schema)
 }
 struct Parser {
     tokens: Vec<Token>,
@@ -333,11 +333,12 @@ impl Parser {
             Ok(span)
         }
     }
-    fn parse(&mut self) -> Result<Schema> {
+    fn parse(&mut self, application: bool) -> Result<(Schema, Option<RawInvocation>)> {
         self.eat(&T::Semi);
         let mut models = Vec::new();
         let mut nominals = Vec::new();
         let mut queries = Vec::new();
+        let mut invocation = None;
         while self.current().kind != T::Eof {
             if self.eat(&T::Type) {
                 let (name, span) = self.ident()?;
@@ -407,11 +408,58 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
+            } else if application && self.eat(&T::Fn) {
+                invocation = Some(self.invocation()?);
+                self.expect(&T::Eof, "end of source after sole database entry")?;
+                break;
             } else {
                 return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query declarations; no executable code or other imports",self.current().span.clone()));
             }
         }
-        resolve(nominals, models, queries)
+        Ok((resolve(nominals, models, queries)?, invocation))
+    }
+    fn literal(&mut self) -> Result<(String, i128)> {
+        let (ty, span) = self.ident()?;
+        self.expect(&T::LParen, "'('")?;
+        let negative = self.eat(&T::Minus);
+        let tok = self.current().clone();
+        let T::Number(digits) = tok.kind else {
+            return Err(err(
+                "DB-008",
+                "expected one typed decimal integer literal",
+                tok.span,
+            ));
+        };
+        self.i += 1;
+        let value = digits
+            .parse::<i128>()
+            .map_err(|_| err("DB-008", "invalid integer literal", span.clone()))?;
+        self.expect(&T::RParen, "')'")?;
+        Ok((ty, if negative { -value } else { value }))
+    }
+    fn invocation(&mut self) -> Result<RawInvocation> {
+        let span = self.keyword("main")?;
+        self.expect(&T::LParen, "'('")?;
+        self.expect(&T::RParen, "')'")?;
+        self.expect(&T::LBrace, "'{'")?;
+        self.keyword("db")?;
+        self.expect(&T::Dot, "'.'")?;
+        self.keyword("expectOne")?;
+        self.expect(&T::LParen, "'('")?;
+        let (query, _) = self.ident()?;
+        self.expect(&T::Comma, "','")?;
+        let param = self.literal()?;
+        self.expect(&T::Comma, "','")?;
+        let expected = self.literal()?;
+        self.expect(&T::RParen, "')'")?;
+        self.eat(&T::Semi);
+        self.expect(&T::RBrace, "'}'")?;
+        Ok(RawInvocation {
+            query,
+            param,
+            expected,
+            span,
+        })
     }
     fn query(&mut self) -> Result<RawQuery> {
         let span = self.keyword("query")?;
@@ -940,4 +988,100 @@ impl Schema {
         json.push_str("\n}\n");
         json
     }
+}
+
+/// Finite native database application: the sole checked query and two literal
+/// values. The host broker owns connection authority; the child owns none.
+struct RawInvocation {
+    query: String,
+    param: (String, i128),
+    expected: (String, i128),
+    span: Span,
+}
+pub struct Application {
+    schema: Schema,
+    query: String,
+    parameter: i128,
+    expected: i128,
+}
+impl Application {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn query(&self) -> &Query {
+        self.schema
+            .queries
+            .iter()
+            .find(|q| q.name == self.query)
+            .expect("checked query")
+    }
+    pub fn parameter(&self) -> i128 {
+        self.parameter
+    }
+    pub fn expected(&self) -> i128 {
+        self.expected
+    }
+    pub fn parameter_word(&self) -> u64 {
+        self.parameter as u64
+    }
+    pub fn expected_word(&self) -> u64 {
+        self.expected as u64
+    }
+}
+pub fn parse_application(source: &str) -> Result<Application> {
+    let tokens = lex_bounded(source)?;
+    if !schema_tokens(&tokens) {
+        return Err(err(
+            "DB-008",
+            "database application must begin with import std.db",
+            0..0,
+        ));
+    }
+    let (schema, invocation) = Parser { tokens, i: 4 }.parse(true)?;
+    let raw = invocation.ok_or_else(|| {
+        err(
+            "DB-008",
+            "database application requires one terminal fn main db.expectOne entry",
+            0..0,
+        )
+    })?;
+    let fail = |msg: &str| err("DB-008", msg, raw.span.clone());
+    let q = schema
+        .queries
+        .iter()
+        .find(|q| q.name == raw.query)
+        .ok_or_else(|| fail("unknown database entry query"))?;
+    if q.parameters.len() != 1
+        || q.projection.len() != 1
+        || q.projection[0].nullable
+        || !q.at_most_one
+    {
+        return Err(fail("db.expectOne requires one parameter, one nonnullable projection, and an at_most_one query"));
+    }
+    let validate = |(name, value): &(String, i128), ty: &LogicalType| {
+        let Scalar::Integer(i) = ty.scalar else {
+            return Err(fail(
+                "native database entry only supports integer scalar types",
+            ));
+        };
+        let name_matches = if let Some(n) = &ty.nominal {
+            n == name
+        } else {
+            Integer::from_name(name) == Some(i)
+        };
+        if !name_matches || !i.contains(*value) {
+            return Err(fail(
+                "db.expectOne literal has wrong exact logical type or integer range",
+            ));
+        }
+        Ok(*value)
+    };
+    let parameter = validate(&raw.param, &q.parameters[0].ty)?;
+    let expected = validate(&raw.expected, &q.projection[0].ty)?;
+    Ok(Application {
+        schema,
+        query: raw.query,
+        parameter,
+        expected,
+    })
 }
