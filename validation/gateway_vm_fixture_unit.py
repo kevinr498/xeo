@@ -1,6 +1,11 @@
 """Offline guest receipt/cpio guard tests only; no package or VM invocation."""
 import copy
 import gzip
+import importlib.util
+import os
+import subprocess
+import sys
+from unittest.mock import patch
 import json
 from pathlib import Path
 import tempfile
@@ -85,7 +90,49 @@ def fake_serial(actual=None):
              "XEO_VM_GUEST_GLOBAL_CONFIGURED 4096 1024 256","XEO_VM_GUEST_GLOBAL_AFTER 4096 1024 256",
              "XEO_VM_DUPLICATE_EXIT 1","XEO_VM_DONE"]
     return "\n".join(rows)
+def namespace_identity_checks():
+    spec=importlib.util.spec_from_file_location("guest_traffic",Path(__file__).parent/"gateway_vm/guest-traffic.py")
+    g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+    # Real read-only nsfs observations on the current namespace; no namespace
+    # creation, setns, network mutation or socket execution on this host.
+    actual=g.current_identity()
+    assert g.identity_token(actual)==os.readlink("/proc/self/ns/net")
+    probe=json.loads(subprocess.check_output([sys.executable,"-c",g.CURRENT_PROBE],text=True))
+    assert probe==[*actual,g.identity_token(actual)]
+    fd=os.open("/proc/self/ns/pid",os.O_RDONLY)
+    try:refused(lambda:g.namespace_identity(fd))
+    finally:os.close(fd)
+    with tempfile.TemporaryFile() as file:
+        try:g.namespace_identity(file.fileno())
+        except (OSError,RuntimeError):pass
+        else:raise AssertionError("regular file admitted as network namespace")
+
+    # Model a named-bind fd independently of actual creation privileges.
+    # Only the entered /proc/self/ns/net canonical token is authoritative.
+    outer=(1,41);target=(1,42);token="net:[42]"
+    def build(excluded,entered,identity=target):
+        with patch.object(g.os,"open",return_value=7),patch.object(g.os,"close"), \
+             patch.object(g,"current_identity",return_value=outer), \
+             patch.object(g,"namespace_identity",return_value=identity), \
+             patch.object(g.old,"ns_token",return_value="net:[41]"), \
+             patch.object(g.os,"readlink",return_value="/run/netns/gateway"), \
+             patch.object(g.old,"plain",return_value=json.dumps(entered)) as plain:
+            n=g.PinnedGuest("gateway","net:[41]",excluded)
+            assert n.token==token and n.identity==target
+            assert plain.call_args.args[0][1]=="--net=/proc/self/fd/7"
+            assert plain.call_args.kwargs["pass_fds"]==(7,)
+            with patch.object(g,"namespace_identity",return_value=(2,42)):
+                refused(lambda:n.command(["/usr/bin/true"]))
+            n.close()
+    build({"net:[41]"},[1,42,token])
+    refused(lambda:build({"net:[41]",token},[1,42,token]))
+    refused(lambda:build({"net:[41]"},[1,42,token],outer))
+    refused(lambda:build({"net:[41]"},[2,42,token]))
+    refused(lambda:build({"net:[41]"},[1,43,token]))
+    refused(lambda:build({"net:[41]"},[1,42,"net:[43]"]))
+
 def main():
+    namespace_identity_checks()
     text=fake_serial()
     validate=lambda value:f.validate_guest(value,HOST_BOOT,KREL)
     assert validate(text)["status"]=="passed"
@@ -263,5 +310,5 @@ def main():
         assert seen["dev/null"][:3]==(0o20600,1,3)
         assert seen["init"][3]==b"fixture\n"
         assert not (root/"dev/console").exists() and not (root/"dev/null").exists()
-    print("Offline independent guest receipt and rootless initramfs checks passed (no guest/kernel execution)")
+    print("Offline independent guest receipt and rootless initramfs checks passed (no guest boot or network mutation)")
 if __name__=="__main__":main()

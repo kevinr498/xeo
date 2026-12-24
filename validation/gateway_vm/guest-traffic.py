@@ -5,6 +5,7 @@ Not a deployment capability, not a native application facility. Reuses
 the frozen hosted synthetic echo/route/capture functions, with only IPv4
 and pinned named guest netns. No runner host sysctls, sockets or routes.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -34,23 +35,57 @@ def guard():
     links=json.loads(old.plain([old.IP,"-j","link","show"]))
     require([x["ifname"] for x in links]==["lo"],"guest outer namespace has nonloopback interface")
 
+# NS_GET_NSTYPE is the Linux nsfs ioctl _IO(0xb7, 0x3). A named
+# ip-netns bind mount can have an fd symlink spelling /run/netns/name,
+# unlike the anonymous /proc/PID/ns/net spelling net:[inode].
+# Authenticate the namespace object, not its mount-path spelling.
+NS_GET_NSTYPE=0xb703
+CLONE_NEWNET=0x40000000
+
+def namespace_identity(fd):
+    require(fcntl.ioctl(fd,NS_GET_NSTYPE)==CLONE_NEWNET,"not a network namespace fd")
+    st=os.fstat(fd)
+    require(st.st_ino>0,"invalid network namespace inode")
+    return st.st_dev,st.st_ino
+
+def identity_token(identity):
+    return f"net:[{identity[1]}]"
+
+def current_identity():
+    fd=os.open("/proc/self/ns/net",os.O_RDONLY|os.O_CLOEXEC)
+    try:return namespace_identity(fd)
+    finally:os.close(fd)
+
+# Executed by the existing fixed guest nsenter command, never host-evaluated.
+CURRENT_PROBE="""import fcntl,json,os
+fd=os.open('/proc/self/ns/net',os.O_RDONLY|os.O_CLOEXEC)
+if fcntl.ioctl(fd,0xb703)!=0x40000000: raise SystemExit("wrong namespace type")
+st=os.fstat(fd)
+print(json.dumps([st.st_dev,st.st_ino,os.readlink('/proc/self/ns/net')]))
+os.close(fd)
+"""
+
 class PinnedGuest:
     def __init__(self,name,outer,excluded):
         require(name in ("gateway","lan","wan"),"unexpected synthetic namespace")
         self.name=name;self.outer=outer;self.host_net=outer;self.pid_token=old.ns_token("pid")
         self.fd=os.open("/run/netns/"+name,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
-        self.token=os.readlink(f"/proc/self/fd/{self.fd}")
         try:
-            require(re.fullmatch(r"net:\[[0-9]+\]",self.token) and self.token not in excluded,
+            self.identity=namespace_identity(self.fd)
+            self.token=identity_token(self.identity)
+            self.outer_identity=current_identity()
+            require(identity_token(self.outer_identity)==self.outer
+                    and self.identity!=self.outer_identity and self.token not in excluded,
                     "wrong or repeated guest network namespace")
-            require(self.run(["/usr/bin/readlink","/proc/self/ns/net"]).strip()==self.token,
-                    "current namespace token mismatch")
+            entered=json.loads(self.run(["/usr/bin/python3","-c",CURRENT_PROBE]))
+            require(entered==[*self.identity,self.token],"current namespace identity mismatch")
         except Exception:
             self.close();raise
     def command(self,args):
         require(self.fd is not None and old.ns_token()==self.outer
-                and os.readlink(f"/proc/self/fd/{self.fd}")==self.token
-                and self.token!=self.outer,"guest pinned netns identity changed")
+                and current_identity()==self.outer_identity
+                and namespace_identity(self.fd)==self.identity
+                and self.identity!=self.outer_identity and self.token!=self.outer,"guest pinned netns identity changed")
         return [old.NSENTER,f"--net=/proc/self/fd/{self.fd}","--",*args]
     def run(self,args,*,expect=0,timeout=15):
         return old.plain(self.command(args),expect=expect,timeout=timeout,pass_fds=(self.fd,))
@@ -112,6 +147,7 @@ def run():
     guard()
     outer=old.ns_token()
     outer_fd=os.open("/proc/self/ns/net",os.O_RDONLY|os.O_CLOEXEC)
+    require(identity_token(namespace_identity(outer_fd))==outer,"outer namespace identity mismatch")
     r={"status":"failed","scope":"isolated-guest-fixture-only","deployment_ready":False,
        "conntrack_limit_enforced":False,"production_activation":False,"ipv6_activation_attempted":False,
        "fixture_ipv4_activation_attempted":False,"phase":"pinned-synthetic-namespace"}
