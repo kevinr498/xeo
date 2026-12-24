@@ -813,3 +813,205 @@ fn actual_native_rollback_handler_stage_reason_and_nonrollback_bypass() {
         .unwrap();
     assert_eq!(c.wait().unwrap().code(), Some(90));
 }
+
+const STAGED: &str = include_str!("../../examples/postgresql_native_staged/inner_catch.xeo");
+#[test]
+fn staged_inner_catch_exact_scope_and_existing_checked_handler() {
+    let app = db::parse_write_application(STAGED).unwrap();
+    assert!(app.staged());
+    assert!(db::is_write_application(STAGED).unwrap());
+    assert_eq!(app.rollback_handler().unwrap().name(), "onRollback");
+    assert!(!db::parse_write_application(ROLLBACK).unwrap().staged());
+    assert!(!db::parse_write_application(WRITE).unwrap().staged());
+    for (old,new) in [
+        ("transaction db {","transaction other {"),
+        ("try {\n            db.insert(add_invoice","try {\n            db.insert(add_customer"),
+        ("try {\n            db.insert(add_invoice","try {\n            db.insert(add_invoice"),
+        ("catch DbRollback => onRollback","catch DbRollback => missing"),
+        ("catch DbRollback => onRollback","catch DbWriteReason => onRollback"),
+        ("catch DbRollback => onRollback","catch DbRollback => onRollback db.insert(add_customer,CustomerId(\"01010101-0101-0101-0101-010101010101\"),String(\"extra\"));"),
+        ("fn main() {","fn main() { try {"),
+        ("Unique => { return true }","Unique => { return onRollback(failure) }"),
+        ("Unique => { return true }","Unique => { return 0 }"),
+    ]{
+        if old==new{continue;}
+        let changed=STAGED.replace(old,new);
+        assert_ne!(changed,STAGED,"missing {old}");
+        assert!(db::parse_write_application(&changed).is_err(),"accepted {old}->{new}");
+    }
+    assert!(db::parse_application(STAGED).is_err());
+    assert!(db::parse_schema(STAGED).is_err());
+}
+#[test]
+fn actual_native_staged_phases_and_scope_resolution() {
+    use w::{Phase as P, Status as S};
+    use xeo_compiler::{db_rollback_child::Reason as R, db_staged_child as w};
+    let app = db::parse_write_application(STAGED).unwrap();
+    let plan = [0x31; 32];
+    let asm = w::generate(&app, &plan);
+    let (_d, x) = compile(&asm);
+    let ok = [(P::Begin, S::Ack, None), (P::First, S::Ack, None)];
+    let healthy = [
+        ok[0],
+        ok[1],
+        (P::Second, S::Ack, None),
+        (P::Commit, S::Committed, None),
+    ];
+    let accepted = [
+        ok[0],
+        ok[1],
+        (P::Second, S::SecondRolledBack, Some(R::ForeignKey)),
+        (P::Commit, S::CommitRefused, Some(R::ForeignKey)),
+    ];
+    let declined = [
+        ok[0],
+        ok[1],
+        (P::Second, S::SecondRolledBack, Some(R::Unique)),
+        (P::Rollback, S::RollbackResolved, Some(R::Unique)),
+    ];
+    let first_failure = [ok[0], (P::First, S::FirstRolledBack, Some(R::Unique))];
+    let begin_failure = [(P::Begin, S::BeginFailed, None)];
+    let unconfirmed = [ok[0], ok[1], (P::Second, S::RollbackUnconfirmed, None)];
+    let unknown = [
+        ok[0],
+        ok[1],
+        (P::Second, S::Ack, None),
+        (P::Commit, S::CommitUnknown, None),
+    ];
+    let bypass = [ok[0], ok[1], (P::Second, S::SecondBypass, None)];
+    for (steps, want) in [
+        (&healthy[..], 0),
+        (&accepted[..], 90),
+        (&declined[..], 86),
+        (&first_failure[..], 85),
+        (&begin_failure[..], 84),
+        (&unconfirmed[..], 87),
+        (&unknown[..], 88),
+        (&bypass[..], 86),
+    ] {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut output = c.stdout.take().unwrap();
+        for (phase, status, reason) in steps {
+            let mut req = [0; w::REQUEST_BYTES];
+            output.read_exact(&mut req).unwrap();
+            assert_eq!(req, w::request(&plan, *phase));
+            if phase.terminal() {
+                let mut byte = [0];
+                assert_eq!(
+                    output.read(&mut byte).unwrap(),
+                    0,
+                    "terminal request requires EOF before reply"
+                );
+            }
+            input
+                .write_all(&w::response(&plan, *phase, *status, *reason))
+                .unwrap();
+        }
+        drop(input);
+        let mut remaining = Vec::new();
+        output.read_to_end(&mut remaining).unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    }
+    // Wrong phase, digest, unrecognized status, reason for ACK, truncated reply.
+    let mut bad = w::response(&plan, P::First, S::Ack, None).to_vec();
+    let mut invalid = vec![
+        std::mem::take(&mut bad),
+        w::response(&[0; 32], P::Begin, S::Ack, None).to_vec(),
+        vec![0; 12],
+    ];
+    let mut bad = w::response(&plan, P::Begin, S::Ack, None).to_vec();
+    bad[48] = 11;
+    invalid.push(bad);
+    let mut bad = w::response(&plan, P::Begin, S::Ack, None).to_vec();
+    bad[56] = 1;
+    invalid.push(bad);
+    for reply in invalid {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut req = [0; 48];
+        c.stdout.take().unwrap().read_exact(&mut req).unwrap();
+        c.stdin.take().unwrap().write_all(&reply).unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(81));
+    }
+    // The ordinary handler arithmetic trap has no final COMMIT/ROLLBACK request.
+    let trap = STAGED.replace(
+        "ForeignKey => { return true }",
+        "ForeignKey => { let a:UInt8=255 let b:UInt8=a+1 return b>0 }",
+    );
+    let trapped = db::parse_write_application(&trap).unwrap();
+    let (_d, x) = compile(&w::generate(&trapped, &plan));
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = c.stdin.take().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    for (phase, status, reason) in [
+        ok[0],
+        ok[1],
+        (P::Second, S::SecondRolledBack, Some(R::ForeignKey)),
+    ] {
+        let mut req = [0; 48];
+        out.read_exact(&mut req).unwrap();
+        assert_eq!(req, w::request(&plan, phase));
+        input
+            .write_all(&w::response(&plan, phase, status, reason))
+            .unwrap();
+    }
+    let mut remaining = Vec::new();
+    out.read_to_end(&mut remaining).unwrap();
+    assert!(remaining.is_empty());
+    assert_eq!(c.wait().unwrap().code(), Some(70));
+    drop(input);
+    // Actual kernel denial, including a pointer between approved phase frames.
+    for probe in [
+        "mov eax,41\n mov edi,2\n mov esi,1\n xor edx,edx",
+        "mov eax,257\n xor edi,edi",
+        "mov eax,59\n xor edi,edi",
+        "mov eax,39",
+        "mov eax,0x40000001",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest0]\n mov edx,48",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest1+1]\n mov edx,48",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest4]\n mov edx,40",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest3]\n mov edx,48",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lreply_prefix]\n mov edx,48",
+        "mov eax,0\n mov edi,1\n lea rsi,[rip+.Lresponse]\n mov edx,64",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,64",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse]\n mov edx,56",
+        "mov eax,3\n xor edi,edi",
+        "mov eax,3\n movabs rdi,4294967297",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd+1]\n mov esi,1\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,2\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,1\n mov edx,1",
+    ] {
+        let modified = asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        );
+        let (_d, x) = compile(&modified);
+        let c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        );
+    }
+}

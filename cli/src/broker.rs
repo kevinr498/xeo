@@ -676,6 +676,8 @@ fn checked_rollback_receipt(
         .unwrap_or_default();
     Err(format!("error[DB-012]: database outcome: {}{reason}; native receipt failed; do not retry automatically",outcome.description()))
 }
+#[path = "staged_broker.rs"]
+mod staged;
 fn run_write(
     source: &Path,
     parent: &Path,
@@ -742,7 +744,10 @@ fn run_write(
     let args_file = stage.0.join("arguments.input");
     fs::write(&args_file, app.canonical_arguments())
         .map_err(|_| fail("cannot stage checked write arguments identity"))?;
-    let canonical = if let Some(handler) = app.rollback_handler() {
+    let canonical = if app.staged() {
+        let handler = app.rollback_handler().expect("checked staged handler");
+        format!("xeo-db-broker-v5\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nhandler={}\nprofile=staged-inner-catch\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,handler.name())
+    } else if let Some(handler) = app.rollback_handler() {
         format!("xeo-db-broker-v4\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nhandler={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,handler.name())
     } else {
         format!("xeo-db-broker-v3\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?)
@@ -761,7 +766,9 @@ fn run_write(
     let exe = stage.0.join("child");
     fs::write(
         &a,
-        if app.rollback_handler().is_some() {
+        if app.staged() {
+            xeo_compiler::db_staged_child::generate(&app, &fp)
+        } else if app.rollback_handler().is_some() {
             db_rollback_child::generate(&app, &fp)
         } else {
             db_write_child::generate(&app, &fp)
@@ -799,6 +806,9 @@ fn run_write(
             .spawn()
             .map_err(|_| fail("cannot start native write child"))?,
     );
+    if app.staged() {
+        return staged::run(&mut child, &fp, &h, &approved, &pass, &first, &second);
+    }
     let request = if app.rollback_handler().is_some() {
         db_rollback_child::request(&fp)
     } else {

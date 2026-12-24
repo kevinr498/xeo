@@ -91,6 +91,8 @@ second="{second}"
             return run(prepare(text,pol,cert,pw,bin),env=clean,timeout=60)
         def expect(label,text,status,pol=None,cert=ca,pw=secret,bin=exe):
             result=execute(text,pol,cert,pw,bin)
+            if result.returncode!=status:
+                print(f"Unexpected exit {result.returncode}; expected {status}; stderr: {result.stderr.decode(errors='replace')[:1200]}",flush=True)
             record(label,result.returncode==status)
             return result
         def reject(label,text,pol=None,cert=ca,pw=secret,bin=exe):
@@ -141,14 +143,14 @@ second="{second}"
         # survive native acknowledgement failure. Only the exact disposable
         # writer session and its own native child may be terminated.
         record("deferred-COMMIT-pause-installed",pg(db,"CREATE FUNCTION public.test_commit_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NULL; END; $$; CREATE CONSTRAINT TRIGGER test_commit_pause AFTER INSERT ON public.invoices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_commit_pause()").returncode==0)
-        def during_commit(text,kill_db=False,kill_child=False,statement=False,case="v3"):
+        def during_commit(text,kill_db=False,kill_child=False,statement=False,case="v3",app_name="xeo-experimental-write-pair"):
             proc=subprocess.Popen([str(x) for x in prepare(text)],cwd=root,env=clean,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
                 deadline=time.monotonic()+15
                 pid=""
                 while time.monotonic()<deadline and proc.poll() is None:
                     phase="query LIKE 'INSERT INTO %'" if statement else "query='COMMIT'"
-                    v=pg(db,"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer' AND application_name='xeo-experimental-write-pair' AND "+phase+" AND wait_event='PgSleep'")
+                    v=pg(db,"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer' AND application_name='"+app_name+"' AND "+phase+" AND wait_event='PgSleep'")
                     pid=v.stdout.decode().strip()
                     if v.returncode==0 and re.fullmatch(r"[0-9]+",pid):break
                     time.sleep(.05)
@@ -296,6 +298,57 @@ second="{second}"
         reject("catch-handler-wrong-name",invalid.replace("catch DbRollback => onRollback","catch DbRollback => noSuch"))
         reject("catch-ordinary-inner-catch-not-supported",invalid.replace("try {transaction db {","transaction db {try {",1))
         intact("catch-invalid-sources-no-inserts",4)
+        # 0.31: actual phase-controlled owned runtime, with a catch *inside*
+        # the transaction. A handled error cannot authorize commit.
+        def inner_source(c,i,fk,want_reason,email=None,installments=42,handler_body=None):
+            outer=catch_source(c,i,fk,"Second",want_reason,email or f"inner-{c}",installments,handler_body)
+            head,body=outer.split("fn main(){try {transaction db {",1)
+            first,second=body.split("db.insert(add_invoice,",1)
+            second=second.replace("}} catch DbRollback => onRollback }","} catch DbRollback => onRollback }}",1)
+            return head+"fn main(){transaction db {"+first+"try {db.insert(add_invoice,"+second
+        owned_name="xeo-experimental-owned-write"
+        exact_staged=(root/"examples/postgresql_native_staged/inner_catch.xeo").read_text()
+        expect("staged-exact-tracked-example-first-error-bypasses-inner-catch",exact_staged,85)
+        accepted=expect("staged-inner-catch-real-FK",inner_source(50,51,99,"ForeignKey"),90)
+        record("staged-actual-poisoned-consuming-commit-refused",b"consuming commit returned RollbackOnly" in accepted.stderr and b"ForeignKey" in accepted.stderr)
+        intact("staged-caught-error-cannot-commit-first-write",4)
+        declined=expect("staged-inner-catch-declined",inner_source(50,51,99,"Unique"),86)
+        record("staged-actual-poisoned-consuming-rollback",b"consuming rollback returned RollbackOnly" in declined.stderr)
+        expect("staged-first-failure-not-caught",inner_source(1,51,1,"Unique",handler_body=trap),85)
+        expect("staged-handler-trap-after-rollback",inner_source(50,51,99,"ForeignKey",handler_body=trap),70)
+        stalled=expect("staged-handler-timeout-no-commit",inner_source(50,51,99,"ForeignKey",handler_body="while true { } return true"),89)
+        record("staged-handler-timeout-reports-rollback",b"rollback confirmed" in stalled.stderr and b"do not retry" in stalled.stderr)
+        intact("staged-declined-trapped-and-timeout-no-partial-data",4)
+        healthy=expect("staged-healthy-two-writes-explicit-final-commit",inner_source(52,53,52,"ForeignKey",handler_body=trap),0)
+        record("staged-healthy-confirmed-commit",b"Native staged DB transaction confirmed committed" in healthy.stdout)
+        intact("staged-healthy-pair-committed",5)
+        expect("staged-verified-CA-failure-bypasses-handler",inner_source(54,55,54,"ForeignKey",handler_body=trap),83,pol=policy(wrong_ca),cert=wrong_ca)
+        record("staged-test-second-disconnect-installed",pg(db,"CREATE FUNCTION public.test_disconnect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()); RETURN NEW; END; $$; CREATE TRIGGER test_disconnect BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_disconnect()").returncode==0)
+        try:
+            expect("staged-unconfirmed-rollback-bypasses-handler",inner_source(54,55,54,"ForeignKey",handler_body=trap),87)
+            intact("staged-disconnect-no-partial-data",5)
+        finally:
+            record("staged-test-second-disconnect-removed",pg(db,"DROP TRIGGER test_disconnect ON public.invoices; DROP FUNCTION public.test_disconnect()").returncode==0)
+        record("staged-second-success-pause-installed",pg(db,"CREATE FUNCTION public.test_slow_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NEW; END; $$; CREATE TRIGGER test_slow_success BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_slow_success()").returncode==0)
+        try:
+            status,out,err=during_commit(inner_source(56,57,56,"ForeignKey"),kill_child=True,statement=True,case="v5-precommit",app_name=owned_name)
+            record("staged-native-loss-before-commit-rolls-back-even-after-successful-second-insert",status==89 and b"rollback confirmed before any COMMIT" in err)
+            intact("staged-before-commit-child-loss-no-partial-data",5)
+        finally:
+            record("staged-second-success-pause-removed",pg(db,"DROP TRIGGER test_slow_success ON public.invoices; DROP FUNCTION public.test_slow_success()").returncode==0)
+        record("staged-commit-pause-installed",pg(db,"CREATE FUNCTION public.test_commit_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NULL; END; $$; CREATE CONSTRAINT TRIGGER test_commit_pause AFTER INSERT ON public.invoices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_commit_pause()").returncode==0)
+        try:
+            status,out,err=during_commit(inner_source(58,59,58,"ForeignKey",handler_body=trap),kill_db=True,case="v5-unknown",app_name=owned_name)
+            record("staged-actual-commit-disconnect-unknown",status==88)
+            intact("staged-unknown-precommit-disconnect-no-partial-data",5)
+            status,out,err=during_commit(inner_source(60,61,60,"ForeignKey",handler_body=trap),kill_child=True,case="v5-receipt",app_name=owned_name)
+            record("staged-postdispatch-native-loss-preserves-actual-commit",status==89 and b"confirmed committed" in err)
+            intact("staged-confirmed-commit-retained",6)
+        finally:
+            record("staged-commit-pause-removed",pg(db,"DROP TRIGGER test_commit_pause ON public.invoices; DROP FUNCTION public.test_commit_pause()").returncode==0)
+        reject("staged-cannot-execute-raw-sql",inner_source(62,63,62,"ForeignKey").replace("db.insert(add_invoice,", 'db.insert("INSERT INTO invoices",'))
+        reject("staged-handler-cannot-issue-more-writes",inner_source(62,63,62,"ForeignKey",handler_body="db.insert(add_customer,CustomerId(1),String(1)) return true"))
+        intact("staged-negative-syntax-no-writes",6)
         record("no-persistent-stage-or-credential-copy",sorted(p.name for p in app.iterdir())==["atomic.xeo","xeo.toml"])
 
 finally:

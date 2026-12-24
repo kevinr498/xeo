@@ -3,6 +3,7 @@ pub mod codegen;
 pub mod db;
 pub mod db_child;
 pub mod db_rollback_child;
+pub mod db_staged_child;
 pub mod db_write_child;
 pub mod diag;
 pub mod ir;

@@ -578,17 +578,38 @@ impl Parser {
         self.expect(&T::LBrace, "'{'")?;
         let first = self.write_call()?;
         self.eat(&T::Semi);
+        let staged = self.eat(&T::Try);
+        if staged {
+            if caught {
+                return Err(err(
+                    "DB-014",
+                    "cannot combine outer and inner rollback catches",
+                    span,
+                ));
+            }
+            self.expect(&T::LBrace, "'{' before second INSERT")?;
+        }
         let second = self.write_call()?;
         self.eat(&T::Semi);
-        self.expect(&T::RBrace, "'}' after exactly two INSERT calls")?;
-        let catch_name = if caught {
-            self.expect(&T::RBrace, "'}' after try transaction")?;
-            self.expect(&T::Catch, "'catch' after try transaction")?;
+        let catch_name = if staged {
+            self.expect(&T::RBrace, "'}' after second INSERT")?;
+            self.expect(&T::Catch, "'catch' after second INSERT")?;
             self.keyword("DbRollback")?;
             self.expect(&T::FatArrow, "'=>' before rollback handler")?;
-            Some(self.ident()?.0)
+            let name = self.ident()?.0;
+            self.expect(&T::RBrace, "'}' after transaction scope")?;
+            Some(name)
         } else {
-            None
+            self.expect(&T::RBrace, "'}' after exactly two INSERT calls")?;
+            if caught {
+                self.expect(&T::RBrace, "'}' after try transaction")?;
+                self.expect(&T::Catch, "'catch' after try transaction")?;
+                self.keyword("DbRollback")?;
+                self.expect(&T::FatArrow, "'=>' before rollback handler")?;
+                Some(self.ident()?.0)
+            } else {
+                None
+            }
         };
         self.expect(&T::RBrace, "'}' after transaction")?;
         Ok(RawWriteInvocation {
@@ -597,6 +618,7 @@ impl Parser {
             span,
             catch_name,
             handler: None,
+            staged,
         })
     }
     fn write_call(&mut self) -> Result<RawWriteCall> {
@@ -1727,6 +1749,7 @@ struct RawWriteCall {
     span: Span,
 }
 struct RawWriteInvocation {
+    staged: bool,
     first: RawWriteCall,
     second: RawWriteCall,
     span: Span,
@@ -1747,6 +1770,7 @@ pub struct WriteApplication {
     names: [String; 2],
     values: [Vec<WriteValue>; 2],
     rollback_handler: Option<CheckedHandler>,
+    staged: bool,
 }
 impl WriteApplication {
     pub fn schema(&self) -> &Schema {
@@ -1760,6 +1784,9 @@ impl WriteApplication {
                 .find(|p| p.name() == name)
                 .expect("checked plan")
         })
+    }
+    pub fn staged(&self) -> bool {
+        self.staged
     }
     pub fn rollback_handler(&self) -> Option<&CheckedHandler> {
         self.rollback_handler.as_ref()
@@ -1930,6 +1957,7 @@ pub fn parse_write_application(source: &str) -> Result<WriteApplication> {
         names,
         values: checked,
         rollback_handler,
+        staged: raw.staged,
     })
 }
 

@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.30
+# Xeo language specification — draft 0.31
 
 **Secure by design. Correct by construction.**
 
@@ -38,6 +38,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.28 explicit native atomic write transaction](postgresql-native-transaction.md)
 - [Implemented 0.29 typed native rollback-before-catch](postgresql-rollback-handler.md)
 - [Implemented 0.30 owned rollback-only trusted-host transaction](postgresql-owned-transaction.md)
+- [Implemented 0.31 staged native inner transaction catch](postgresql-staged-transaction.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)
