@@ -38,6 +38,19 @@ def main():
     refused(lambda:fixture.set_sys(NeverExecute(),"/proc/sys/kernel/hostname","unsafe"))
     # This run is not a hosted CI privilege path, so refuse at the outer guard.
     refused(lambda:fixture.run_outer(argparse.Namespace(compiler=None,tools=None,evidence=None)))
-    print("Gateway CI offline guards passed (no kernel operations)")
+    from types import SimpleNamespace
+    r=fixture.public_receipt(
+        {"status":"failed","phase":"isolated-receipt","isolated_exit":1,"error":"kernel failed",
+         "fixture":{"phase":"kernel-syntax-check","error":"nft: bad token at /home/runner/work/xeo/file.nft\npassword=must-not-print\ncontrol\x1b[1m","checks":{"kernel_syntax":True,"bad key":"ignore"}}},
+        None,
+    )
+    assert r["fixture_phase"]=="kernel-syntax-check" and r["isolated_exit"]==1
+    assert r["completed_check_names"]==["kernel_syntax"]
+    assert "[runner-path]" in r["fixture_error"] and "must-not-print" not in r["fixture_error"] and "\x1b" not in r["fixture_error"]
+    r=fixture.public_receipt({"status":"failed","phase":"isolated-launch","error":"bad launcher"},
+                             SimpleNamespace(stderr="unshare: Operation not permitted\nAPI_KEY=must-not-print"))
+    assert "Operation not permitted" in r["launcher_error_excerpt"] and "must-not-print" not in r["launcher_error_excerpt"]
+    assert len(fixture.safe_diagnostic("x"*20000))<=600
+    print("Gateway CI offline guards and public diagnostic bounds passed (no kernel operations)")
 if __name__=="__main__":
     main()

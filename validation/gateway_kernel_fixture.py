@@ -95,6 +95,54 @@ def verify_plan(plan_dir):
     require(len(base) == 2 and sha(base[0] + b"\n}\n") == report["plan_sha256"], "plan digest mismatch")
     return nft, report
 
+def safe_diagnostic(value):
+    """Bounded CI-public diagnostic, no arbitrary environment or file dumps.
+    Control characters are normalized and secret-like lines suppressed.
+    JSON encoding keeps embedded text out of workflow command syntax.
+    """
+    if not isinstance(value,str):
+        return ""
+    lines=[]
+    source_lines=value.splitlines()
+    selected=source_lines if len(source_lines)<=24 else source_lines[:8]+["[diagnostic lines omitted]"]+source_lines[-15:]
+    for line in selected:
+        if re.search(r'(?i)(password|credential|secret|authorization:|access[_ -]?token|private[_ -]?key|api[_ -]?key)',line):
+            lines.append("[redacted diagnostic line]")
+            continue
+        # These are runner-local build paths, not diagnostic semantics.
+        line=re.sub(r"/home/runner/[^\s\"']+", '[runner-path]',line)
+        line=re.sub(r"/tmp/xeo-gateway-ci-root-[^\s\"']+", '[fixture-path]',line)
+        line=''.join(c if 32<=ord(c)<127 else '?' for c in line)
+        lines.append(line[:600])
+    return "\n".join(lines)[:2400]
+
+
+def public_receipt(base,result):
+    """Report only explicit synthetic fixture fields, not process environment."""
+    receipt={"status":base["status"],"deployment_ready":False,
+             "conntrack_limit_enforced":False}
+    fixture=base.get("fixture")
+    if isinstance(fixture,dict):
+        receipt["fixture_phase"]=safe_diagnostic(fixture.get("phase",""))
+        checks=fixture.get("checks")
+        receipt["completed_check_names"]=sorted(
+            k for k in checks if isinstance(k,str) and re.fullmatch(r"[a-z0-9_]{1,80}",k)
+        )[:32] if isinstance(checks,dict) else []
+    receipt["global_conntrack_unchanged"]=base.get("global_conntrack_unchanged",False) is True
+    receipt["host_tcp_loose_unchanged"]=base.get("host_tcp_loose_unchanged",False) is True
+    if base["status"]!="passed":
+        receipt["phase"]=base.get("phase","outer")
+        receipt["error"]=safe_diagnostic(base.get("error",""))
+        receipt["isolated_exit"]=base.get("isolated_exit")
+        if isinstance(fixture,dict):
+            receipt["fixture_error"]=safe_diagnostic(fixture.get("error",""))
+        elif result is not None:
+            # If unshare or the inner launcher failed before a structured
+            # receipt, expose a limited sanitized failure excerpt only.
+            receipt["launcher_error_excerpt"]=safe_diagnostic(result.stderr)
+    return receipt
+
+
 def run_outer(a):
     require(os.geteuid() != 0, "outer launcher must run as ordinary hosted CI user")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
@@ -119,7 +167,7 @@ def run_outer(a):
                 nft_rules_sha256=NFT_SHA, plan_sha256=plan["plan_sha256"],
                 host_namespace=tokens, host_conntrack_before=global_before,
                 host_tcp_loose_before=loose_before, deployment_ready=False,
-                conntrack_limit_enforced=False, test_only=True, status="failed")
+                conntrack_limit_enforced=False, test_only=True, status="failed",phase="isolated-launch")
     result = None
     try:
         cmd = ["/usr/bin/sudo", "-n", "--", UNSHARE, "--mount", "--net", "--pid", "--fork",
@@ -127,6 +175,7 @@ def run_outer(a):
                "--inside", str(plan_dir), str(tools), tokens["net"], tokens["mnt"], tokens["pid"],
                json.dumps(global_before, sort_keys=True)]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
+        base["phase"]="isolated-receipt"
         (evidence / "isolated-stdout.json").write_text(result.stdout)
         (evidence / "isolated-stderr.log").write_text(result.stderr)
         base["isolated_exit"] = result.returncode
@@ -150,7 +199,7 @@ def run_outer(a):
             base["status"] = "failed"
             base["error"] = "host final readback unavailable: " + str(e)
         (evidence / "kernel-acceptance.json").write_text(json.dumps(base, indent=2, sort_keys=True) + "\n")
-        print(json.dumps({"status":base["status"],"deployment_ready":False,"conntrack_limit_enforced":False}))
+        print(json.dumps(public_receipt(base,result),sort_keys=True))
     return 0 if base["status"] == "passed" else 1
 
 class Namespace:
@@ -372,7 +421,7 @@ def isolated(a):
     base=dict(status="failed",test_only=True,kernel=os.uname().release,
               outer_namespace={"net":outer,"mnt":ns_token("mnt"),"pid":ns_token("pid")},
               plan_sha256=plan["plan_sha256"],nft_rules_sha256=sha(nft),
-              conntrack_limit_enforced=False,deployment_ready=False,checks={})
+              conntrack_limit_enforced=False,deployment_ready=False,checks={},phase="create-private-fixture")
     namespaces=[];servers={}
     try:
         # Immutable checked artifact copied into privileged private scratch.
@@ -385,9 +434,11 @@ def isolated(a):
             g,l,w=namespaces
             base["fixture_netns"]={n.name:n.token for n in namespaces}
             require(len(excluded)==5,"fixture namespace aliases")
+            base["phase"]="initial-gateway-state"
             require(get_sys(g,"/proc/sys/net/ipv4/ip_forward")=="0","gateway forwarding not initially disabled")
             require(not tables(list_rules(g,tools)),"initial gateway ruleset not empty")
             # nft check runs actual kernel/parser inside G; never host.
+            base["phase"]="kernel-syntax-check"
             base["nft_version"]=g.run(tool_cmd(tools,"nft","--version")).strip()
             base["conntrack_version"]=g.run(tool_cmd(tools,"conntrack","-V")).strip()
             base["tcpdump_version"]=g.run(tool_cmd(tools,"tcpdump","--version")).strip()
@@ -396,6 +447,7 @@ def isolated(a):
             require(not tables(list_rules(g,tools)),"nft check mutated rules")
             base["checks"]["kernel_syntax"]=True
             # These are global kernel settings, read-only (never written here).
+            base["phase"]="conntrack-readonly-and-strict-tcp"
             globals_g={n:get_sys(g,"/proc/sys/net/netfilter/"+n) for n in GLOBAL_NAMES}
             require(globals_g==host_global,"global conntrack settings differ unexpectedly")
             base["observed_global_conntrack"]=globals_g
@@ -412,6 +464,7 @@ def isolated(a):
 
             # Real conflicting new-table transaction: filter table would be
             # created first, nat table conflicts. Require actual atomic failure.
+            base["phase"]="conflicting-atomic-transaction"
             g.run(tool_cmd(tools,"nft","create","table","ip","xeo_gateway_nat_v1"))
             g.run(tool_cmd(tools,"nft","create","chain","ip","xeo_gateway_nat_v1","sentinel"))
             sentinel=list_rules(g,tools)
@@ -420,6 +473,7 @@ def isolated(a):
             require(list_rules(g,tools)==sentinel,"conflicting batch changed isolated ruleset")
             base["checks"]["conflict_atomic_no_partial_filter"]=True
             # Delete only our own test sentinel, never flush any ruleset.
+            base["phase"]="new-tables-install-and-verify"
             g.run(tool_cmd(tools,"nft","delete","table","ip","xeo_gateway_nat_v1"))
             require(not tables(list_rules(g,tools)),"sentinel cleanup failed")
             g.run(tool_cmd(tools,"nft","-f",str(private)))
@@ -434,10 +488,12 @@ def isolated(a):
             require(list_rules(g,tools)==actual,"duplicate transaction changed existing tables")
             base["actual_ruleset"]=actual
             base["checks"]["exact_new_tables_and_duplicate_denial"]=True
+            base["phase"]="isolated-link-and-route-setup"
             setup_links(outer,g,l,w)
             require(get_sys(g,"/proc/sys/net/ipv4/ip_forward")=="0","forwarding changed before test gate")
             # Test fixture only; deployment remains false because the global
             # conntrack ceiling is not adjustable in an isolated namespace.
+            base["phase"]="isolated-forwarding-and-spoof-controls"
             set_sys(g,"/proc/sys/net/ipv4/ip_forward",1)
             set_sys(g,"/proc/sys/net/ipv6/conf/all/forwarding",1)
             # ip_forward can reset router defaults; disable and independently
@@ -454,6 +510,7 @@ def isolated(a):
             # Every blocked target has an actual listener and independently
             # responds locally before the forwarded attempt. Route checks and
             # packet captures distinguish firewall denial from unreachable targets.
+            base["phase"]="local-listener-controls"
             targets=[
                 ("tcp-allowed",w,"tcp",WAN_PEER,443),
                 ("udp-allowed",w,"udp",DNS_PEER,53),
@@ -469,6 +526,7 @@ def isolated(a):
                 control=client(ns,proto,host,port,"ready-"+name)
                 require(control["status"]=="echo" and control["nonce"]=="ready-"+name,"listener control did not respond")
                 base["listener_controls"][name]=control
+            base["phase"]="verify-actual-routes"
             routes={}
             for dest in (WAN_PEER,DNS_PEER,DENIED_PEER):
                 routes[dest]=route_to(l,dest,LAN_PEER,LAN_GATE,"lan-peer")
@@ -490,6 +548,7 @@ def isolated(a):
                         f"missing actual forwarding route {dest}: {route}")
                 routes["gateway-"+dest]=route[0]
             base["routes"]=routes
+            base["phase"]="positive-nat-and-conntrack-tuples"
             positive={}
             for proto,host,port in [("tcp",WAN_PEER,443),("udp",DNS_PEER,53)]:
                 r=client(l,proto,host,port,"forward-"+proto,LAN_PEER)
@@ -503,6 +562,7 @@ def isolated(a):
                             and f"src={host} dst={WAN_GATE}" in line and f"sport={port}" in line
                             for line in entries.splitlines()),"conntrack original/reply NAT tuple not observed")
             base["conntrack_before_denials"]=entries
+            base["phase"]="denied-packet-captures"
             denied={}
             for name,ns,proto,host,port,source,ingress,egress in [
                 ("tcp-port",l,"tcp",WAN_PEER,444,LAN_PEER,"lan0","wan0"),
@@ -515,6 +575,7 @@ def isolated(a):
             ]:
                 denied[name]=assert_denied(ns,g,tools,proto,host,port,source,ingress,egress,"deny-"+name)
             base["checks"]["actual_denied_flow_captures"]=denied
+            base["phase"]="final-observation-and-readback"
             base["listener_logs"]={}
             for name,p in list(servers.items()):
                 so,se=stop(p);servers.pop(name)
