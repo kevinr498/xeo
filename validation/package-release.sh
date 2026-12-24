@@ -27,6 +27,11 @@ for source in "${sources[@]}"; do
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
   mkdir -p "$prebuilt/examples$rel_dir"
+  if [[ "$source" == examples/postgresql_schema/* ]]; then
+    target/release/xeo db generate "$source"
+    cp "$source_dir/build/$stem"{.schema.sql,.schema.json,.database.json} "$prebuilt/examples$rel_dir/"
+    continue
+  fi
   target/release/xeo build "$source"
   cp "$source_dir/build/$stem"{,.security.json,.verification.json,.sbom.json,.provenance.json} "$prebuilt/examples$rel_dir/"
   if [[ "$source" == examples/static_site/* ]]; then cp "$source_dir/build/$stem.assets.json" "$prebuilt/examples$rel_dir/"; fi
@@ -47,6 +52,13 @@ for source in "${sources[@]}"; do
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
+  if [[ "$source" == examples/postgresql_schema/* ]]; then
+    target/release/xeo db generate "$source"
+    for suffix in .schema.sql .schema.json .database.json; do
+      cmp "$source_dir/build/$stem$suffix" "prebuilt-linux-x86_64/examples$rel_dir/$stem$suffix"
+    done
+    continue
+  fi
   target/release/xeo build "$source"
   cmp "$source_dir/build/$stem" "prebuilt-linux-x86_64/examples$rel_dir/$stem"
   if [[ "$source" == examples/static_site/* ]]; then cmp "$source_dir/build/$stem.assets.json" "prebuilt-linux-x86_64/examples$rel_dir/$stem.assets.json"; fi

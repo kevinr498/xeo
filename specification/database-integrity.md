@@ -54,3 +54,5 @@ Implementation order:
 5. Isolation/locks/retries/outbox/idempotency + formal DB invariants with actual PostgreSQL failure/concurrency tests. Independent security review before any production assurance.
 
 These are implementation gates, not claims of shipped support. Model/schema artifacts are not executable query/transaction runtime. A compromised credential, PostgreSQL bug, unsafe stored procedure, untrusted host or incorrect business specification remains a possible failure. Never disable security for benchmarks.
+
+**0.22 implementation update:** [Offline PostgreSQL schema generation](postgresql-schema.md) implements strict scalar/nominal model, explicit constraints and deterministic reviewable DDL/schema/report. Actual PostgreSQL 17.12 tests validate stored-value constraints; no Xeo runtime query, typed binding, connectivity, transaction ownership, automatic migrations or tenant RLS yet.

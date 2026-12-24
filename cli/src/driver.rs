@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.21.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
+const HELP:&str="Xeo 0.22.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nOffline typed PostgreSQL schema generation is supported; database connections, execution, migrations, production HTTP, TLS and general filesystem capabilities are unsupported.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,19 +22,25 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.21.0 (experimental linux-x86_64)");
+        println!("xeo 0.22.0 (experimental linux-x86_64)");
         return Ok(0);
     }
-    let (cmd, tail) =
-        if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run" | "verify")) {
-            ("build", &args[..])
-        } else {
-            (
-                args[0].to_str().ok_or("invalid command encoding")?,
-                &args[1..],
-            )
-        };
-    if !matches!(cmd, "build" | "check" | "run" | "verify") {
+    let (cmd, tail) = if !compiler && args[0] == "db" {
+        if args.get(1).and_then(|x| x.to_str()) != Some("generate") {
+            return Err("error[CLI-001]: supported database command is xeo db generate SCHEMA.xeo (offline artifacts only)".into());
+        }
+        ("db-generate", &args[2..])
+    } else if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run" | "verify")) {
+        ("build", &args[..])
+    } else {
+        (
+            args[0].to_str().ok_or("invalid command encoding")?,
+            &args[1..],
+        )
+    };
+    if !matches!(cmd, "build" | "check" | "run" | "verify" | "db-generate")
+        || (cmd == "db-generate" && args[0] != "db")
+    {
         return Err(format!(
             "error[CLI-001]: unsupported command '{cmd}'\n{HELP}"
         ));
@@ -92,6 +98,23 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let policy_input = crate::policy::discover(source_dir)?;
     let manifest = policy_input.as_ref().map(|x| &x.manifest);
     let text = crate::policy::read_source(&source)?;
+    let schema_source = xeo_compiler::db::is_schema_source(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    if schema_source {
+        if compiler || !matches!(cmd, "check" | "db-generate") {
+            return Err("error[DB-001]: schema-only std.db source has no executable; use xeo check or xeo db generate".into());
+        }
+        let schema = xeo_compiler::db::parse_schema(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        if cmd == "check" {
+            println!("Checked {} PostgreSQL model(s), {} nominal scalar type(s). Offline schema only; no database connection or execution.",schema.models().len(),schema.nominals().len());
+            return Ok(0);
+        }
+        return generate_schema_artifacts(&source, &text, &schema, policy_input.as_ref());
+    }
+    if cmd == "db-generate" {
+        return Err("error[DB-001]: xeo db generate requires a schema-only source beginning with import std.db".into());
+    }
     if matches!(cmd, "check" | "verify") {
         let ir = xeo_compiler::check_with_asset_loader(&text, manifest, |name| {
             crate::policy::read_asset(source_dir, name)
@@ -521,7 +544,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.21.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.22.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
     let asset_provenance = if let Some(site_sha) = site_manifest_sha.as_ref() {
         format!(
             "  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n",
@@ -538,7 +561,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .as_ref()
         .map(|p| format!("  \"finite_proof_evidence_sha256\": \"{p}\",\n"))
         .unwrap_or_default();
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.21.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.22.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let mut sidecars = vec![
         (".security.json", security),
         (".verification.json", verification),
@@ -573,6 +596,179 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     }
     println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
     Ok(0)
+}
+// Offline schema artifact publication: validate complete model before staging,
+// refuse symlinks/hardlinks/foreign outputs, bind the trio with exact hashes.
+// A partial rename cannot be mistaken for a matching verified artifact set.
+fn generate_schema_artifacts(
+    source: &Path,
+    text: &str,
+    schema: &xeo_compiler::db::Schema,
+    manifest: Option<&crate::policy::ManifestInput>,
+) -> Result<i32, String> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = source.parent().ok_or("invalid source path")?;
+    let out = parent.join("build");
+    match fs::symlink_metadata(&out) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(
+                "error[DB-006]: schema build directory must be a real directory, not a symlink"
+                    .into(),
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&out)
+            .map_err(|e| format!("error[DB-006]: cannot create schema build directory: {e}"))?,
+        Err(e) => {
+            return Err(format!(
+                "error[DB-006]: cannot inspect schema build directory: {e}"
+            ))
+        }
+    };
+    if fs::canonicalize(&out).map_err(|e| e.to_string())? != out {
+        return Err("error[DB-006]: unexpected schema output directory identity".into());
+    }
+    let base = out.join(source.file_stem().ok_or("invalid source stem")?);
+    let suffixes = [".schema.sql", ".schema.json", ".database.json"];
+    let paths = suffixes.map(|s| append_suffix(&base, s));
+    let mut existing = 0;
+    for p in &paths {
+        if p == source || manifest.is_some_and(|m| p == &m.path) {
+            return Err("error[DB-006]: schema output overlaps an input".into());
+        }
+        match fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_file() && m.nlink() == 1 && m.len() <= 4 * 1024 * 1024 => {
+                existing += 1
+            }
+            Ok(_) => return Err(
+                "error[DB-006]: schema output must be a regular single-link file within size limit"
+                    .into(),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("error[DB-006]: cannot inspect schema output: {e}")),
+        }
+    }
+    if existing != 0 {
+        if existing != 3 {
+            return Err("error[DB-006]: incomplete prior schema artifact set; remove or reconcile explicitly".into());
+        }
+        let old = fs::read_to_string(&paths[2]).map_err(|e| e.to_string())?;
+        let ddl_hash = digest(&paths[0])?;
+        let schema_hash = digest(&paths[1])?;
+        let ddl = fs::read_to_string(&paths[0]).map_err(|e| e.to_string())?;
+        let snapshot = fs::read_to_string(&paths[1]).map_err(|e| e.to_string())?;
+        if !ddl.starts_with("-- Xeo generated PostgreSQL schema v1;")
+            || !snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v1\"")
+            || !matching_schema_report(&old, &ddl_hash, &schema_hash)
+        {
+            return Err("error[DB-006]: existing outputs are not a matching generated schema artifact set; refusing overwrite".into());
+        }
+    }
+    let stage = Stage::new(&out).map_err(|e| e.to_string())?;
+    let ddl = stage.0.join("schema.sql");
+    let snapshot = stage.0.join("schema.json");
+    let report = stage.0.join("database.json");
+    let source_snapshot = stage.0.join("source.input");
+    fs::write(&ddl, schema.ddl()).map_err(|e| e.to_string())?;
+    fs::write(&snapshot, schema.snapshot_json()).map_err(|e| e.to_string())?;
+    fs::write(&source_snapshot, text.as_bytes()).map_err(|e| e.to_string())?;
+    let ddl_hash = digest(&ddl)?;
+    let schema_hash = digest(&snapshot)?;
+    let source_hash = digest(&source_snapshot)?;
+    let manifest_hash = if let Some(m) = manifest {
+        let p = stage.0.join("manifest.input");
+        fs::write(&p, &m.raw).map_err(|e| e.to_string())?;
+        format!("\"{}\"", digest(&p)?)
+    } else {
+        "null".into()
+    };
+    let data = make_schema_report(
+        env!("CARGO_PKG_VERSION"),
+        &source_hash,
+        &manifest_hash,
+        &ddl_hash,
+        &schema_hash,
+        schema.models().len(),
+        schema.nominals().len(),
+    );
+    fs::write(&report, data).map_err(|e| e.to_string())?;
+    for (from, to) in [&ddl, &snapshot, &report].into_iter().zip(&paths) {
+        fs::rename(from, to)
+            .map_err(|e| format!("error[DB-006]: schema artifact publish failed: {e}"))?;
+    }
+    println!("Generated {} PostgreSQL model(s):\n  {}\n  {}\n  {}\n  schema SHA-256: {schema_hash}\nOffline only. No database connected or migration applied.",schema.models().len(),paths[0].display(),paths[1].display(),paths[2].display());
+    Ok(0)
+}
+fn make_schema_report(
+    version: &str,
+    source_hash: &str,
+    manifest_hash: &str,
+    ddl_hash: &str,
+    schema_hash: &str,
+    models: usize,
+    nominals: usize,
+) -> String {
+    format!("{{\n  \"format\": \"xeo-postgresql-artifacts-v1\",\n  \"compiler_version\": \"{version}\",\n  \"database_engine\": \"PostgreSQL\",\n  \"database_schema\": \"public\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_source_sha256\": {manifest_hash},\n  \"ddl_sha256\": \"{ddl_hash}\",\n  \"schema_sha256\": \"{schema_hash}\",\n  \"model_count\": {},\n  \"nominal_type_count\": {},\n  \"database_execution_authorized\": false,\n  \"database_connected\": false,\n  \"migration_applied\": false,\n  \"runtime_database_capabilities\": \"unsupported\",\n  \"limitations\": [\"offline initial schema artifacts only; no migration or execution\", \"mandatory transaction-scoped runtime access is a future requirement, not an implemented driver\", \"nominal identities enforced by schema compiler, not distinct PostgreSQL storage types\", \"database constraints validate stored values; external SQL writers and implicit cast behavior are not covered\", \"not a proof of database invariants or operational safety\"]\n}}\n",models,nominals)
+}
+// This recognizes the exact generated v1 report grammar. It checks consistency,
+// not cryptographic authorship; a trusted, stable build directory is assumed.
+fn matching_schema_report(old: &str, ddl_hash: &str, schema_hash: &str) -> bool {
+    let lines = old.lines().collect::<Vec<_>>();
+    if lines.len() != 17 {
+        return false;
+    }
+    let field = |index: usize, key: &str| -> Option<&str> {
+        lines[index]
+            .strip_prefix(&format!("  \"{key}\": "))?
+            .strip_suffix(',')
+    };
+    fn quoted(s: &str) -> Option<&str> {
+        s.strip_prefix('"')?.strip_suffix('"')
+    }
+    let digest = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    let Some(version) = field(2, "compiler_version").and_then(quoted) else {
+        return false;
+    };
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return false;
+    }
+    let Some(source) = field(5, "source_sha256").and_then(quoted) else {
+        return false;
+    };
+    if !digest(source) {
+        return false;
+    }
+    let Some(manifest) = field(6, "manifest_source_sha256") else {
+        return false;
+    };
+    if manifest != "null" && !quoted(manifest).is_some_and(digest) {
+        return false;
+    }
+    let Some(models) = field(9, "model_count").and_then(|v| v.parse::<usize>().ok()) else {
+        return false;
+    };
+    let Some(nominals) = field(10, "nominal_type_count").and_then(|v| v.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    if !(1..=xeo_compiler::db::MAX_TABLES).contains(&models)
+        || nominals > xeo_compiler::db::MAX_NOMINALS
+    {
+        return false;
+    }
+    old == make_schema_report(
+        version,
+        source,
+        manifest,
+        ddl_hash,
+        schema_hash,
+        models,
+        nominals,
+    )
 }
 fn exit_code(status: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;

@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod codegen;
+pub mod db;
 pub mod diag;
 pub mod ir;
 mod lexer;
@@ -49,6 +50,13 @@ pub fn check_with_asset_loader(
         return Err(Diagnostic::new(
             "LEX-004",
             "source exceeds 8192-token MVP limit",
+            0..0,
+        ));
+    }
+    if db::schema_tokens(&tokens) {
+        return Err(Diagnostic::new(
+            "DB-001",
+            "schema-only std.db source has no native executable; use xeo db generate or xeo check",
             0..0,
         ));
     }

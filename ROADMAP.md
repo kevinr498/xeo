@@ -30,7 +30,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.18: Bounded sequential embedded HTML connections | **Complete (experimental)** | Literal count1–16, exact fd4 closure/reset, failure isolation and actual native multiple-client tests |
 | 0.19: Three-asset static website | **Complete (experimental)** | Explicit HTML/CSS/JS snapshots, exact native route table, MIME/length, read-only asset manifest, finite connections |
 | Native web | Planned | General asset directories, routes, cache/compression, concurrent/long-running serving, typed APIs, TLS, SSR and browser target |
-| Native PostgreSQL | Next / planned | Strict model and deterministic DDL, parsed typed parameterized SQL only, mandatory typed transaction scopes, audited secure connection, migrations, bounded pooling, actual RLS and transactional outbox tests |
+| 0.22: Offline typed PostgreSQL model/schema | **Complete (experimental)** | Exact scalar/nominal/nullable model, explicit constraints/FKs, deterministic DDL and metadata/hash artifacts, actual PostgreSQL17 constraint tests |
+| Native PostgreSQL | Next / planned | Parsed typed parameterized SQL only, mandatory typed transaction scopes, audited secure connection, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |
 

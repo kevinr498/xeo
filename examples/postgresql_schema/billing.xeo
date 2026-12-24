@@ -1,0 +1,21 @@
+import std.db
+
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+
+@table("customers")
+model Customer {
+    @primary id: CustomerId
+    @unique email: String
+    active: Bool
+    rating: Int8
+}
+
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    @references(Customer.id) @index customer_id: CustomerId
+    amount_cents: UInt64
+    installments: UInt8
+    optional_reference: Optional<String>
+}

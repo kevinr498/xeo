@@ -1,0 +1,689 @@
+//! Closed, offline PostgreSQL schema compiler. Uses the Xeo lexer and scalar
+//! integer semantics. No database connection, SQL execution or raw SQL input.
+use crate::{
+    ast::Span,
+    diag::{Diagnostic, Result},
+    lexer::{self, Token, TokenKind as T},
+    types::Integer,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+pub const MAX_TABLES: usize = 32;
+pub const MAX_FIELDS: usize = 64;
+pub const MAX_NOMINALS: usize = 128;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scalar {
+    Integer(Integer),
+    Bool,
+    String,
+    Uuid,
+}
+impl Scalar {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Bool" => Some(Self::Bool),
+            "String" => Some(Self::String),
+            "UUID" => Some(Self::Uuid),
+            _ => Integer::from_name(name).map(Self::Integer),
+        }
+    }
+    pub fn logical_name(&self) -> String {
+        match self {
+            Self::Integer(i) => {
+                if i.signed && i.bits == 64 {
+                    "Int64".into()
+                } else {
+                    i.to_string()
+                }
+            }
+            Self::Bool => "Bool".into(),
+            Self::String => "String".into(),
+            Self::Uuid => "UUID".into(),
+        }
+    }
+    pub fn postgres_type(&self) -> &'static str {
+        match self {
+            Self::Bool => "BOOLEAN",
+            Self::String => "TEXT",
+            Self::Uuid => "UUID",
+            Self::Integer(Integer {
+                signed: true,
+                bits: 8 | 16,
+            })
+            | Self::Integer(Integer {
+                signed: false,
+                bits: 8,
+            }) => "SMALLINT",
+            Self::Integer(Integer {
+                signed: true,
+                bits: 32,
+            })
+            | Self::Integer(Integer {
+                signed: false,
+                bits: 16,
+            }) => "INTEGER",
+            Self::Integer(Integer {
+                signed: true,
+                bits: 64,
+            })
+            | Self::Integer(Integer {
+                signed: false,
+                bits: 32,
+            }) => "BIGINT",
+            Self::Integer(Integer {
+                signed: false,
+                bits: 64,
+            }) => "NUMERIC",
+            _ => unreachable!("validated integer width"),
+        }
+    }
+    fn constraint(&self, column: &str) -> Option<String> {
+        match self {
+            Self::Integer(i) if !i.signed && i.bits == 64 => Some(format!(
+                "{column} = pg_catalog.trunc({column}) AND {column} >= 0 AND {column} <= {}",
+                i.max()
+            )),
+            Self::Integer(i) if !i.signed || i.bits == 8 => Some(format!(
+                "{column} >= {} AND {column} <= {}",
+                i.min(),
+                i.max()
+            )),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalType {
+    pub nominal: Option<String>,
+    pub scalar: Scalar,
+}
+impl LogicalType {
+    pub fn name(&self) -> String {
+        self.nominal
+            .clone()
+            .unwrap_or_else(|| self.scalar.logical_name())
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: String,
+    pub ty: LogicalType,
+    pub nullable: bool,
+    pub primary: bool,
+    pub unique: bool,
+    pub index: bool,
+    pub reference: Option<Reference>,
+}
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub model: String,
+    pub table: String,
+    pub field: String,
+}
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub name: String,
+    pub table: String,
+    pub fields: Vec<Field>,
+}
+#[derive(Debug, Clone)]
+pub struct Schema {
+    nominals: BTreeMap<String, Scalar>,
+    models: Vec<Model>,
+}
+#[derive(Debug)]
+struct RawField {
+    name: String,
+    ty: String,
+    nullable: bool,
+    primary: bool,
+    unique: bool,
+    index: bool,
+    reference: Option<(String, String)>,
+    span: Span,
+}
+#[derive(Debug)]
+struct RawModel {
+    name: String,
+    table: String,
+    fields: Vec<RawField>,
+    span: Span,
+}
+#[derive(Debug)]
+struct RawNominal {
+    name: String,
+    base: String,
+    span: Span,
+}
+fn err(code: &'static str, msg: impl Into<String>, span: Span) -> Diagnostic {
+    Diagnostic::new(code, msg, span)
+}
+fn logical_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && (n.as_bytes()[0].is_ascii_alphabetic() || n.as_bytes()[0] == b'_')
+        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && n != "_"
+        && !matches!(
+            n,
+            "Unit"
+                | "Optional"
+                | "Result"
+                | "Owned"
+                | "ArenaBox"
+                | "any"
+                | "Any"
+                | "main"
+                | "io"
+                | "db"
+                | "unwrap"
+                | "own"
+                | "take"
+                | "allocate"
+                | "extract"
+                | "drop"
+        )
+        && Scalar::from_name(n).is_none()
+}
+fn physical_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n != "_"
+        && !n.starts_with("__xeo_")
+        && (n.as_bytes()[0].is_ascii_lowercase() || n.as_bytes()[0] == b'_')
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+pub(crate) fn schema_tokens(tokens: &[Token]) -> bool {
+    matches!(tokens,[Token{kind:T::Import,..},Token{kind:T::Ident(a),..},Token{kind:T::Dot,..},Token{kind:T::Ident(b),..},..] if a=="std"&&b=="db")
+}
+fn lex_bounded(source: &str) -> Result<Vec<Token>> {
+    if source.len() > 256 * 1024 {
+        return Err(err("LEX-004", "source exceeds 256 KiB MVP limit", 0..0));
+    }
+    let tokens = lexer::lex(source)?;
+    if tokens.len() > 8192 {
+        return Err(err("LEX-004", "source exceeds 8192-token MVP limit", 0..0));
+    }
+    Ok(tokens)
+}
+pub fn is_schema_source(source: &str) -> Result<bool> {
+    Ok(schema_tokens(&lex_bounded(source)?))
+}
+pub fn parse_schema(source: &str) -> Result<Schema> {
+    let tokens = lex_bounded(source)?;
+    if !schema_tokens(&tokens) {
+        return Err(err(
+            "DB-001",
+            "schema source must begin with import std.db",
+            0..0,
+        ));
+    }
+    let mut parser = Parser { tokens, i: 4 };
+    parser.parse()
+}
+struct Parser {
+    tokens: Vec<Token>,
+    i: usize,
+}
+impl Parser {
+    fn current(&self) -> &Token {
+        &self.tokens[self.i]
+    }
+    fn eat(&mut self, kind: &T) -> bool {
+        if &self.current().kind == kind {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, kind: &T, description: &str) -> Result<()> {
+        if self.eat(kind) {
+            Ok(())
+        } else {
+            Err(err(
+                "DB-002",
+                format!("expected {description} in schema-only source"),
+                self.current().span.clone(),
+            ))
+        }
+    }
+    fn ident(&mut self) -> Result<(String, Span)> {
+        let t = self.current().clone();
+        if let T::Ident(n) = t.kind {
+            self.i += 1;
+            Ok((n, t.span))
+        } else {
+            Err(err("DB-002", "expected an identifier in schema", t.span))
+        }
+    }
+    fn keyword(&mut self, name: &str) -> Result<Span> {
+        let (n, span) = self.ident()?;
+        if n != name {
+            Err(err("DB-002", format!("expected '{name}' in schema"), span))
+        } else {
+            Ok(span)
+        }
+    }
+    fn parse(&mut self) -> Result<Schema> {
+        self.eat(&T::Semi);
+        let mut models = Vec::new();
+        let mut nominals = Vec::new();
+        while self.current().kind != T::Eof {
+            if self.eat(&T::Type) {
+                let (name, span) = self.ident()?;
+                self.expect(&T::Eq, "'='")?;
+                self.expect(&T::Distinct, "'distinct'")?;
+                let (base, _) = self.ident()?;
+                nominals.push(RawNominal { name, base, span });
+                if nominals.len() > MAX_NOMINALS {
+                    return Err(err(
+                        "DB-002",
+                        "schema exceeds 128 nominal types",
+                        self.current().span.clone(),
+                    ));
+                }
+                self.eat(&T::Semi);
+            } else if self.eat(&T::At) {
+                let span = self.keyword("table")?;
+                self.expect(&T::LParen, "'('")?;
+                let token = self.current().clone();
+                let T::Str(table) = token.kind else {
+                    return Err(err(
+                        "DB-002",
+                        "@table requires a literal physical table identifier",
+                        token.span,
+                    ));
+                };
+                self.i += 1;
+                self.expect(&T::RParen, "')'")?;
+                self.keyword("model")?;
+                let (name, _) = self.ident()?;
+                self.expect(&T::LBrace, "'{'")?;
+                let mut fields = Vec::new();
+                while !self.eat(&T::RBrace) {
+                    fields.push(self.field()?);
+                    if fields.len() > MAX_FIELDS {
+                        return Err(err(
+                            "DB-002",
+                            "model exceeds 64 columns",
+                            self.current().span.clone(),
+                        ));
+                    }
+                    if !self.eat(&T::Comma) {
+                        self.eat(&T::Semi);
+                    }
+                }
+                models.push(RawModel {
+                    name,
+                    table,
+                    fields,
+                    span,
+                });
+                if models.len() > MAX_TABLES {
+                    return Err(err(
+                        "DB-002",
+                        "schema exceeds 32 tables",
+                        self.current().span.clone(),
+                    ));
+                }
+                self.eat(&T::Semi);
+            } else {
+                return Err(err("DB-002","schema-only source supports only distinct scalar type declarations and @table model declarations; no executable code or other imports",self.current().span.clone()));
+            }
+        }
+        resolve(nominals, models)
+    }
+    fn field(&mut self) -> Result<RawField> {
+        let span = self.current().span.clone();
+        let mut annotations = BTreeSet::new();
+        let mut reference = None;
+        while self.eat(&T::At) {
+            let (a, where_at) = self.ident()?;
+            if !annotations.insert(a.clone()) {
+                return Err(err(
+                    "DB-003",
+                    format!("duplicate field annotation @{a}"),
+                    where_at,
+                ));
+            }
+            match a.as_str() {
+                "primary" | "unique" | "index" => {}
+                "references" => {
+                    self.expect(&T::LParen, "'('")?;
+                    let (target, _) = self.ident()?;
+                    self.expect(&T::Dot, "'.'")?;
+                    let (field, _) = self.ident()?;
+                    self.expect(&T::RParen, "')'")?;
+                    reference = Some((target, field));
+                }
+                _ => {
+                    return Err(err(
+                        "DB-003",
+                        format!("unsupported schema annotation @{a}"),
+                        where_at,
+                    ))
+                }
+            }
+        }
+        let (name, _) = self.ident()?;
+        self.expect(&T::Colon, "':'")?;
+        let (mut ty, _) = self.ident()?;
+        let nullable = ty == "Optional";
+        if nullable {
+            self.expect(&T::Lt, "'<'")?;
+            ty = self.ident()?.0;
+            self.expect(&T::Gt, "'>'")?;
+        }
+        Ok(RawField {
+            name,
+            ty,
+            nullable,
+            primary: annotations.contains("primary"),
+            unique: annotations.contains("unique"),
+            index: annotations.contains("index"),
+            reference,
+            span,
+        })
+    }
+}
+fn resolve(nominal_decls: Vec<RawNominal>, raw: Vec<RawModel>) -> Result<Schema> {
+    let mut nominals = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    let mut tables = BTreeSet::new();
+    for n in nominal_decls {
+        if !logical_name(&n.name) || !names.insert(n.name.clone()) {
+            return Err(err(
+                "DB-003",
+                format!("invalid or duplicate nominal type '{}'", n.name),
+                n.span,
+            ));
+        }
+        let base = Scalar::from_name(&n.base).ok_or_else(|| {
+            err(
+                "DB-004",
+                format!(
+                    "distinct schema type '{}' must directly wrap a supported scalar",
+                    n.name
+                ),
+                n.span.clone(),
+            )
+        })?;
+        nominals.insert(n.name, base);
+    }
+    if raw.is_empty() {
+        return Err(err("DB-002", "schema requires at least one model", 0..0));
+    }
+    for m in &raw {
+        if !logical_name(&m.name) || !names.insert(m.name.clone()) {
+            return Err(err(
+                "DB-003",
+                format!("invalid or duplicate logical model '{}'", m.name),
+                m.span.clone(),
+            ));
+        }
+        if !physical_name(&m.table) || !tables.insert(m.table.clone()) {
+            return Err(err(
+                "DB-003",
+                format!("invalid or duplicate physical table '{}'", m.table),
+                m.span.clone(),
+            ));
+        }
+    }
+    let mut models = Vec::new();
+    for m in &raw {
+        let mut seen = BTreeSet::new();
+        let mut fields = Vec::new();
+        let mut pk = 0;
+        for f in &m.fields {
+            if !physical_name(&f.name)
+                || matches!(
+                    f.name.as_str(),
+                    "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid"
+                )
+                || !seen.insert(f.name.clone())
+            {
+                return Err(err(
+                    "DB-003",
+                    format!("invalid or duplicate physical field '{}'", f.name),
+                    f.span.clone(),
+                ));
+            }
+            let ty = if let Some(s) = Scalar::from_name(&f.ty) {
+                LogicalType {
+                    nominal: None,
+                    scalar: s,
+                }
+            } else if let Some(s) = nominals.get(&f.ty) {
+                LogicalType {
+                    nominal: Some(f.ty.clone()),
+                    scalar: s.clone(),
+                }
+            } else {
+                return Err(err(
+                    "DB-004",
+                    format!("unknown or unsupported scalar type '{}'", f.ty),
+                    f.span.clone(),
+                ));
+            };
+            if f.primary {
+                pk += 1;
+                if f.nullable {
+                    return Err(err(
+                        "DB-003",
+                        "primary key cannot be Optional",
+                        f.span.clone(),
+                    ));
+                }
+            }
+            if (f.primary && (f.unique || f.index)) || (f.unique && f.index) {
+                return Err(err(
+                    "DB-003",
+                    "primary/unique already create indexes; redundant annotations are rejected",
+                    f.span.clone(),
+                ));
+            }
+            fields.push(Field {
+                name: f.name.clone(),
+                ty,
+                nullable: f.nullable,
+                primary: f.primary,
+                unique: f.unique,
+                index: f.index,
+                reference: f.reference.as_ref().map(|(model, field)| Reference {
+                    model: model.clone(),
+                    table: String::new(),
+                    field: field.clone(),
+                }),
+            });
+        }
+        if pk != 1 {
+            return Err(err(
+                "DB-003",
+                format!(
+                    "model '{}' requires exactly one nonnullable @primary field",
+                    m.name
+                ),
+                m.span.clone(),
+            ));
+        }
+        models.push(Model {
+            name: m.name.clone(),
+            table: m.table.clone(),
+            fields,
+        });
+    }
+    // Resolve all references against the complete closed schema, then emit
+    // foreign keys after table creation so self/cyclic references are sound.
+    let lookup: BTreeMap<_, _> = models
+        .iter()
+        .map(|m| (m.name.clone(), (m.table.clone(), m.fields.clone())))
+        .collect();
+    for (model, decl) in models.iter_mut().zip(&raw) {
+        for (field, raw_field) in model.fields.iter_mut().zip(&decl.fields) {
+            if let Some(reference) = &mut field.reference {
+                let (table, target_fields) = lookup.get(&reference.model).ok_or_else(|| {
+                    err(
+                        "DB-005",
+                        format!("unknown referenced model '{}'", reference.model),
+                        raw_field.span.clone(),
+                    )
+                })?;
+                let target = target_fields
+                    .iter()
+                    .find(|f| f.name == reference.field)
+                    .ok_or_else(|| {
+                        err(
+                            "DB-005",
+                            format!(
+                                "unknown referenced field '{}.{}'",
+                                reference.model, reference.field
+                            ),
+                            raw_field.span.clone(),
+                        )
+                    })?;
+                if target.nullable || !(target.primary || target.unique) {
+                    return Err(err(
+                        "DB-005",
+                        "foreign key target must be a nonnullable primary or unique field",
+                        raw_field.span.clone(),
+                    ));
+                }
+                if field.ty != target.ty {
+                    return Err(err("DB-005",format!("foreign key logical type mismatch: {} vs {} (nominal identities must match)",field.ty.name(),target.ty.name()),raw_field.span.clone()));
+                }
+                reference.table = table.clone();
+            }
+        }
+    }
+    models.sort_by(|a, b| a.table.cmp(&b.table));
+    Ok(Schema { nominals, models })
+}
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+fn qtable(table: &str) -> String {
+    format!("\"public\".{}", quote(table))
+}
+fn generated(kind: &str, t: usize, f: usize) -> String {
+    quote(&format!("__xeo_{kind}_{t}_{f}"))
+}
+impl Schema {
+    pub fn models(&self) -> &[Model] {
+        &self.models
+    }
+    pub fn nominals(&self) -> &BTreeMap<String, Scalar> {
+        &self.nominals
+    }
+    pub fn ddl(&self) -> String {
+        let mut sql = String::from(
+            "-- Xeo generated PostgreSQL schema v1; review before applying.\nBEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\n",
+        );
+        for (t, m) in self.models.iter().enumerate() {
+            writeln!(sql, "CREATE TABLE {} (", qtable(&m.table)).unwrap();
+            let mut parts = Vec::new();
+            for (f, col) in m.fields.iter().enumerate() {
+                let name = quote(&col.name);
+                parts.push(format!(
+                    "  {name} {}{}",
+                    col.ty.scalar.postgres_type(),
+                    if col.nullable { "" } else { " NOT NULL" }
+                ));
+                if col.primary {
+                    parts.push(format!(
+                        "  CONSTRAINT {} PRIMARY KEY ({name})",
+                        generated("pk", t, f)
+                    ));
+                }
+                if col.unique {
+                    parts.push(format!(
+                        "  CONSTRAINT {} UNIQUE ({name})",
+                        generated("uq", t, f)
+                    ));
+                }
+                if let Some(check) = col.ty.scalar.constraint(&name) {
+                    parts.push(format!(
+                        "  CONSTRAINT {} CHECK ({check})",
+                        generated("ck", t, f)
+                    ));
+                }
+            }
+            sql.push_str(&parts.join(",\n"));
+            sql.push_str("\n);\n");
+        }
+        for (t, m) in self.models.iter().enumerate() {
+            for (f, col) in m.fields.iter().enumerate() {
+                if col.index {
+                    writeln!(
+                        sql,
+                        "CREATE INDEX {} ON {} ({});",
+                        generated("ix", t, f),
+                        qtable(&m.table),
+                        quote(&col.name)
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for (t, m) in self.models.iter().enumerate() {
+            for (f, col) in m.fields.iter().enumerate() {
+                if let Some(r) = &col.reference {
+                    writeln!(sql,"ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON UPDATE RESTRICT ON DELETE RESTRICT NOT DEFERRABLE;",qtable(&m.table),generated("fk",t,f),quote(&col.name),qtable(&r.table),quote(&r.field)).unwrap();
+                }
+            }
+        }
+        sql.push_str("COMMIT;\n");
+        sql
+    }
+    pub fn snapshot_json(&self) -> String {
+        let mut json=String::from("{\n  \"format\": \"xeo-postgresql-schema-v1\",\n  \"database_schema\": \"public\",\n  \"nominal_types\": [");
+        let nominal_rows = self
+            .nominals
+            .iter()
+            .map(|(n, s)| {
+                format!(
+                    "{{\"name\": \"{n}\", \"underlying\": \"{}\", \"postgres_type\": \"{}\"}}",
+                    s.logical_name(),
+                    s.postgres_type()
+                )
+            })
+            .collect::<Vec<_>>();
+        json.push_str(&nominal_rows.join(", "));
+        json.push_str("],\n  \"models\": [\n");
+        let mut model_rows = Vec::new();
+        for m in &self.models {
+            let mut fields = Vec::new();
+            for f in &m.fields {
+                let r = if let Some(r) = &f.reference {
+                    format!("{{\"model\": \"{}\", \"table\": \"{}\", \"field\": \"{}\", \"on_update\": \"RESTRICT\", \"on_delete\": \"RESTRICT\"}}",r.model,r.table,r.field)
+                } else {
+                    "null".into()
+                };
+                let nominal =
+                    f.ty.nominal
+                        .as_ref()
+                        .map(|n| format!("\"{n}\""))
+                        .unwrap_or("null".into());
+                let bounds = if let Scalar::Integer(i) = f.ty.scalar {
+                    format!("{{\"min\": \"{}\", \"max\": \"{}\", \"integral_check\": {}, \"explicit_check\": {}}}",i.min(),i.max(),!i.signed&&i.bits==64,!i.signed||i.bits==8)
+                } else {
+                    "null".into()
+                };
+                fields.push(format!("      {{\"name\": \"{}\", \"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"integer_bounds\": {bounds}, \"nullable\": {}, \"primary\": {}, \"unique\": {}, \"index\": {}, \"reference\": {r}}}",f.name,f.ty.name(),f.ty.scalar.logical_name(),f.ty.scalar.postgres_type(),f.nullable,f.primary,f.unique,f.index));
+            }
+            model_rows.push(format!(
+                "    {{\"name\": \"{}\", \"table\": \"{}\", \"fields\": [\n{}\n    ]}}",
+                m.name,
+                m.table,
+                fields.join(",\n")
+            ));
+        }
+        json.push_str(&model_rows.join(",\n"));
+        json.push_str("\n  ]\n}\n");
+        json
+    }
+}

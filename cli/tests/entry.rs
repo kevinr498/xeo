@@ -1340,3 +1340,202 @@ fn finite_requires_cli_v2_evidence_and_fatal_gate_vs_compile_failure() {
     assert_eq!(fs::read(&exe).unwrap(), last);
     assert_eq!(fs::read_to_string(&report).unwrap(), report_last);
 }
+
+#[test]
+fn schema_cli_generates_bound_deterministic_offline_artifacts_and_no_executable() {
+    let d = Dir::new();
+    let src = d.0.join("models.xeo");
+    let text="import std.db type CustomerId=distinct UUID @table(\"customers\") model Customer{@primary id:CustomerId @unique email:String} @table(\"payments\") model Payment{@primary id:UInt64 @references(Customer.id) @index customer_id:CustomerId amount:UInt64 memo:Optional<String>}";
+    fs::write(&src, text).unwrap();
+    let check = cmd().arg("check").arg(&src).output().unwrap();
+    assert!(check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("2 PostgreSQL model(s)"));
+    assert!(!d.0.join("build").exists());
+    assert!(cmd()
+        .args(["db", "generate"])
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let ddl = d.0.join("build/models.schema.sql");
+    let schema = d.0.join("build/models.schema.json");
+    let report = d.0.join("build/models.database.json");
+    let executable = d.0.join("build/models");
+    assert!(!executable.exists());
+    let sql = fs::read(&ddl).unwrap();
+    let snapshot = fs::read(&schema).unwrap();
+    let original_report = fs::read_to_string(&report).unwrap();
+    assert_eq!(field(&original_report, "ddl_sha256"), hash(&ddl));
+    assert_eq!(field(&original_report, "schema_sha256"), hash(&schema));
+    assert_eq!(field(&original_report, "source_sha256"), hash(&src));
+    assert!(
+        original_report.contains("\"database_execution_authorized\": false")
+            && original_report.contains("\"database_connected\": false")
+            && original_report.contains("\"migration_applied\": false")
+    );
+    assert!(cmd()
+        .args(["db", "generate"])
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    assert_eq!(fs::read(&schema).unwrap(), snapshot);
+    assert_eq!(fs::read_to_string(&report).unwrap(), original_report);
+    fs::write(&src, format!("// comment only\n{text}")).unwrap();
+    assert!(cmd()
+        .args(["db", "generate"])
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    assert_eq!(fs::read(&schema).unwrap(), snapshot);
+    assert_ne!(fs::read_to_string(&report).unwrap(), original_report);
+    let last_report = fs::read_to_string(&report).unwrap();
+    fs::write(
+        &src,
+        text.replace("customer_id:CustomerId", "customer_id:UUID"),
+    )
+    .unwrap();
+    let failed = cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("DB-005"));
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    assert_eq!(fs::read(&schema).unwrap(), snapshot);
+    assert_eq!(fs::read_to_string(&report).unwrap(), last_report);
+    fs::write(&src, text).unwrap();
+    for entry in ["build", "run", "verify"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("DB-001"));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!executable.exists());
+    // No stale binary invocation: a native executable at the same stem is
+    // not executed when the source becomes an offline schema unit.
+    fs::write(&src, GOOD).unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let old = fs::read(&executable).unwrap();
+    assert!(!cmd()
+        .args(["db", "generate"])
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(&src, text).unwrap();
+    let out = cmd().arg("run").arg(&src).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(fs::read(&executable).unwrap(), old);
+    for args in [
+        vec!["db", "migrate"],
+        vec!["db", "execute"],
+        vec!["db-generate"],
+    ] {
+        assert!(!cmd()
+            .args(args)
+            .arg(&src)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+#[test]
+fn schema_cli_refuses_unsafe_paths_incomplete_or_tampered_artifact_sets() {
+    use std::os::unix::fs::symlink;
+    let d = Dir::new();
+    let src = d.0.join("models.xeo");
+    let external = d.0.join("external");
+    fs::create_dir(&external).unwrap();
+    let text = "import std.db @table(\"things\") model Thing{@primary id:UInt8}";
+    fs::write(&src, text).unwrap();
+    let generate = || cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    let bad = || {
+        let o = generate();
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("DB-006"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    let build = d.0.join("build");
+    symlink(&external, &build).unwrap();
+    bad();
+    assert_eq!(fs::read_dir(&external).unwrap().count(), 0);
+    fs::remove_file(&build).unwrap();
+    fs::create_dir(&build).unwrap();
+    let ddl = build.join("models.schema.sql");
+    let schema = build.join("models.schema.json");
+    let report = build.join("models.database.json");
+    fs::write(&ddl, "user SQL").unwrap();
+    bad();
+    assert_eq!(fs::read_to_string(&ddl).unwrap(), "user SQL");
+    fs::remove_file(&ddl).unwrap();
+    assert!(generate().status.success());
+    let valid_ddl = fs::read(&ddl).unwrap();
+    let valid_schema = fs::read(&schema).unwrap();
+    let valid_report = fs::read_to_string(&report).unwrap();
+    fs::write(&ddl, "tampered").unwrap();
+    bad();
+    assert_eq!(fs::read_to_string(&ddl).unwrap(), "tampered");
+    fs::write(&ddl, &valid_ddl).unwrap();
+    fs::write(
+        &report,
+        valid_report.replace(
+            "\"ddl_sha256\":",
+            "\"ddl_sha256\": \"conflicting\",\n  \"ddl_sha256\":",
+        ),
+    )
+    .unwrap();
+    bad();
+    fs::write(&report, &valid_report).unwrap();
+    fs::remove_file(&schema).unwrap();
+    let outside = external.join("snapshot");
+    fs::write(&outside, &valid_schema).unwrap();
+    symlink(&outside, &schema).unwrap();
+    bad();
+    assert_eq!(fs::read(&outside).unwrap(), valid_schema);
+    fs::remove_file(&schema).unwrap();
+    fs::hard_link(&outside, &schema).unwrap();
+    bad();
+    fs::remove_file(&schema).unwrap();
+    fs::write(&schema, &valid_schema).unwrap();
+    assert!(generate().status.success());
+    let alias = d.0.join("alias.xeo");
+    symlink(&src, &alias).unwrap();
+    let o = cmd().args(["db", "generate"]).arg(&alias).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("SEC-004"));
+    let manifest = d.0.join("xeo.toml");
+    fs::write(
+        &manifest,
+        "[security]\ndefault=\"deny\"\n[database.primary]\ndriver=\"postgres\"",
+    )
+    .unwrap();
+    let out = generate();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SEC-004"));
+    fs::write(&manifest, "[security]\ndefault=\"deny\"").unwrap();
+    assert!(generate().status.success());
+    let r = fs::read_to_string(&report).unwrap();
+    assert_eq!(field(&r, "manifest_source_sha256"), hash(&manifest));
+    assert!(r.contains("\"database_execution_authorized\": false"));
+}

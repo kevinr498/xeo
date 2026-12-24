@@ -222,3 +222,5 @@ Test actual PostgreSQL version matrix in isolated test DB; migration drift/locki
 8. Production readiness via independent security audit, compatibility stress, recovery/migration safety proofs and explicit guarantees.
 
 **Mandatory further requirements:** [Database integrity and executable SQL boundary](database-integrity.md) specifies no ordinary string-to-SQL or raw execution, mandatory read/write transactional scopes, typed affine transaction state and rollback-before-catch, unknown commit outcome, scoped RLS, concurrency/idempotency and outbox semantics. These are target release gates, not implemented application/database guarantees.
+
+**0.22 implementation update:** [Offline PostgreSQL schema generation](postgresql-schema.md) implements strict scalar/nominal model, explicit constraints and deterministic reviewable DDL/schema/report. Actual PostgreSQL 17.12 tests validate stored-value constraints; no Xeo runtime query, typed binding, connectivity, transaction ownership, automatic migrations or tenant RLS yet.
