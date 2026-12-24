@@ -807,3 +807,102 @@ fn embedded_asset_cli_path_snapshot_provenance_and_reproducibility() {
     assert_eq!(received,format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes());
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn sequential_asset_cli_policy_count_bound_and_exact_two_clients() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        thread,
+        time::{Duration, Instant},
+    };
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let d = Dir::new();
+    let reserve = reserve_test_port();
+    let port = reserve.local_addr().unwrap().port();
+    let src = d.0.join("server.xeo");
+    let asset = d.0.join("index.html");
+    let manifest = d.0.join("xeo.toml");
+    let raw = format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]");
+    fs::write(&manifest, &raw).unwrap();
+    fs::write(&asset, "<p>both</p>").unwrap();
+    let m = xeo_compiler::manifest::Manifest::parse(&raw).unwrap();
+    let exe = d.0.join("build/server");
+    let secfile = d.0.join("build/server.security.json");
+    let canonical = d.0.join("policy");
+    let mut hashes = Vec::new();
+    for count in [1, 2] {
+        fs::write(
+            &src,
+            format!(
+                "import std.web fn main(){{web.serveAssetMany({port},\"index.html\",{count})}}"
+            ),
+        )
+        .unwrap();
+        assert!(cmd()
+            .arg("build")
+            .arg(&src)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let bytes = fs::read(&exe).unwrap();
+        let sec = fs::read_to_string(&secfile).unwrap();
+        assert_eq!(field(&sec, "profile"), "loopback-http-asset-sequential");
+        assert!(sec.contains(&format!("\"connection_budget\": {count}")));
+        assert!(sec.contains("close(fd=4)"));
+        let policy = m.canonical_policy_with_html_asset_many(port, count);
+        fs::write(&canonical, &policy).unwrap();
+        let phash = hash(&canonical);
+        assert_eq!(field(&sec, "effective_manifest_sha256"), phash);
+        let marker = format!("XEO_CAPABILITY_POLICY_V1\0{policy}\0{phash}\0");
+        assert!(bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        hashes.push((phash, bytes));
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&exe).unwrap(), hashes[1].1);
+    fs::write(
+        &src,
+        format!("import std.web fn main(){{web.serveAssetMany({port},\"index.html\",17)}}"),
+    )
+    .unwrap();
+    let denied = cmd().arg("run").arg(&src).output().unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("SEC-006"));
+    assert_eq!(fs::read(&exe).unwrap(), hashes[1].1);
+    assert_eq!(
+        Command::new(&exe).output().unwrap().status.code(),
+        Some(125)
+    );
+    drop(reserve);
+    let mut child = Command::new(&exe).spawn().unwrap();
+    for _ in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut peer = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                panic!("server exited early: {s:?}");
+            }
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut r = Vec::new();
+        peer.read_to_end(&mut r).unwrap();
+        assert_eq!(r,b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<p>both</p>");
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}

@@ -1,0 +1,4 @@
+import std.web
+fn main() {
+  web.serveAssetMany(18083, "index.html", 3)
+}

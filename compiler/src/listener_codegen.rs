@@ -65,6 +65,7 @@ _start:
   test rax, rax
   jne .Lstartup_fail
   # No application code or arbitrary syscall execution beyond this point.
+.Laccept_next:
   mov eax, 7
   lea rdi, [rip + .Lpollfd]
   mov esi, 1
@@ -94,6 +95,12 @@ _start:
             out,
             ".set .Lhttp_asset, {}",
             usize::from(listener.asset_name.is_some())
+        )
+        .unwrap();
+        writeln!(
+            out,
+            ".set .Lhttp_many, {}",
+            usize::from(listener.connection_budget.is_some())
         )
         .unwrap();
         out.push_str(include_str!("http_runtime.S"));
@@ -265,6 +272,9 @@ _start:
             (5, "0"),
         ],
     );
+    if listener.connection_budget.is_some() {
+        allow(&mut out, &mut count, 3, &[(0, "4")]);
+    }
     emit(&mut out, &mut count, 0x06, 0, 0, "0x80000000");
     writeln!(
         out,
@@ -272,6 +282,9 @@ _start:
     )
     .unwrap();
     out.push_str(".section .data\n.balign 8\n.Lpollfd:\n  .long 3\n  .short 1\n  .short 0\n");
+    if let Some(budget) = listener.connection_budget {
+        writeln!(out,".balign 4\n.Lremaining_connections:\n  .long {budget}\n.Lfirst_connection_failure:\n  .long 0").unwrap();
+    }
     if listener.http {
         out.push_str(".section .bss\n.balign 8\n.Lrequest:\n  .zero 4096\n.Lrecv_chunk:\n  .zero 512\n.Lsend_chunk:\n  .zero 2048\n");
     }

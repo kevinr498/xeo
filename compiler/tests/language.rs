@@ -1463,3 +1463,54 @@ fn embedded_asset_loader_is_explicit_and_only_runs_after_authorization() {
     )
     .is_ok());
 }
+
+#[test]
+fn sequential_asset_count_is_static_bounded_and_checked_before_loading() {
+    use xeo_compiler::{check_with_asset_loader, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]").unwrap();
+    for count in [1, 16] {
+        let src =
+            format!("import std.web fn main(){{web.serveAssetMany(8080,\"index.html\",{count})}}");
+        let ir = check_with_asset_loader(&src, Some(&m), |n| {
+            assert_eq!(n, "index.html");
+            Ok("<p>ok</p>".into())
+        })
+        .unwrap();
+        let l = ir.listener.unwrap();
+        assert_eq!(l.connection_budget, Some(count));
+        assert!(l.http);
+        assert_eq!(l.asset_name.as_deref(), Some("index.html"));
+    }
+    for bad in ["0", "17", "-1", "1+1", "UInt8(1)", "true", "\"2\"", "count"] {
+        let src =
+            format!("import std.web fn main(){{web.serveAssetMany(8080,\"index.html\",{bad})}}");
+        assert!(
+            check_with_asset_loader(&src, Some(&m), |_| panic!("invalid count loaded asset"))
+                .is_err(),
+            "{bad}"
+        );
+    }
+    for src in [
+        "import std.web fn main(){web.serveAssetMany(8080,\"index.html\")}",
+        "import std.web fn main(){web.serveAssetMany(8080,\"index.html\",2,3)}",
+        "import std.web fn main(){web.serveAssetMany(8081,\"index.html\",2)}",
+        "import std.web fn main(){web.serveAssetMany(8080,\"../index.html\",2)}",
+        "import std.net fn main(){web.serveAssetMany(8080,\"index.html\",2)}",
+        "import std.web import std.io fn main(){web.serveAssetMany(8080,\"index.html\",2)}",
+        "import std.web fn main(){if true{web.serveAssetMany(8080,\"index.html\",2)}}",
+    ] {
+        assert!(
+            check_with_asset_loader(src, Some(&m), |_| panic!("invalid profile loaded asset"))
+                .is_err(),
+            "{src}"
+        );
+    }
+    assert_ne!(
+        m.canonical_policy_with_html_asset_many(8080, 1),
+        m.canonical_policy_with_html_asset(8080)
+    );
+    assert_ne!(
+        m.canonical_policy_with_html_asset_many(8080, 1),
+        m.canonical_policy_with_html_asset_many(8080, 2)
+    );
+}

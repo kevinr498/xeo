@@ -1957,3 +1957,191 @@ fn embedded_asset_profile_does_not_expand_kernel_authority() {
     let probe=asm.replacen(marker,&format!("{marker}\n  mov eax,44\n  mov edi,4\n  lea rsi,[rip+.Lsend_chunk]\n  mov edx,2049\n  mov r10d,0x4000\n  xor r8d,r8d\n  xor r9d,r9d\n  syscall\n  xor edi,edi\n  jmp .Lexit"),1);
     assert_eq!(run_probe_asm(&probe).status.signal(), Some(31));
 }
+
+fn many_asset_asm(port: u16, body: &str, budget: u8) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_asset_loader(
+        &format!("import std.web fn main(){{web.serveAssetMany({port},\"index.html\",{budget})}}"),
+        Some(&m),
+        |_| Ok(body.to_owned()),
+    )
+    .unwrap()
+    .1
+}
+// Actual sequential peer connections, all against one exact approved port.
+fn many_exchange(
+    port: u16,
+    asm: &str,
+    requests: &[&[u8]],
+) -> (std::process::ExitStatus, Vec<Vec<u8>>) {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        thread,
+        time::{Duration, Instant},
+    };
+    let (_d, exe) = link_asm(asm);
+    release_reserved_port();
+    let mut child = Command::new(exe).spawn().unwrap();
+    let mut replies = Vec::new();
+    for request in requests {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut peer = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("server exited before next connection to {port}: {status:?}");
+            }
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        peer.write_all(request).unwrap();
+        let mut reply = Vec::new();
+        if let Err(e) = peer.read_to_end(&mut reply) {
+            assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ),
+                "{e}"
+            );
+        }
+        replies.push(reply);
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "service remained available past budget"
+    );
+    (status, replies)
+}
+const MANY_GOOD: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+#[test]
+fn sequential_native_http_exact_count_and_clear_state() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "é".repeat(8192);
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, &body, 16);
+    let (status, replies) = many_exchange(p, &asm, &[MANY_GOOD; 16]);
+    assert!(status.success(), "{status:?}");
+    assert_eq!(replies, vec![html_response(&body); 16]);
+    // A prior valid request must not supply missing Host or stale bytes for
+    // the next peer. Also inspect the explicit scratch reset in test-only code.
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, "<p>fresh</p>", 3);
+    let marker = "  jmp .Laccept_next";
+    assert_eq!(asm.matches(marker).count(), 1);
+    let inspected=asm.replacen(marker,"  xor eax,eax\n  lea rdi,[rip+.Lrequest]\n  mov ecx,4096+512+2048\n  repe scasb\n  jne .Lhttp_close_fail\n  jmp .Laccept_next",1);
+    let (status, replies) = many_exchange(
+        p,
+        &inspected,
+        &[MANY_GOOD, b"GET / HTTP/1.1\r\n\r\n", MANY_GOOD],
+    );
+    assert_eq!(status.code(), Some(76));
+    assert_eq!(
+        replies,
+        vec![
+            html_response("<p>fresh</p>"),
+            vec![],
+            html_response("<p>fresh</p>")
+        ]
+    );
+}
+#[test]
+fn sequential_native_http_timeout_malformed_and_partial_failure_isolation() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, "<p>ok</p>", 4);
+    let (status, replies) = many_exchange(
+        p,
+        &asm,
+        &[
+            b"GET /",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            MANY_GOOD,
+            MANY_GOOD,
+        ],
+    );
+    assert_eq!(status.code(), Some(75));
+    assert_eq!(
+        replies,
+        vec![
+            vec![],
+            vec![],
+            html_response("<p>ok</p>"),
+            html_response("<p>ok</p>")
+        ]
+    );
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, "<p>ok</p>", 2);
+    let marker = "  mov r10d, 0x4000";
+    assert_eq!(asm.matches(marker).count(), 1);
+    let short=asm.replacen(marker,"  cmp DWORD PTR [rip+.Lremaining_connections],2\n  jne 1f\n  mov edx,1\n1:\n  mov r10d,0x4000",1);
+    let (status, replies) = many_exchange(p, &short, &[MANY_GOOD, MANY_GOOD]);
+    assert_eq!(status.code(), Some(74));
+    assert_eq!(
+        replies,
+        vec![
+            html_response("<p>ok</p>")[..32].to_vec(),
+            html_response("<p>ok</p>")
+        ]
+    );
+    // Waiting for the next accepted connection has its own fixed 5s budget.
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, "<p>ok</p>", 2);
+    let (status, replies) = many_exchange(p, &asm, &[MANY_GOOD]);
+    assert_eq!(status.code(), Some(75));
+    assert_eq!(replies, vec![html_response("<p>ok</p>")]);
+}
+#[test]
+fn sequential_native_http_close_failure_fails_closed_and_filter_scope() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = free_loopback_port();
+    let asm = many_asset_asm(p, "<p>ok</p>", 2);
+    let marker = ".Lhttp_close_peer:\n  mov eax, 3\n  mov edi, 4\n  syscall";
+    assert_eq!(asm.matches(marker).count(), 1);
+    // The real first close succeeds; repeat the exact permitted close in this
+    // test-only mutation to obtain EBADF and ensure no next accept follows.
+    let bad = asm.replacen(
+        marker,
+        &format!("{marker}\n  mov eax,3\n  mov edi,4\n  syscall"),
+        1,
+    );
+    let (status, replies) = many_exchange(p, &bad, &[MANY_GOOD]);
+    assert_eq!(status.code(), Some(77));
+    assert_eq!(replies, vec![html_response("<p>ok</p>")]);
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    for fd in [0u64, 1, 2, 3, 5, 4294967300] {
+        let asm = many_asset_asm(free_loopback_port(), "x", 2);
+        let probe = asm.replacen(
+            marker,
+            &format!(
+                "{marker}\n  mov eax,3\n  mov rdi,{fd}\n  syscall\n  xor edi,edi\n  jmp .Lexit"
+            ),
+            1,
+        );
+        assert_eq!(
+            run_probe_asm(&probe).status.signal(),
+            Some(31),
+            "close fd{fd}"
+        );
+    }
+    let asm = many_asset_asm(free_loopback_port(), "x", 2);
+    let probe=asm.replacen(marker,&format!("{marker}\n  mov eax,3\n  mov edi,4\n  syscall\n  cmp rax,-9\n  jne .Lsend_fail\n  xor edi,edi\n  jmp .Lexit"),1);
+    assert!(run_probe_asm(&probe).status.success()); // fd4 absent before accept; filter admitted actual close
+    for nr in [0, 1, 41, 42, 49, 50, 54, 257, 436, 0x40000003] {
+        let asm = many_asset_asm(free_loopback_port(), "x", 2);
+        let probe = asm.replacen(
+            marker,
+            &format!("{marker}\n  mov eax,{nr}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+            1,
+        );
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "nr{nr}");
+    }
+}

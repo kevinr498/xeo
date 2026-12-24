@@ -18,6 +18,7 @@ pub struct Listener {
     pub payload: String,
     pub http: bool,
     pub asset_name: Option<String>,
+    pub connection_budget: Option<u8>,
 }
 #[derive(Debug, Clone)]
 pub struct Function {

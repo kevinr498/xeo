@@ -72,3 +72,5 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.16 demonstrates narrow actual HTTP request/response and mandatory port scope contributing to sections 29, 35 and 39 only. Static asset embedding, general API and production security requirements remain incomplete. See [HTTP subset](../specification/http-loopback.md).
 
 0.17 provides partial evidence for sections 29–31, 35 and 39: one compile-time sibling HTML snapshot served from a static executable, no runtime filesystem permission; no multi-asset full frontend, route tree, compression/cache/TLS or production assurance. See [embedded HTML](../specification/embedded-html.md).
+
+0.18 adds partial evidence to sections 29, 35 and 39: actual finite sequential HTTP connections with exact approved port, per-connection state cleanup, resource bounds and kernel close restriction. General server/routing/authentication/TLS/full frontend requirements remain incomplete.

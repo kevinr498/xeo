@@ -40,3 +40,5 @@ Policy profile loopback-http-one-shot, approved/effective port and bind, actual 
 See [0.16 validation](../validation/milestone-0.16.md). Full HTTP static asset deployment, MIME/ETag/ranges, dynamic routes, TLS and multi-client server remain planned.
 
 **0.17 implementation update:** [One compile-time embedded HTML asset](embedded-html.md) adds explicit source-parent sibling snapshot with safe basename and bounded read, immutable response, separate content SHA256 and effective protocol discriminator http-asset-one-shot-v1. No runtime filesystem access or full frontend/asset directory integration; trusted stable build filesystem and content. Prior console/raw/literal HTTP behavior is preserved.
+
+**0.18 implementation update:** [Bounded sequential HTML connections](sequential-html.md) adds distinct literal count1–16 profile, exact close(fd4) only and trusted state reset, count-specific canonical policy. One listener and one client at a time, every accepted connection counts, no concurrent/long-running public server. Previous one-shot profiles remain unchanged.

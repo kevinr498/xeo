@@ -37,7 +37,7 @@ pub fn check(
         || f.body.len() != 1
     {
         return Err(fail(
-            "listener main must consist solely of net.serve, web.serve or web.serveAsset(port, literal_string)",
+            "listener main must consist solely of net.serve, web.serve, web.serveAsset or web.serveAssetMany",
         ));
     }
     let ast::StmtKind::Expr(e) = &f.body[0].kind else {
@@ -45,14 +45,15 @@ pub fn check(
     };
     let ast::ExprKind::Call(name, args) = &e.kind else {
         return Err(fail(
-            "listener main requires net.serve, web.serve or web.serveAsset(port, literal_string)",
+            "listener main requires net.serve, web.serve, web.serveAsset or web.serveAssetMany",
         ));
     };
     let expected = if p.web { "web.serve" } else { "net.serve" };
-    let asset = p.web && name == "web.serveAsset";
-    if (name != expected && !asset) || args.len() != 2 {
+    let many = p.web && name == "web.serveAssetMany";
+    let asset = p.web && (name == "web.serveAsset" || many);
+    if (name != expected && !asset) || args.len() != if many { 3 } else { 2 } {
         return Err(fail(
-            "listener main requires net.serve, web.serve or web.serveAsset(port, literal_string)",
+            "listener main requires net.serve, web.serve, web.serveAsset or web.serveAssetMany",
         ));
     }
     let ast::ExprKind::Int(port) = args[0].kind else {
@@ -65,6 +66,17 @@ pub fn check(
     }
     let ast::ExprKind::String(payload) = &args[1].kind else {
         return Err(fail("listener payload must be a static String literal"));
+    };
+    let connection_budget = if many {
+        let ast::ExprKind::Int(count) = args[2].kind else {
+            return Err(fail("connection count must be a static integer literal"));
+        };
+        if !(1..=16).contains(&count) {
+            return Err(fail("connection count must be 1..16"));
+        }
+        Some(count as u8)
+    } else {
+        None
     };
     let (payload, asset_name) = if asset {
         if !crate::valid_asset_name(payload) {
@@ -93,6 +105,7 @@ pub fn check(
             payload,
             http: p.web,
             asset_name,
+            connection_budget,
         }),
         functions: vec![ir::Function {
             name: "main".into(),
