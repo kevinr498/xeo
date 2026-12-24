@@ -863,3 +863,56 @@ fn reference_mutation_retains_checked_arithmetic() {
     let src = "fn bump(x:&mut UInt8){*x+=1} fn main(){var x:UInt8=255 bump(&mut x)}";
     assert_eq!(run(src).status.code(), Some(70));
 }
+
+#[test]
+fn affine_ownership_moves_native_scalar_payloads_and_preserves_control_flow() {
+    let src = r#"import std.io
+        type Id=distinct UInt64
+        enum Choice{A B}
+        fn pass<T>(a:Owned<T>)->Owned<T>{return a}
+        fn choose(flag:Bool,a:Owned<Int>)->Int{if flag{return take(a)} return take(a)+1}
+        fn select(c:Choice,a:Owned<Int>)->Int{match c{A=>{return take(a)} B=>{}} return take(a)+2}
+        fn main(){
+            let a=own(Id(18446744073709551615))
+            let b=pass::<Id>(a)
+            io.println(unwrap(take(b)))
+            var x=own(1)
+            let old=take(x)
+            io.println(old)
+            if true{x=own(2)}else{x=own(3)}
+            x=x
+            var i=0
+            while i<3{let n=take(x) x=own(n+1) i+=1}
+            io.println(take(x))
+            io.println(choose(true,own(10)))
+            io.println(choose(false,own(10)))
+            io.println(select(Choice.B(),own(20)))
+            let flag=own(true)
+            io.println(false && take(flag))
+            let s=own("Ada")
+            io.println(take(pass::<String>(s)))
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"18446744073709551615\n1\n5\n10\n11\n22\nfalse\nAda\n"
+    );
+}
+#[test]
+fn native_move_clears_the_source_slot() {
+    let src = "import std.io fn main(){let a=own(42) let b=a io.println(take(b))}";
+    let (_, asm) = assembly(src).unwrap();
+    let needle = "  mov QWORD PTR [rbp - 8], 0";
+    assert!(asm.contains(needle), "{asm}");
+    // Trusted harness: assert the source slot has actually been cleared
+    // before consuming b. No source-level inspection of moved slot exists.
+    let asm = asm.replacen(
+        needle,
+        &format!("{needle}\n  cmp QWORD PTR [rbp - 8], 0\n  jne .Larithmetic_fail"),
+        1,
+    );
+    let out = run_asm(&asm);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n");
+}

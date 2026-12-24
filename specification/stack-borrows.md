@@ -35,3 +35,5 @@ Diagnostics: BORROW-001 forbidden reference value use, borrow shape, forwarding 
 ## Validation
 
 50 Rust test functions passed (four new), 59 invalid programs, 11 positives, native scalar/aggregate/enum/generic references, six explicit parameters, sequential nested borrow calls, shared duplicates, aggregate snapshot before later nested mutation and trapped overflow. Independent CLI suite 274/274 (45 new) including duplicate shared, disjoint mutable, both argument orders, nested sibling read/borrow conflict, scope shadowing, no escaping/reference storage/forwarding/subobject, nominal identity, actual scalar and aggregate mutation, generic pointee, by-value snapshots and checked arithmetic trap. The example `examples/borrowing.xeo` is 8,632 bytes, SHA-256 `e2cc4dd9fe53624deb8608242a082e70c07712387185623a63564ace22cdc4d2`, prints 42, 52 and Ada. These validate the limited call-scoped borrow checker and native ABI, not generalized ownership, heap memory safety or formal proofs.
+
+The [0.9 affine scalar wrappers](affine-values.md) cannot be borrowed, stored in references or reborrowed.

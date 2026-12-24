@@ -63,3 +63,5 @@ GEN-001: missing/wrong type args, invalid generic names, unknown/nongeneric targ
 The later [0.7 generic-aggregate extension](generic-aggregates.md) supersedes earlier limitations on user-defined generic struct/enum declarations only; inference, constraints, heap and ownership remain planned.
 
 The [0.8 stack borrowing reference](stack-borrows.md) adds generic pointee types in reference parameters, not reference type arguments or generic reference storage.
+
+The [0.9 affine extension](affine-values.md) allows concrete scalar Owned<T> in generic signatures, not Owned<T> as explicit generic type argument.

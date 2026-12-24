@@ -92,6 +92,7 @@ pub enum Type {
     Struct { name: String, words: usize },
     Enum { name: String, words: usize },
     Reference { mutable: bool, pointee: Box<Type> },
+    Owned(Box<Type>),
 }
 impl Type {
     pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
@@ -118,7 +119,11 @@ impl Type {
         match self {
             Self::Primitive(p) => p.comparable(),
             Self::Nominal { repr, .. } => repr.comparable(),
-            Self::Unit | Self::Struct { .. } | Self::Enum { .. } | Self::Reference { .. } => false,
+            Self::Unit
+            | Self::Struct { .. }
+            | Self::Enum { .. }
+            | Self::Reference { .. }
+            | Self::Owned(_) => false,
         }
     }
 }
@@ -127,6 +132,7 @@ impl std::fmt::Display for Type {
         match self {
             Self::Unit => write!(f, "Unit"),
             Self::Primitive(p) => write!(f, "{p}"),
+            Self::Owned(inner) => write!(f, "Owned<{inner}>"),
             Self::Reference { mutable, pointee } => {
                 write!(f, "&{}{pointee}", if *mutable { "mut " } else { "" })
             }

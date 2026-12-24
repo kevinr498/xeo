@@ -59,10 +59,31 @@ fn builtin(name: &str) -> bool {
     Primitive::from_name(name).is_some()
         || matches!(
             name,
-            "Unit" | "unwrap" | "any" | "Any" | "Optional" | "Result"
+            "Unit" | "unwrap" | "any" | "Any" | "Optional" | "Result" | "Owned" | "own" | "take"
         )
 }
 fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
+    if let Some(inner) = ty
+        .name
+        .strip_prefix("Owned<")
+        .and_then(|n| n.strip_suffix('>'))
+    {
+        let base = if let Some(p) = Primitive::from_name(inner) {
+            Type::Primitive(p)
+        } else if let Some(repr) = nominals.get(inner) {
+            Type::Nominal {
+                name: inner.into(),
+                repr: *repr,
+            }
+        } else {
+            return Err(Diagnostic::new(
+                "MOVE-001",
+                "Owned requires a primitive or distinct scalar payload",
+                ty.span.clone(),
+            ));
+        };
+        return Ok(Type::Owned(Box::new(base)));
+    }
     if ty.name == "Unit" {
         return Ok(Type::Unit);
     }
@@ -232,6 +253,13 @@ fn resolve_fields(
             }
         }
         let ty = resolve_type(&field.ty, nominals, layouts)?;
+        if matches!(ty, Type::Owned(_)) {
+            return Err(Diagnostic::new(
+                "MOVE-001",
+                "Owned values cannot be stored in aggregate fields or variant payloads",
+                field.span.clone(),
+            ));
+        }
         if ty == Type::Unit {
             return Err(Diagnostic::new(
                 "TYPE-011",
@@ -311,9 +339,22 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     // canonical key contains delimiters impossible in user declaration names.
     // Include every specialization in the same dependency graph, so recursion
     // via Optional/Result fields cannot bypass finite-layout checks.
+    for instance in &p.generic_instances {
+        if instance.base == "Owned" {
+            resolve_type(
+                &ast::TypeRef {
+                    name: instance.name.clone(),
+                    span: instance.span.clone(),
+                },
+                &nominals,
+                &Layouts::new(),
+            )?;
+        }
+    }
     let generic_decls: Vec<_> = p
         .generic_instances
         .iter()
+        .filter(|instance| instance.base != "Owned")
         .map(|instance| {
             let variant = |name: &str, payload: Option<(&str, &ast::TypeRef)>| ast::VariantDecl {
                 name: name.into(),
@@ -388,6 +429,13 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             .map(|x| {
                 let ty = resolve_type(&x.ty, &nominals, &layouts)?;
                 if let Some(mutable) = x.borrow {
+                    if matches!(ty, Type::Owned(_)) {
+                        return Err(Diagnostic::new(
+                            "MOVE-001",
+                            "Owned reference parameters are unsupported",
+                            x.span.clone(),
+                        ));
+                    }
                     if ty == Type::Unit {
                         return Err(Diagnostic::new(
                             "BORROW-001",
@@ -448,6 +496,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             layouts: &layouts,
             stdout: p.stdout,
             scopes: vec![HashMap::new()],
+            moved: BTreeSet::new(),
             slots: 0,
             ret: sig.ret.clone(),
         };
@@ -490,12 +539,13 @@ struct Checker<'a> {
     layouts: &'a Layouts,
     stdout: bool,
     scopes: Vec<HashMap<String, Local>>,
+    moved: BTreeSet<usize>,
     slots: usize,
     ret: Type,
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
-        if matches!(name, "Optional" | "Result") {
+        if matches!(name, "Optional" | "Result" | "Owned" | "own" | "take") {
             return Err(Diagnostic::new(
                 "NAME-006",
                 format!("'{name}' is a reserved generic type name"),
@@ -669,6 +719,9 @@ impl Checker<'_> {
                 } else {
                     value_ir
                 };
+                if matches!(local.ty, Type::Owned(_)) {
+                    self.moved.remove(&local.slot);
+                }
                 (
                     if *dereference {
                         I::StoreRef(local.slot, value_ir)
@@ -691,7 +744,8 @@ impl Checker<'_> {
             }
             S::Return(value) => {
                 let v = if let Some(e) = value {
-                    let v = self.expr_expected(e, Some(&self.ret))?;
+                    let ret = self.ret.clone();
+                    let v = self.expr_expected(e, Some(&ret))?;
                     self.same(&self.ret, &v.ty, &e.span)?;
                     Some(v)
                 } else {
@@ -703,14 +757,52 @@ impl Checker<'_> {
             S::If { condition, yes, no } => {
                 let c = self.expr(condition)?;
                 self.same(&Type::BOOL, &c.ty, &condition.span)?;
+                let incoming = self.moved.clone();
                 let (a, ra) = self.block(yes, true)?;
+                let am = self.moved.clone();
+                self.moved = incoming;
                 let (b, rb) = self.block(no, true)?;
+                self.moved = match (ra, rb) {
+                    (true, false) => self.moved.clone(),
+                    (false, true) => am,
+                    (false, false) => am.union(&self.moved).copied().collect(),
+                    (true, true) => BTreeSet::new(),
+                };
                 (I::If(c, a, b), ra && rb)
             }
             S::While { condition, body } => {
+                let incoming = self.moved.clone();
+                let slots = self.slots;
                 let c = self.expr(condition)?;
                 self.same(&Type::BOOL, &c.ty, &condition.span)?;
-                let (b, _) = self.block(body, true)?;
+                if self.moved != incoming {
+                    return Err(Diagnostic::new(
+                        "MOVE-003",
+                        "loop condition must preserve affine availability",
+                        condition.span.clone(),
+                    ));
+                }
+                let (b, terminal) = self.block(body, true)?;
+                if !terminal
+                    && self
+                        .moved
+                        .iter()
+                        .filter(|&&x| x < slots)
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                        != incoming
+                            .iter()
+                            .filter(|&&x| x < slots)
+                            .copied()
+                            .collect::<BTreeSet<_>>()
+                {
+                    return Err(Diagnostic::new(
+                        "MOVE-003",
+                        "loop backedge must preserve availability of preexisting Owned values",
+                        s.span.clone(),
+                    ));
+                }
+                self.moved = incoming;
                 (I::While(c, b), false)
             }
             S::Match { value, arms } => {
@@ -730,7 +822,10 @@ impl Checker<'_> {
                 let mut seen = BTreeSet::new();
                 let mut bodies = Vec::new();
                 let mut terminal = true;
+                let incoming = self.moved.clone();
+                let mut joined = BTreeSet::new();
                 for arm in arms {
+                    self.moved = incoming.clone();
                     if let Some(qualifier) = &arm.qualifier {
                         if qualifier != name {
                             return Err(Diagnostic::new(
@@ -779,6 +874,9 @@ impl Checker<'_> {
                     let (body, returns) = self.block(&arm.body, false)?;
                     self.scopes.pop();
                     terminal &= returns;
+                    if !returns {
+                        joined.extend(self.moved.iter().copied());
+                    }
                     bodies.push(ir::MatchArm {
                         tag: variant.tag,
                         binds,
@@ -800,6 +898,7 @@ impl Checker<'_> {
                         s.span.clone(),
                     ));
                 }
+                self.moved = joined;
                 (I::Match(v, bodies), terminal)
             }
         })
@@ -823,7 +922,7 @@ impl Checker<'_> {
     }
     /// Only raw integer literals may adopt an expected primitive width.
     /// Existing typed values are not converted, nor are nominals inferred.
-    fn expr_expected(&self, expr: &ast::Expr, expected: Option<&Type>) -> Result<ir::Expr> {
+    fn expr_expected(&mut self, expr: &ast::Expr, expected: Option<&Type>) -> Result<ir::Expr> {
         if let ast::ExprKind::Int(value) = &expr.kind {
             return self.int_literal(
                 *value,
@@ -833,7 +932,7 @@ impl Checker<'_> {
         }
         self.expr(expr)
     }
-    fn expr(&self, expr: &ast::Expr) -> Result<ir::Expr> {
+    fn expr(&mut self, expr: &ast::Expr) -> Result<ir::Expr> {
         use ast::ExprKind as A;
         use ir::ExprKind as I;
         let (ty, kind) = match &expr.kind {
@@ -845,7 +944,10 @@ impl Checker<'_> {
                 if matches!(local.ty,Type::Reference{..}){
                     return Err(Diagnostic::new("BORROW-001","reference parameters are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
                 }
-                (local.ty, I::Local(local.slot))
+                if matches!(local.ty,Type::Owned(_)){
+                    if !self.moved.insert(local.slot){return Err(Diagnostic::new("MOVE-002",format!("use of moved Owned value '{n}'"),expr.span.clone()));}
+                    (local.ty,I::MoveLocal(local.slot))
+                }else{(local.ty, I::Local(local.slot))}
             }
             A::Borrow{..}=>return Err(Diagnostic::new("BORROW-001","borrow is only permitted as a direct whole-local argument to a reference parameter",expr.span.clone())),
             A::Deref(name)=>{
@@ -883,7 +985,9 @@ impl Checker<'_> {
                     (lhs, rhs)
                 } else {
                     let lhs = self.expr(a)?;
+                    let before_rhs=self.moved.clone();
                     let rhs = self.expr_expected(b, Some(&lhs.ty))?;
+                    if matches!(op,Bin::And|Bin::Or){self.moved.extend(before_rhs);}
                     (lhs, rhs)
                 };
                 let ty = match op {
@@ -913,7 +1017,7 @@ impl Checker<'_> {
                 (ty, I::Binary(op.clone(), Box::new(lhs), Box::new(rhs)))
             }
             A::Construct(name, fields) => {
-                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)? {
+                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)?.map(|(n,l,v)|(n.to_owned(),l.clone(),v.clone())) {
                     let fields = self.initialize_fields(
                         name,
                         &variant.fields,
@@ -939,7 +1043,7 @@ impl Checker<'_> {
                             expr.span.clone(),
                         ));
                     }
-                    let layout = self.layouts.get(name).ok_or_else(|| {
+                    let layout = self.layouts.get(name).cloned().ok_or_else(|| {
                         Diagnostic::new(
                             "TYPE-012",
                             format!("'{name}' is not a struct constructor"),
@@ -996,7 +1100,7 @@ impl Checker<'_> {
                 unreachable!("generic calls must be specialized before semantic analysis")
             }
             A::Call(name, args) => {
-                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)? {
+                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)?.map(|(n,l,v)|(n.to_owned(),l.clone(),v.clone())) {
                     if !variant.fields.is_empty() || !args.is_empty() {
                         return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));
                     }
@@ -1039,6 +1143,14 @@ impl Checker<'_> {
                         return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
                     }
                     (Type::Unit, I::Print(Box::new(arg)))
+                } else if name=="own" {
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","own requires a primitive or distinct scalar payload",expr.span.clone()));}
+                    (Type::Owned(Box::new(value.ty.clone())),I::NominalWrap(Box::new(value)))
+                }else if name=="take"{
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    let Type::Owned(inner)=&value.ty else{return Err(Diagnostic::new("MOVE-001","take requires an Owned value",expr.span.clone()));};
+                    (inner.as_ref().clone(),I::NominalUnwrap(Box::new(value)))
                 } else if name == "unwrap" {
                     let arg = self.expr(self.one_arg(name, args, &expr.span)?)?;
                     let Type::Nominal { repr, .. } = &arg.ty else {
@@ -1049,15 +1161,15 @@ impl Checker<'_> {
                         ));
                     };
                     (Type::Primitive(*repr), I::NominalUnwrap(Box::new(arg)))
-                } else if let Some(repr) = self.nominals.get(name) {
+                } else if let Some(repr) = self.nominals.get(name).copied() {
                     let arg = self.one_arg(name, args, &expr.span)?;
-                    let base = Type::Primitive(*repr);
+                    let base = Type::Primitive(repr);
                     let v = self.expr_expected(arg, Some(&base))?;
                     self.same(&base, &v.ty, &arg.span)?;
                     (
                         Type::Nominal {
                             name: name.clone(),
-                            repr: *repr,
+                            repr,
                         },
                         I::NominalWrap(Box::new(v)),
                     )
@@ -1085,7 +1197,7 @@ impl Checker<'_> {
                             expr.span.clone(),
                         ));
                     }
-                    let sig = self.signatures.get(name).ok_or_else(|| {
+                    let sig = self.signatures.get(name).cloned().ok_or_else(|| {
                         Diagnostic::new(
                             "NAME-005",
                             format!("unknown function '{name}'"),
@@ -1179,7 +1291,7 @@ impl Checker<'_> {
     }
     /// Preserve source evaluation order; offsets follow declaration order.
     fn initialize_fields(
-        &self,
+        &mut self,
         name: &str,
         layout: &[FieldLayout],
         fields: &[ast::FieldInit],

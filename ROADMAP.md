@@ -12,7 +12,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.6: Explicit generic functions | **Complete (experimental)** | Deterministic closed specialization, concrete static checks, native ABI, bounded expansion and rejection tests |
 | 0.7: Explicit generic structs and enums | **Complete (experimental)** | Concrete instantiation, strict nominal identities, finite layout and recursive-cycle rejection, exhaustive matching |
 | 0.8: Call-scoped stack borrowing | **Complete (experimental)** | Typed shared/exclusive whole-local loans, overlap rejection, copy snapshots, native safe deref/mutation |
-| Core types and ownership | Planned | Moves, lifetime regions, deterministic heap cleanup; generic bounds and inference |
+| 0.9: Affine scalar ownership | **Complete (experimental)** | Explicit Owned<T>, consuming moves, definite availability through branching and loops, exact transfer/reinitialization |
+| Core types and ownership | Planned | Aggregate and heap ownership, lifetime regions, deterministic cleanup; generic bounds and inference |
 | Typed exceptions and effects | Planned | try/catch/finally, static throws tracking and deterministic cleanup |
 | Capability security | Planned | Manifest enforcement, explicit networking/filesystem scopes, package capability attenuation; fail-closed OS enforcement |
 | Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |

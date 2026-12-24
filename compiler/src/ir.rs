@@ -32,6 +32,7 @@ pub enum ExprKind {
     Bool(bool),
     String(String),
     Local(usize),
+    MoveLocal(usize),
     Borrow {
         slot: usize,
         mutable: bool,
@@ -136,7 +137,7 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
 /// reborrowed and therefore cannot alias any borrowable local slot.
 pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
     match &e.kind {
-        ExprKind::Local(slot) => *slot == root && exclusive,
+        ExprKind::Local(slot) | ExprKind::MoveLocal(slot) => *slot == root && exclusive,
         ExprKind::Borrow { slot, mutable } => *slot == root && (exclusive || *mutable),
         ExprKind::Call(_, args) => args.iter().any(|v| conflicts_with_loan(v, root, exclusive)),
         ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields

@@ -1,0 +1,18 @@
+import std.io
+
+type InvoiceId = distinct UInt64
+
+fn transfer(value: Owned<InvoiceId>) -> Owned<InvoiceId> {
+    return value
+}
+
+fn main() {
+    let invoice = own(InvoiceId(42))
+    let delivered = transfer(invoice)
+    // invoice is unavailable after the transfer.
+    io.println(unwrap(take(delivered)))
+    var counter = own(1)
+    let previous = take(counter)
+    counter = own(previous + 1)
+    io.println(take(counter))
+}

@@ -68,7 +68,7 @@ impl Parser {
     }
     fn type_after_name(&mut self, name: String, span: Span) -> Result<TypeRef> {
         let builtin_arity = match name.as_str() {
-            "Optional" => Some(1),
+            "Optional" | "Owned" => Some(1),
             "Result" => Some(2),
             _ => None,
         };

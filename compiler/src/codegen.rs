@@ -428,6 +428,16 @@ impl Generator {
                     ))
                 }
             }
+            E::MoveLocal(slot) => {
+                self.emit(&format!(
+                    "mov rax, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!(
+                    "mov QWORD PTR {}, 0",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+            }
             E::Borrow { slot, .. } => {
                 let Type::Reference { pointee, .. } = &e.ty else {
                     unreachable!("borrow typed as reference");

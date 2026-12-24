@@ -21,7 +21,18 @@ fn reserved(name: &str) -> bool {
     Primitive::from_name(name).is_some()
         || matches!(
             name,
-            "Unit" | "Optional" | "Result" | "unwrap" | "any" | "Any" | "main" | "io" | "_"
+            "Unit"
+                | "Optional"
+                | "Result"
+                | "Owned"
+                | "own"
+                | "take"
+                | "unwrap"
+                | "any"
+                | "Any"
+                | "main"
+                | "io"
+                | "_"
         )
 }
 type Substitution = BTreeMap<String, String>;
@@ -97,7 +108,7 @@ impl Expander {
                     span,
                 ));
             }
-            if !matches!(generic.base.as_str(), "Optional" | "Result") {
+            if !matches!(generic.base.as_str(), "Optional" | "Result" | "Owned") {
                 self.request_aggregate(&generic.base, &key, &args, span, depth + 1)?;
                 return Ok(key);
             }
@@ -214,6 +225,12 @@ impl Expander {
         Ok(())
     }
     fn validate_arg(&self, ty: &TypeRef) -> Result<()> {
+        if ty.name.starts_with("Owned<") {
+            return Err(err(
+                "Owned is not an explicit generic type argument in this milestone",
+                &ty.span,
+            ));
+        }
         if ty.name == "Unit" {
             return Err(err(
                 "Unit is not a generic type argument in this milestone",
