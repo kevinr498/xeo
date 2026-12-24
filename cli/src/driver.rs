@@ -681,7 +681,8 @@ fn generate_schema_artifacts(
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v2\"")
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v3\"")
                 || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v4\"")
-                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v5\""))
+                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v5\"")
+                || snapshot.starts_with("{\n  \"format\": \"xeo-postgresql-schema-v6\""))
             || !matching_schema_report(&old, &ddl_hash, &schema_hash)
         {
             return Err("error[DB-006]: existing outputs are not a matching generated schema artifact set; refusing overwrite".into());

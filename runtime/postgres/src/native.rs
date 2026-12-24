@@ -1134,6 +1134,7 @@ enum PlanState {
 /// ```
 pub struct OwnedTransactionPlan {
     steps: Vec<PlanStep>,
+    tenant: Option<[u8; 16]>,
     state: PlanState,
 }
 pub fn begin_transaction_plan(
@@ -1152,6 +1153,7 @@ pub fn begin_transaction_plan(
     })?;
     Ok(OwnedTransactionPlan {
         steps: approved.steps.clone(),
+        tenant: None,
         state: PlanState::Active {
             connection: c,
             completed: 0,
@@ -1257,16 +1259,36 @@ impl OwnedTransactionPlan {
         }
     }
     pub fn lookup_next(&mut self, params: &[TypedValue]) -> PlanResult<TypedValue> {
+        let tenant = self.tenant;
         self.checked_step(StepKind::Lookup, |c, step| match step {
-            PlanStep::Lookup(p) => required_lookup(c, p, params),
+            PlanStep::Lookup(p) => {
+                tenant_binding(
+                    tenant,
+                    p.tenant_parameter(),
+                    p.parameters(),
+                    params,
+                    StepKind::Lookup,
+                )?;
+                required_lookup(c, p, params)
+            }
             _ => Err(MixedFailure::OutOfOrder),
         })
     }
     pub fn insert_next(&mut self, params: &[TypedValue]) -> PlanResult<()> {
+        let tenant = self.tenant;
         self.checked_step(StepKind::Insert, |c, step| match step {
-            PlanStep::Insert(p) => bind_insert(p, params)
-                .map_err(MixedFailure::InsertBinding)
-                .and_then(|b| c.insert_mixed(&b)),
+            PlanStep::Insert(p) => {
+                tenant_binding(
+                    tenant,
+                    p.tenant_parameter(),
+                    p.parameters(),
+                    params,
+                    StepKind::Insert,
+                )?;
+                bind_insert(p, params)
+                    .map_err(MixedFailure::InsertBinding)
+                    .and_then(|b| c.insert_mixed(&b))
+            }
             _ => Err(MixedFailure::OutOfOrder),
         })
     }
@@ -1330,6 +1352,103 @@ impl OwnedTransactionPlan {
         }
     }
 }
+fn tenant_binding(
+    tenant: Option<[u8; 16]>,
+    position: Option<usize>,
+    expected: &[xeo_compiler::db::QueryParameter],
+    params: &[TypedValue],
+    kind: StepKind,
+) -> std::result::Result<(), MixedFailure> {
+    match (tenant, position) {
+        (None, None) => Ok(()),
+        (Some(uuid), Some(i)) => {
+            let error = |e| {
+                if kind == StepKind::Lookup {
+                    MixedFailure::LookupBinding(e)
+                } else {
+                    MixedFailure::InsertBinding(e)
+                }
+            };
+            if params.len() != expected.len() {
+                return Err(error(Error::ParameterCount));
+            }
+            let a = params.get(i).ok_or(MixedFailure::InvalidState)?;
+            let e = expected.get(i).ok_or(MixedFailure::InvalidState)?;
+            if a.ty != e.ty {
+                return Err(error(Error::ParameterType));
+            }
+            if !matches!(&a.value,Value::Uuid(v) if *v==uuid) {
+                return Err(MixedFailure::TenantMismatch);
+            }
+            Ok(())
+        }
+        _ => Err(MixedFailure::InvalidState),
+    }
+}
+/// Same owned transaction state machine with mandatory tenant authorization
+/// and a catalog gate before any application work.
+/// ```compile_fail
+/// use xeo_postgres::TenantTransactionPlan;
+/// fn clone_tx(t:&TenantTransactionPlan)->TenantTransactionPlan{t.clone()}
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::TenantTransactionPlan;
+/// fn consumed(t:TenantTransactionPlan){let _=t.commit();let _=t.completed();}
+/// ```
+pub struct TenantTransactionPlan(OwnedTransactionPlan);
+impl TenantTransactionPlan {
+    pub fn completed(&self) -> usize {
+        self.0.completed()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn rollback_status(&self) -> Option<RollbackCertainty> {
+        self.0.rollback_status()
+    }
+    pub fn lookup_next(&mut self, p: &[TypedValue]) -> PlanResult<TypedValue> {
+        self.0.lookup_next(p)
+    }
+    pub fn insert_next(&mut self, p: &[TypedValue]) -> PlanResult<()> {
+        self.0.insert_next(p)
+    }
+    pub fn commit(self) -> PlanResult<PlanReceipt> {
+        self.0.commit()
+    }
+    pub fn rollback(self) -> PlanResult<RollbackReceipt> {
+        self.0.rollback()
+    }
+}
+pub fn begin_tenant_plan(
+    approved: &ApprovedTenantPlan,
+    password: &Password,
+) -> PlanResult<TenantTransactionPlan> {
+    let c = begin_serializable(&approved.endpoint, password, "xeo-experimental-tenant-plan")
+        .map_err(|e| match e {
+            MixedError::Connect(e) => PlanError::Connect(e),
+            MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
+            _ => unreachable!(),
+        })?;
+    if let Err(reason) = tenant_catalog::verify(&c, approved) {
+        return Err(PlanError::TenantCatalog {
+            reason,
+            rollback: confirmed_rollback(&c),
+        });
+    }
+    Ok(TenantTransactionPlan(OwnedTransactionPlan {
+        steps: approved.steps.clone(),
+        tenant: Some(approved.uuid),
+        state: PlanState::Active {
+            connection: c,
+            completed: 0,
+        },
+    }))
+}
+#[path = "tenant_catalog.rs"]
+mod tenant_catalog;
 #[cfg(test)]
 mod write_tests {
     use super::*;

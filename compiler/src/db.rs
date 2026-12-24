@@ -163,6 +163,7 @@ pub struct Insert {
     table: String,
     parameters: Vec<QueryParameter>,
     bindings: Vec<(String, usize)>,
+    tenant_parameter: Option<usize>,
 }
 impl Insert {
     pub fn name(&self) -> &str {
@@ -176,6 +177,10 @@ impl Insert {
     }
     pub fn parameters(&self) -> &[QueryParameter] {
         &self.parameters
+    }
+    /// Zero-based exact tenant-key bind position, only in tenant schema plans.
+    pub fn tenant_parameter(&self) -> Option<usize> {
+        self.tenant_parameter
     }
     pub fn bindings(&self) -> &[(String, usize)] {
         &self.bindings
@@ -248,8 +253,12 @@ impl Query {
 }
 /// A sealed SELECT plan authorized only in a mixed read-write transaction.
 #[derive(Debug, Clone)]
-pub struct Lookup(Query);
+pub struct Lookup(Query, Option<usize>);
 impl Lookup {
+    /// Zero-based exact tenant-key predicate bind position.
+    pub fn tenant_parameter(&self) -> Option<usize> {
+        self.1
+    }
     pub fn name(&self) -> &str {
         &self.0.name
     }
@@ -1033,10 +1042,10 @@ fn resolve(
                 0..0,
             ));
         }
-        if !raw_queries.is_empty() || !raw_inserts.is_empty() {
+        if raw_queries.iter().any(|q| !q.lookup) {
             return Err(err(
                 "DB-018",
-                "tenant schema is DDL-only: query, lookup and INSERT declarations are forbidden",
+                "tenant schemas permit only scoped lookup and INSERT declarations, not read-only queries",
                 0..0,
             ));
         }
@@ -1298,13 +1307,31 @@ fn resolve(
         if used.len() != parameters.len() {
             return Err(fail("every declared query parameter must be used".into()));
         }
+        let tenant_parameter = if let Some(key) = &model.tenant_key {
+            Some(
+                predicates
+                    .iter()
+                    .find(|(field, _)| field == key)
+                    .ok_or_else(|| {
+                        fail("tenant lookup must explicitly bind its tenant key".into())
+                    })?
+                    .1
+                    - 1,
+            )
+        } else {
+            None
+        };
         if raw.lookup
-            && (parameters.len() != 1
+            && (parameters.len() != if tenant_parameter.is_some() { 2 } else { 1 }
                 || projection.len() != 1
                 || projection[0].nullable
                 || !at_most_one)
         {
-            return Err(fail("lookup requires exactly one nonnullable parameter and scalar projection and at-most-one cardinality".into()));
+            return Err(fail(if tenant_scoped {
+                "tenant lookup requires exact tenant and entity key parameters, one nonnullable projection and at-most-one cardinality".into()
+            } else {
+                "lookup requires exactly one nonnullable parameter and scalar projection and at-most-one cardinality".into()
+            }));
         }
         let query = Query {
             name: raw.name,
@@ -1316,7 +1343,7 @@ fn resolve(
             at_most_one,
         };
         if raw.lookup {
-            lookups.push(Lookup(query));
+            lookups.push(Lookup(query, tenant_parameter));
         } else {
             queries.push(query);
         }
@@ -1406,12 +1433,27 @@ fn resolve(
                 "every nonnullable model field must appear exactly once in INSERT".into(),
             ));
         }
+        let tenant_parameter = if let Some(key) = &model.tenant_key {
+            Some(
+                bindings
+                    .iter()
+                    .find(|(field, _)| field == key)
+                    .ok_or_else(|| {
+                        fail("tenant INSERT must explicitly bind its tenant key".into())
+                    })?
+                    .1
+                    - 1,
+            )
+        } else {
+            None
+        };
         inserts.push(Insert {
             name: raw.name,
             model: model.name.clone(),
             table: model.table.clone(),
             parameters,
             bindings,
+            tenant_parameter,
         });
     }
     inserts.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1682,7 +1724,8 @@ impl Schema {
                 }).collect::<Vec<_>>().join(", ");
                 let bindings=q.bindings.iter().map(|(f,p)|format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}")).collect::<Vec<_>>().join(", ");
                 let sql=q.sql().replace('\\',"\\\\").replace('"',"\\\"");
-                format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"bindings\": [{bindings}], \"expected_affected_rows\": 1, \"requires_transaction\": true, \"read_write_transaction_required\": true, \"required_capability\": \"Insert\", \"execution_supported\": false}}",q.name,q.model,q.table)
+                let (cap,tenant)=if let Some(i)=q.tenant_parameter(){("TenantInsert",format!(", \"tenant_parameter_position\": {}",i+1))}else{("Insert",String::new())};
+                format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"bindings\": [{bindings}], \"expected_affected_rows\": 1, \"requires_transaction\": true, \"read_write_transaction_required\": true, \"required_capability\": \"{cap}\", \"execution_supported\": false{tenant}}}",q.name,q.model,q.table)
             }).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
@@ -1696,14 +1739,23 @@ impl Schema {
                 json = json.replacen(old, "xeo-postgresql-schema-v4", 1);
             }
             json.push_str(",\n  \"lookups\": [\n");
-            let rows=self.lookups.iter().map(|p| query_json(&p.0)
-              .replace("\"read_only_transaction_required\": true","\"read_only_transaction_required\": false, \"read_write_transaction_required\": true")
-              .replace("\"required_capability\": \"Read\"","\"required_capability\": \"Lookup\"")).collect::<Vec<_>>();
+            let rows=self.lookups.iter().map(|p|{
+              let mut row=query_json(&p.0).replace("\"read_only_transaction_required\": true","\"read_only_transaction_required\": false, \"read_write_transaction_required\": true")
+              .replace("\"required_capability\": \"Read\"","\"required_capability\": \"Lookup\"");
+              if let Some(i)=p.tenant_parameter(){row=row.replace("\"required_capability\": \"Lookup\"","\"required_capability\": \"TenantLookup\"");row.pop();write!(row,", \"tenant_parameter_position\": {}}}",i+1).unwrap();}
+              row
+            }).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
         }
         if let Some(nominal) = self.tenant_nominal() {
-            json = json.replacen("xeo-postgresql-schema-v1", "xeo-postgresql-schema-v5", 1);
+            if self.lookups.is_empty() && self.inserts.is_empty() {
+                json = json.replacen("xeo-postgresql-schema-v1", "xeo-postgresql-schema-v5", 1);
+            } else {
+                for old in ["xeo-postgresql-schema-v3", "xeo-postgresql-schema-v4"] {
+                    json = json.replacen(old, "xeo-postgresql-schema-v6", 1);
+                }
+            }
             json.push_str(",\n  \"tenant_security\": {\n");
             writeln!(json,"    \"tenant_nominal\": \"{nominal}\", \"role_prefix\": \"xeo_tenant_\", \"role_encoding\": \"canonical_lowercase_uuid_hex_no_hyphens\", \"identity\": \"CURRENT_USER\", \"rls_enabled\": true, \"rls_forced\": true, \"execution_supported\": false, \"roles_and_grants_generated\": false,").unwrap();
             json.push_str("    \"models\": [\n");

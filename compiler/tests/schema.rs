@@ -596,13 +596,83 @@ fn tenant_schema_fail_closed_unsupported_mixed_scopes_and_plans() {
         assert!(parse_schema(&changed).is_err(), "accepted {from}->{to}");
     }
     for append in [
-      "query q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
-      "lookup q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
-      "insert add(t:TenantId,id:CustomerId,email:String){INSERT INTO Customer(tenant_id,id,email) VALUES(:t,:id,:email)}",
-      "fn main(){}",
-    ]{assert!(parse_schema(&format!("{s} {append}")).is_err())}
+        "query q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
+        "lookup q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer(id,email) VALUES(:id,:email)}",
+        "fn main(){}",
+    ] {
+        assert!(parse_schema(&format!("{s} {append}")).is_err())
+    }
     assert!(parse_application(s).is_err());
     assert!(parse_write_application(s).is_err());
     assert!(parse_mixed_application(s).is_err());
     assert!(parse_ordered_application(s).is_err());
+}
+
+#[test]
+fn tenant_plans_exact_scope_and_metadata_v6() {
+    use xeo_compiler::db::parse_schema;
+    let source = include_str!("../../examples/postgresql_tenant_runtime/billing.xeo");
+    let s = parse_schema(source).unwrap();
+    assert!(s.is_tenant_scoped());
+    assert_eq!(s.lookups().len(), 2);
+    assert_eq!(s.inserts().len(), 2);
+    assert!(s.queries().is_empty());
+    for p in s.lookups() {
+        assert_eq!(p.tenant_parameter(), Some(0));
+        assert_eq!(p.parameters().len(), 2);
+    }
+    for p in s.inserts() {
+        assert_eq!(p.tenant_parameter(), Some(0));
+    }
+    let json = s.snapshot_json();
+    assert!(json.contains("xeo-postgresql-schema-v6"));
+    assert!(json.contains("TenantLookup"));
+    assert!(json.contains("TenantInsert"));
+    assert_eq!(json.matches("\"tenant_parameter_position\": 1").count(), 4);
+    let old = parse_schema(include_str!(
+        "../../examples/postgresql_tenant_schema/billing.xeo"
+    ))
+    .unwrap();
+    assert_eq!(s.ddl(), old.ddl());
+    assert!(old.snapshot_json().contains("xeo-postgresql-schema-v5"));
+    for (a, b) in [
+        ("WHERE tenant_id=:tenant AND id=:id", "WHERE id=:id"),
+        (
+            "tenant:TenantId,id:CustomerId)",
+            "tenant:UUID,id:CustomerId)",
+        ),
+        ("tenant:TenantId,id:CustomerId)", "id:CustomerId)"),
+        (
+            "WHERE tenant_id=:tenant AND id=:id",
+            "WHERE tenant_id=:id AND id=:tenant",
+        ),
+        (
+            "SELECT email FROM Customer",
+            "SELECT email,id FROM Customer",
+        ),
+        (
+            "INSERT INTO Customer(tenant_id,id,email) VALUES(:tenant,:id,:email)",
+            "INSERT INTO Customer(id,email) VALUES(:id,:email)",
+        ),
+        ("lookup find_customer", "query find_customer"),
+    ] {
+        let changed = source.replace(a, b);
+        assert_ne!(changed, source);
+        assert!(parse_schema(&changed).is_err(), "accepted {a}->{b}")
+    }
+    let reversed = source.replace(
+        "find_customer(tenant:TenantId,id:CustomerId)",
+        "find_customer(id:CustomerId,tenant:TenantId)",
+    );
+    let reversed = parse_schema(&reversed).unwrap();
+    assert_eq!(
+        reversed
+            .lookups()
+            .iter()
+            .find(|p| p.name() == "find_customer")
+            .unwrap()
+            .tenant_parameter(),
+        Some(1)
+    );
 }

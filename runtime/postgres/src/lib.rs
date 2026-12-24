@@ -269,6 +269,7 @@ pub enum MixedFailure {
     InsertBinding(Error),
     InsertStatement(WriteReason),
     SerializationFailure,
+    TenantMismatch,
     OutOfOrder,
     InvalidState,
 }
@@ -360,48 +361,7 @@ impl ApprovedTransactionPlan {
         if schema.is_tenant_scoped() {
             return Err(PlanApprovalError::Configuration);
         }
-        if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
-            return Err(PlanApprovalError::Length);
-        }
-        let mut steps = Vec::with_capacity(specs.len());
-        let mut lookup = false;
-        let mut insert = false;
-        for (i, s) in specs.iter().enumerate() {
-            let step = match *s {
-                StepSpec::Lookup(name) => {
-                    lookup = true;
-                    PlanStep::Lookup(
-                        schema
-                            .lookups()
-                            .iter()
-                            .find(|p| p.name() == name)
-                            .ok_or(PlanApprovalError::UnknownStep {
-                                step: i + 1,
-                                kind: StepKind::Lookup,
-                            })?
-                            .clone(),
-                    )
-                }
-                StepSpec::Insert(name) => {
-                    insert = true;
-                    PlanStep::Insert(
-                        schema
-                            .inserts()
-                            .iter()
-                            .find(|p| p.name() == name)
-                            .ok_or(PlanApprovalError::UnknownStep {
-                                step: i + 1,
-                                kind: StepKind::Insert,
-                            })?
-                            .clone(),
-                    )
-                }
-            };
-            steps.push(step);
-        }
-        if !lookup || !insert {
-            return Err(PlanApprovalError::RequiresMixedKinds);
-        }
+        let steps = resolve_plan_steps(schema, specs)?;
         let endpoint = ApprovedLoopback::new(port, database, role, ca)
             .map_err(|_| PlanApprovalError::Configuration)?;
         Ok(Self { endpoint, steps })
@@ -415,6 +375,132 @@ impl ApprovedTransactionPlan {
     /// 0-based review accessor; no mutation or arbitrary execution.
     pub fn step_kind(&self, index: usize) -> Option<StepKind> {
         self.steps.get(index).map(PlanStep::kind)
+    }
+}
+fn resolve_plan_steps(
+    schema: &xeo_compiler::db::Schema,
+    specs: &[StepSpec<'_>],
+) -> std::result::Result<Vec<PlanStep>, PlanApprovalError> {
+    if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
+        return Err(PlanApprovalError::Length);
+    }
+    let mut steps = Vec::with_capacity(specs.len());
+    let mut lookup = false;
+    let mut insert = false;
+    for (i, s) in specs.iter().enumerate() {
+        let step = match *s {
+            StepSpec::Lookup(name) => {
+                lookup = true;
+                PlanStep::Lookup(
+                    schema
+                        .lookups()
+                        .iter()
+                        .find(|p| p.name() == name)
+                        .ok_or(PlanApprovalError::UnknownStep {
+                            step: i + 1,
+                            kind: StepKind::Lookup,
+                        })?
+                        .clone(),
+                )
+            }
+            StepSpec::Insert(name) => {
+                insert = true;
+                PlanStep::Insert(
+                    schema
+                        .inserts()
+                        .iter()
+                        .find(|p| p.name() == name)
+                        .ok_or(PlanApprovalError::UnknownStep {
+                            step: i + 1,
+                            kind: StepKind::Insert,
+                        })?
+                        .clone(),
+                )
+            }
+        };
+        steps.push(step);
+    }
+    if !lookup || !insert {
+        return Err(PlanApprovalError::RequiresMixedKinds);
+    }
+
+    Ok(steps)
+}
+/// Explicit trusted host assertion that the caller has authorized this UUID.
+/// This constructor does not authenticate an application user.
+pub struct AuthorizedTenant {
+    uuid: [u8; 16],
+}
+impl AuthorizedTenant {
+    pub fn new(uuid: [u8; 16]) -> Self {
+        Self { uuid }
+    }
+    pub fn role_name(&self) -> String {
+        use std::fmt::Write;
+        let mut role = String::from("xeo_tenant_");
+        for b in self.uuid {
+            write!(role, "{b:02x}").unwrap()
+        }
+        role
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TenantCatalogError {
+    ServerVersion,
+    Role,
+    Privilege,
+    Table,
+    Column,
+    Policy,
+    Constraint,
+    Index,
+    CatalogQuery,
+}
+/// Trusted host approval of a tenant-only exact ordered plan. The database
+/// role is always derived from this authorized UUID; no override is accepted.
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedTenantPlan {
+    endpoint: ApprovedLoopback,
+    uuid: [u8; 16],
+    schema: xeo_compiler::db::Schema,
+    steps: Vec<PlanStep>,
+}
+impl ApprovedTenantPlan {
+    pub fn new(
+        port: u16,
+        database: &str,
+        ca: &Path,
+        tenant: &AuthorizedTenant,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[StepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        if !schema.is_tenant_scoped() {
+            return Err(PlanApprovalError::Configuration);
+        }
+        let steps = resolve_plan_steps(schema, specs)?;
+        if steps.iter().any(|p| match p {
+            PlanStep::Lookup(q) => q.tenant_parameter().is_none(),
+            PlanStep::Insert(q) => q.tenant_parameter().is_none(),
+        }) {
+            return Err(PlanApprovalError::Configuration);
+        }
+        let endpoint = ApprovedLoopback::new(port, database, &tenant.role_name(), ca)
+            .map_err(|_| PlanApprovalError::Configuration)?;
+        Ok(Self {
+            endpoint,
+            uuid: tenant.uuid,
+            schema: schema.clone(),
+            steps,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+    pub fn step_kind(&self, i: usize) -> Option<StepKind> {
+        self.steps.get(i).map(PlanStep::kind)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +529,10 @@ pub enum PlanError {
     Incomplete {
         completed: usize,
         expected: usize,
+        rollback: RollbackCertainty,
+    },
+    TenantCatalog {
+        reason: TenantCatalogError,
         rollback: RollbackCertainty,
     },
     ExplicitRollbackFailed,
@@ -672,8 +762,8 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
-    begin_read_insert, begin_transaction_plan, begin_write, read, write_pair, OwnedTransactionPlan,
-    ReadInsertTransaction, WriteTransaction,
+    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_write, read, write_pair,
+    OwnedTransactionPlan, ReadInsertTransaction, TenantTransactionPlan, WriteTransaction,
 };
 
 #[cfg(test)]
@@ -795,6 +885,94 @@ mod tests {
             ),
             Err(PlanApprovalError::Configuration)
         ));
+    }
+    #[test]
+    fn tenant_runtime_approval_exact_authorized_role_and_distinct_generic_denial() {
+        let s = parse_schema(include_str!(
+            "../../../examples/postgresql_tenant_runtime/billing.xeo"
+        ))
+        .unwrap();
+        let tenant = AuthorizedTenant::new([0xab; 16]);
+        assert_eq!(
+            tenant.role_name(),
+            format!("xeo_tenant_{}", "ab".repeat(16))
+        );
+        let path = std::env::temp_dir().join(format!("xeo-tenant-approval-{}", std::process::id()));
+        std::fs::write(&path, b"not CA; approval-only").unwrap();
+        let ca = path.canonicalize().unwrap();
+        let specs = [
+            StepSpec::Lookup("find_customer"),
+            StepSpec::Insert("add_customer"),
+        ];
+        let a = ApprovedTenantPlan::new(55433, "fixture", &ca, &tenant, &s, &specs).unwrap();
+        assert_eq!(a.endpoint.role, tenant.role_name());
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.step_kind(0), Some(StepKind::Lookup));
+        assert_eq!(a.step_kind(1), Some(StepKind::Insert));
+        assert!(matches!(
+            ApprovedTransactionPlan::new(55433, "fixture", "writer", &ca, &s, &specs),
+            Err(PlanApprovalError::Configuration)
+        ));
+        assert!(matches!(
+            ApprovedReadInsert::new(
+                55433,
+                "fixture",
+                "writer",
+                &ca,
+                &s,
+                "find_customer",
+                "add_customer"
+            ),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            ApprovedWritePair::new(
+                55433,
+                "fixture",
+                "writer",
+                &ca,
+                &s,
+                "add_customer",
+                "add_invoice"
+            ),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedTenantPlan::new(
+                55433,
+                "fixture",
+                &ca,
+                &tenant,
+                &s,
+                &[
+                    StepSpec::Lookup("find_customer"),
+                    StepSpec::Insert("unknown")
+                ]
+            ),
+            Err(PlanApprovalError::UnknownStep {
+                step: 2,
+                kind: StepKind::Insert
+            })
+        ));
+        let old = parse_schema(include_str!(
+            "../../../examples/postgresql_mixed_transaction/rates.xeo"
+        ))
+        .unwrap();
+        assert!(matches!(
+            ApprovedTenantPlan::new(
+                55433,
+                "fixture",
+                &ca,
+                &tenant,
+                &old,
+                &[
+                    StepSpec::Lookup("obtain_rate"),
+                    StepSpec::Insert("add_invoice")
+                ]
+            ),
+            Err(PlanApprovalError::Configuration)
+        ));
+        std::fs::remove_file(ca).unwrap();
     }
     #[cfg(feature = "libpq")]
     #[test]
