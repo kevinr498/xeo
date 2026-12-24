@@ -86,6 +86,21 @@ pub fn check_with_asset_loader(
             ));
         }
     }
+    if ast.heap && (ast.network || ast.web) {
+        return Err(Diagnostic::new(
+            "SEC-005",
+            "owned heap cannot mix with native listener profiles",
+            0..0,
+        ));
+    }
+    let heap = manifest.and_then(|m| m.heap_pages_approved());
+    if ast.heap && heap.is_none() {
+        return Err(Diagnostic::new(
+            "SEC-005",
+            "import std.heap requires memory.heap.pages in explicit xeo.toml",
+            0..0,
+        ));
+    }
     if ast.network || ast.web {
         return listener::check(&ast, manifest, loader);
     }
@@ -96,7 +111,7 @@ pub fn check_with_asset_loader(
             0..0,
         ));
     }
-    sema::lower(&specialize::expand(ast)?)
+    sema::lower_with_heap(&specialize::expand(ast)?, heap)
 }
 
 /// Produce target machine assembly from the typed, resolved IR. GNU assembler

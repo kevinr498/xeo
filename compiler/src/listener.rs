@@ -153,6 +153,7 @@ pub fn check(
     };
     Ok(ir::Program {
         stdout: false,
+        heap_pages: None,
         listener: Some(ir::Listener {
             port: approved,
             payload,
@@ -170,6 +171,7 @@ pub fn check(
             locals: 0,
             scratch: 0,
             arena_slots: vec![],
+            heap_slots: vec![],
             body: vec![],
         }],
         main: 0,

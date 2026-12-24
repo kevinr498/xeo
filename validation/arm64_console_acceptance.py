@@ -21,7 +21,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -191,6 +191,287 @@ def oracle_rows(f):
                     f.program(prefix+f'io.println("before") io.println(conv({a}({v}))) io.println("after")'+"}",b"before\n",70)
                     STATS["trap_programs"]+=1
 
+def aggregate_corpus(f):
+    # Existing independently specified native value oracles, also exercised
+    # by the x86 backend. No runtime-derived expected output.
+    # nominal_values_survive_native_abi_and_contextual_literals
+    f.program(r'''import std.io
+        type InvoiceId=distinct UInt64
+        type Flag=distinct Bool
+        type Label=distinct String
+        fn identity(a:InvoiceId)->InvoiceId{return a}
+        fn number(a:UInt64,b:UInt8,c:Int8,d:UInt64,e:Int16,f:UInt32)->UInt64{
+            io.println(b) io.println(c) io.println(d) io.println(e) io.println(f) return a
+        }
+        fn max()->UInt64{return 18446744073709551615}
+        fn main(){
+            let id=identity(InvoiceId(max()))
+            io.println(unwrap(id)) io.println(id==InvoiceId(18446744073709551615))
+            io.println(id!=InvoiceId(0)) io.println(unwrap(Label("label"))) io.println(unwrap(Flag(true)))
+            var n:UInt8=254 n+=1 io.println(n)
+            io.println(1 + UInt32(10))
+            io.println(number(18446744073709551615,255,-128,9223372036854775808,-32768,4294967295))
+        }
+    ''', b'18446744073709551615\ntrue\ntrue\nlabel\ntrue\n255\n11\n255\n-128\n9223372036854775808\n-32768\n4294967295\n18446744073709551615\n')
+    # aggregate_native_abi_copies_nested_and_returned_values
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        struct Label{value:String}
+        struct Address{city:Label zip:UInt32}
+        struct Customer{id:Id active:Bool address:Address}
+        struct Pair{a:Int b:Int}
+        struct Full{ a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int }
+        fn customer(id:Id)->Customer{
+            return Customer(address:Address(zip:12345,city:Label(value:"Virginia")),active:true,id:id)
+        }
+        fn address(c:Customer)->Address{return c.address}
+        fn pair(a:Int,b:Int)->Pair{return Pair(b:b,a:a)}
+        fn rec(n:Int)->Pair{
+            if n==0{return Pair(a:0,b:1)}
+            let previous=rec(n-1)
+            return Pair(a:previous.a+1,b:previous.b*2)
+        }
+        fn change(p:Pair)->Pair{
+            var local=p
+            local=Pair(a:99,b:100)
+            return local
+        }
+        fn five(a:Pair,b:Int,c:Pair,d:UInt64,e:Pair)->Pair{
+            io.println(b) io.println(d)
+            return Pair(a:a.a+c.a+e.a,b:a.b+c.b+e.b)
+        }
+        fn six(a:Pair,b:Pair,c:Pair,d:Pair,e:Pair,f:Pair)->Int{
+            return a.a+2*b.a+3*c.a+4*d.a+5*e.a+6*f.a
+        }
+        fn full()->Full{return Full(h:8,g:7,f:6,e:5,d:4,c:3,b:2,a:1)}
+        fn main(){
+            let c=customer(Id(18446744073709551615))
+            io.println(unwrap(c.id)) io.println(c.active)
+            io.println(customer(Id(1)).address.city.value)
+            io.println(address(c).zip)
+            let p=pair(1,2)
+            let other=change(p)
+            io.println(p.a) io.println(other.a)
+            var a=p
+            let snapshot=a
+            a=a
+            a=change(a)
+            io.println(snapshot.b) io.println(a.b)
+            let r=rec(6)
+            io.println(r.a) io.println(r.b)
+            let merged=five(pair(1,2),5,pair(3,4),18446744073709551615,pair(5,6))
+            io.println(merged.a) io.println(merged.b)
+            io.println(six(pair(1,0),pair(2,0),pair(3,0),pair(4,0),pair(5,0),pair(6,0)))
+            io.println(full().h)
+            var state=Pair(a:0,b:1)
+            var i=0
+            while i<4{state=Pair(a:state.a+1,b:state.b*2) i+=1}
+            io.println(state.a) io.println(state.b)
+        }
+    ''', b'18446744073709551615\ntrue\nVirginia\n12345\n1\n99\n2\n100\n6\n64\n5\n18446744073709551615\n9\n12\n91\n8\n4\n16\n')
+    # constructor_and_argument_order_preserve_side_effect_order
+    f.program(r'''import std.io struct T{a:Int b:Int c:Int}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn make(n:Int)->T{return T(c:mark(n+3),a:mark(n+1),b:mark(n+2))}
+        fn combine(x:T,y:T,z:T)->T{return T(a:x.a,b:y.b,c:z.c)}
+        fn main(){let t=combine(make(0),make(10),make(20)) io.println(t.a) io.println(t.b) io.println(t.c)}''', b'3\n1\n2\n13\n11\n12\n23\n21\n22\n1\n12\n23\n')
+    # tagged_enum_values_roundtrip_native_abi_and_match_copies
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        struct Customer{id:Id name:String}
+        enum Lookup{ Missing Found(customer:Customer,cents:UInt64) Failed(reason:String) }
+        struct Envelope{result:Lookup seq:UInt8}
+        enum Packet{Empty Wrapped(env:Envelope)}
+        fn find(n:Int)->Lookup{
+            io.println(n)
+            if n==0{return Lookup.Missing()}
+            if n==1{return Lookup.Found(cents:18446744073709551615,customer:Customer(name:"Ada",id:Id(42)))}
+            return Lookup.Failed(reason:"retry")
+        }
+        fn label(r:Lookup)->String{
+            match r{
+                Missing=>{return "missing"}
+                Found(c,_)=>{return c.name}
+                Failed(reason)=>{return reason}
+            }
+        }
+        fn customer(r:Lookup)->Customer{
+            match r{
+                Found(c,_)=>{return c}
+                Missing=>{return Customer(id:Id(0),name:"none")}
+                Failed(_)=>{return Customer(id:Id(0),name:"error")}
+            }
+        }
+        fn rec(n:Int)->Lookup{
+            if n==0{return Lookup.Found(customer:Customer(id:Id(1),name:"base"),cents:0)}
+            let previous=rec(n-1)
+            match previous{
+                Missing=>{return Lookup.Missing()}
+                Found(c,amount)=>{return Lookup.Found(customer:c,cents:amount+1)}
+                Failed(reason)=>{return Lookup.Failed(reason:reason)}
+            }
+        }
+        fn main(){
+            io.println(label(find(0)))
+            io.println(label(find(1)))
+            io.println(label(find(2)))
+            io.println(unwrap(customer(find(1)).id))
+            var r=find(1)
+            let snapshot=r
+            match r{
+                Lookup.Missing()=>{io.println("unexpected")}
+                Lookup.Found(c,amount)=>{r=Lookup.Missing() io.println(c.name) io.println(amount)}
+                Lookup.Failed(_)=>{io.println("unexpected")}
+            }
+            io.println(label(r))
+            io.println(label(snapshot))
+            let packet=Packet.Wrapped(env:Envelope(seq:255,result:rec(6)))
+            match packet{
+                Empty=>{io.println("unexpected")}
+                Wrapped(env)=>{
+                    io.println(env.seq)
+                    match env.result{
+                        Lookup.Missing=>{io.println("unexpected")}
+                        Lookup.Found(c,amount)=>{io.println(c.name) io.println(amount)}
+                        Lookup.Failed(reason)=>{io.println(reason)}
+                    }
+                }
+            }
+        }
+    ''', b'0\nmissing\n1\nAda\n2\nretry\n1\n42\n1\nAda\n18446744073709551615\nmissing\nAda\n255\nbase\n6\n')
+    # match_evaluates_once_and_payload_constructor_order
+    f.program(r'''import std.io enum E{A B C(a:Int,b:Int)}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn make()->E{io.println("once") return E.C(b:mark(2),a:mark(1))}
+        fn main(){
+            match make(){A=>{io.println("A")} B=>{io.println("B")} C(a,b)=>{io.println(a) io.println(b)}}
+            io.println("after")
+        }''', b'once\n2\n1\n1\n2\nafter\n')
+    # closed_generic_values_copy_match_and_return_natively
+    f.program(r'''import std.io
+        type CustomerId=distinct UInt64
+        type InvoiceId=distinct UInt64
+        struct Customer{id:CustomerId name:String}
+        struct Envelope{result:Result<Optional<Customer>,InvoiceId> seq:UInt8}
+        fn choose(n:Int)->Result<Optional<Customer>,InvoiceId>{
+            if n==0{return Result<Optional<Customer>,InvoiceId>.Ok(value:Optional<Customer>.None())}
+            if n==1{return Result<Optional<Customer>,InvoiceId>.Err(error:InvoiceId(18446744073709551615))}
+            return Result<Optional<Customer>,InvoiceId>.Ok(value:Optional<Customer>.Some(value:Customer(name:"Ada",id:CustomerId(42))))
+        }
+        fn recurse(n:Int)->Envelope{if n==0{return Envelope(result:choose(2),seq:255)} return recurse(n-1)}
+        fn show(x:Result<Optional<Customer>,InvoiceId>){
+            match x{
+                Ok(optional)=>{match optional{
+                    None=>{io.println("missing")}
+                    Some(customer)=>{io.println(unwrap(customer.id)) io.println(customer.name)}
+                }}
+                Err(error)=>{io.println(unwrap(error))}
+            }
+        }
+        fn left(a:Optional<Int64>,b:Optional<Int>,c:Result<Bool,Int>)->Optional<Int>{match c{Ok(v)=>{if v{return a}else{return b}} Err(_)=>{return Optional<Int>.None()}}}
+        fn mark()->Int{io.println("evaluate once") return 1}
+        fn main(){
+            var x=choose(0)
+            let copy=x
+            x=choose(1)
+            show(copy)
+            show(x)
+            let envelope=recurse(6)
+            io.println(envelope.seq)
+            show(envelope.result)
+            let answer=left(Optional<Int>.Some(value:7),Optional<Int64>.Some(value:8),Result<Bool,Int>.Ok(value:true))
+            match answer{Optional<Int64>.Some(v)=>{io.println(v)} None=>{io.println(false)}}
+            match choose(mark()){Err(id)=>{io.println(unwrap(id))} Ok(_)=>{io.println(false)}}
+            io.println(1<2 && 2>=1)
+        }''', b'missing\n18446744073709551615\n255\n42\nAda\n7\nevaluate once\n18446744073709551615\ntrue\n')
+    # user_generic_functions_preserve_native_nominal_and_aggregate_abi
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        type Invoice=distinct UInt64
+        struct Row{id:Id name:String}
+        enum Value{Empty Present(row:Row)}
+        fn id<T>(v:T)->T{return v}
+        fn right<A,B>(a:A,b:B)->B{return id::<B>(b)}
+        fn go<T>(n:Int,v:T)->T{if n==0{return v} return again::<T>(n-1,v)}
+        fn again<T>(n:Int,v:T)->T{return go::<T>(n,v)}
+        fn wrap<T,E>(v:T,err:E,good:Bool)->Result<Optional<T>,E>{
+            if good{return Result<Optional<T>,E>.Ok(value:Optional<T>.Some(value:v))}
+            return Result<Optional<T>,E>.Err(error:err)
+        }
+        fn show<T>(v:Optional<T>)->T{match v{Optional<T>.Some(value)=>{return value} None=>{return show::<T>(v)}}}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn main(){
+            io.println(id::<Int>(mark(1)))
+            io.println(id::<Int64>(2))
+            io.println(id::<UInt64>(18446744073709551615))
+            io.println(id::<Bool>(true))
+            io.println(id::<String>("hello"))
+            io.println(unwrap(id::<Id>(Id(42))))
+            io.println(right::<Int,Int>(mark(3),mark(4)))
+            var v=go::<Value>(5,Value.Present(row:Row(id:Id(99),name:"Ada")))
+            let copy=v
+            v=Value.Empty()
+            match copy {Empty=>{io.println(false)} Present(row)=>{io.println(row.name) io.println(unwrap(row.id))}}
+            let response=wrap::<Row,Invoice>(Row(id:Id(77),name:"Ivy"),Invoice(88),true)
+            match response{Ok(o)=>{let row=show::<Row>(o) io.println(row.name) io.println(unwrap(row.id))} Err(_)=>{io.println(false)}}
+            match wrap::<Row,Invoice>(Row(id:Id(77),name:"Ivy"),Invoice(88),false){Ok(_)=>{io.println(false)} Err(e)=>{io.println(unwrap(e))}}
+            let n=id::<Int>(id::<Int64>(5))
+            io.println(n<6 && n>=5)
+        }''', b'1\n1\n2\n18446744073709551615\ntrue\nhello\n42\n3\n4\n4\nAda\n99\nIvy\n77\n88\ntrue\n')
+    # user_generic_structs_and_enums_preserve_native_value_layout
+    f.program(r'''import std.io
+        type CustomerId=distinct UInt64
+        type InvoiceId=distinct UInt64
+        struct Box<T>{value:T}
+        struct Pair<A,B>{first:A second:B}
+        enum Choice<T,E>{Empty Value(value:T) Error(error:E)}
+        struct Envelope{data:Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId> seq:UInt8}
+        fn wrap<T>(v:T)->Box<T>{return Box::<T>(value:v)}
+        fn choose<T,E>(v:T,e:E,mode:Int)->Choice<T,E>{
+            if mode==0{return Choice::<T,E>.Empty()}
+            if mode==1{return Choice::<T,E>.Error(error:e)}
+            return Choice::<T,E>.Value(value:v)
+        }
+        fn cycle<T>(n:Int,v:T)->T{if n==0{return v} return cycle::<T>(n-1,v)}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn show(v:Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>){
+            match v{
+                Empty=>{io.println("empty")}
+                Value(pair)=>{io.println(unwrap(pair.first.value)) match pair.second{Some(s)=>{io.println(s)} None=>{io.println("none")}}}
+                Choice<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>.Error(e)=>{io.println(unwrap(e))}
+            }
+        }
+        fn main(){
+            let numbers=Pair::<Int,Int>(second:mark(2),first:mark(1))
+            io.println(numbers.first) io.println(numbers.second)
+            let a:Box<Int>=Box::<Int64>(value:42)
+            let b:Box<Box<Int64>>=Box::<Box<Int>>(value:a)
+            io.println(b.value.value)
+            let pair=Pair::<Box<CustomerId>,Optional<String>>(second:Optional<String>.Some(value:"Ada"),first:wrap::<CustomerId>(CustomerId(18446744073709551615)))
+            var choice=choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),2)
+            let snapshot=choice
+            choice=choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),0)
+            show(choice) show(snapshot)
+            let envelope=cycle::<Envelope>(6,Envelope(data:choose::<Pair<Box<CustomerId>,Optional<String>>,InvoiceId>(pair,InvoiceId(88),1),seq:255))
+            io.println(envelope.seq)
+            show(envelope.data)
+        }''', b'2\n1\n1\n2\n42\nempty\n18446744073709551615\nAda\n255\n88\n')
+    # Max 64 tags, fully initialized seven-word enum payload, tag order
+    # intentionally reversed in match.
+    decl = " ".join(f"V{i}" for i in range(63))
+    arms = " ".join(f"V{i}=>{{io.println(false)}}" for i in reversed(range(63)))
+    f.program(f"import std.io enum E{{{decl} V63(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int,g:Int)}} fn main(){{match E.V63(g:7,f:6,e:5,d:4,c:3,b:2,a:1){{V63(a,b,c,d,e,f,g)=>{{io.println(a+b+c+d+e+f+g)}} {arms}}}}}", b"28\n")
+    # Exact 4096-word frame (256 eight-word locals + return temporaries);
+    # large frame addresses require the full address materialization path.
+    locals = "\n".join(f"let v{i}=make()" for i in range(256))
+    f.program("import std.io struct Full{a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int} fn make()->Full{return Full(a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8)} fn main(){"+locals+" io.println(v0.a) io.println(v255.h)}", b"1\n8\n")
+    # Arithmetic and evaluation order within aggregate temporaries remain
+    # checked, and a trap cannot execute a following field expression.
+    f.program('import std.io struct P{a:Int8 b:Int8} fn mark()->Int8{io.println("after") return 1} fn main(){io.println("before") let p=P(a:Int8(127)+Int8(1),b:mark())}',b"before\n",70)
+    f.program('import std.io enum E{A B(n:UInt8)} fn make()->E{return E.B(n:UInt8(255))} fn main(){match make(){A=>{} B(n)=>{io.println("before") io.println(n+UInt8(1))}}}',b"before\n",70)
+    STATS["trap_programs"] += 2
+    STATS["aggregate_value_programs"] += 10
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -224,9 +505,20 @@ fn six(a:UInt64,b:UInt8,c:Int8,d:UInt64,e:Int16,f:UInt32)->UInt64{
 }
 fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-32768,4294967295))}''',
         b"255\n-128\n9223372036854775808\n-32768\n4294967295\n18446744073709551615\n")
-    for name in ("structs.xeo","enum.xeo","borrowing.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","nominal.xeo","optional_result.xeo","generic_aggregates.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    for name, expected in (("structs.xeo",b"42\nAda\nExampleville\n12345\n"),("enum.xeo",b"42\nAda\n"),("nominal.xeo",b"true\n18446744073709551615\n42\n4\n"),("optional_result.xeo",b"42\nAda\n"),("generic_aggregates.xeo",b"42\nAda\n")):
+        f.program((ROOT/"examples"/name).read_text(),expected)
+        STATS["aggregate_value_programs"]+=1
+    aggregate_corpus(f)
+    for name in ("borrowing.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo","fixed_arrays.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
-    f.reject("struct A{n:Int} fn unused(a:A){} fn main(){}",reason="TARGET-002")
+    f.reject("fn unused(a:[Int;2]){} fn main(){}",reason="TARGET-002")
+    f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
+    f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
+    f.reject("fn main(){}",manifest='[security]\ndefault="deny"\n[memory.heap]\npages=1\n',reason="TARGET-002")
+    # Frontend identity and bounds checks must not be bypassed by the ARM target.
+    f.reject("type A=distinct UInt64 type B=distinct UInt64 fn main(){let x:A=B(1)}")
+    f.reject("struct A{a:Int b:Int} fn main(){let x=A(a:1)}")
+    f.reject("enum E{A B(n:Int)} fn main(){match E.A(){A=>{}}}")
     f.reject('import std.io fn main(){io.println("not allowed")}',manifest='[security]\ndefault="deny"\n[console]\nstdout=false\n',reason="SEC-005")
     f.reject("fn main(){}",manifest='[security]\ndefault="deny"\n[network.inbound]\ntcp=[9090]\n',reason="TARGET-002")
     f.reject("fn main(){}",args=["check","--target","linux-riscv64"],reason="TARGET-001")
@@ -269,7 +561,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")

@@ -111,7 +111,12 @@ fn real_kernel_denies_syscalls_and_full_width_stdout_fd() {
             nr & 0xffff,
             nr >> 16
         );
-        let r=inject(true,&format!("{hex}\n  movn x0, #0\n  mov x1, xzr\n  mov x2, xzr\n  mov x3, xzr\n  mov x4, xzr\n  mov x5, xzr\n  svc #0"));
+        let r = inject(
+            true,
+            &format!(
+                "{hex}\n  movn x0, #0\n  mov x1, xzr\n  mov x2, xzr\n  mov x3, xzr\n  mov x4, xzr\n  mov x5, xzr\n  svc #0"
+            ),
+        );
         assert_eq!(r.status.signal(), Some(31), "syscall {nr}: {:?}", r.status);
         assert!(r.stdout.is_empty());
     }
@@ -159,4 +164,36 @@ fn real_kernel_enforces_arch_and_fail_closed_startup() {
     assert!(valid.status.success());
     assert_eq!(valid.stdout, b"success\n");
     assert!(run_asm(&generate("fn main(){}")).status.success());
+}
+
+// Test-only probes operate on the generated native instructions; they are
+// not expressible through Xeo source. Real kernel gating is run_asm's job.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_aggregate_padding_and_invalid_tag() {
+    let asm = generate(
+        "import std.io enum V{Small Large(n:Int,s:String)} fn main(){match V.Small(){Small=>{io.println(\"ok\")} Large(_,_)=>{}}}",
+    );
+    // Constructor's first zeroing store follows a materialized frame base.
+    // Pre-dirty other words, then require actual zero fill at match dispatch.
+    let zero = "  str xzr, [x9]";
+    assert_eq!(asm.matches(zero).count(), 3);
+    let dirty = asm.replacen(
+        zero,
+        "  mov x10, #77\n  str x10, [x9, #8]\n  str x10, [x9, #16]\n  str xzr, [x9]",
+        1,
+    );
+    let tag = "  ldr x10, [x0]";
+    assert_eq!(dirty.matches(tag).count(), 1);
+    let checked = dirty.replace(tag, "  ldr x10, [x0, #8]\n  cbnz x10, .Larithmetic_fail\n  ldr x10, [x0, #16]\n  cbnz x10, .Larithmetic_fail\n  ldr x10, [x0]");
+    let r = run_asm(&checked);
+    assert!(r.status.success(), "{:?}", r.status);
+    assert_eq!(r.stdout, b"ok\n");
+    let corrupted = asm.replace(tag, "  mov x10, #99\n  str x10, [x0]\n  ldr x10, [x0]");
+    let r = run_asm(&corrupted);
+    assert_eq!(r.status.signal(), Some(5)); // A64 BRK => Linux SIGTRAP.
+    assert!(r.stdout.is_empty());
 }

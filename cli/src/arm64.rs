@@ -231,7 +231,7 @@ pub(crate) fn security_report(
   "startup_failure_exit": 125,
   "policy_embedded_in_executable": true,
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance",
-  "limitations": ["Experimental primitive console subset only; no listener, database, aggregate, reference, nominal, ownership, arena, exception or contract backend", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
+  "limitations": ["Experimental immutable-value console subset only; no listener, database, arrays, references, ownership, arena, heap, exception or contract backend", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
 }}
 "#
     )
@@ -242,11 +242,11 @@ pub(crate) fn verification_report(sha: &str) -> String {
         r#"{{
   "target": "linux-aarch64",
   "executable_sha256": "{sha}",
-  "static_checks_performed": ["lexer", "parser", "name_resolution", "concrete_type_checking", "integer_literal_range_check", "mutable_binding_check", "conservative_return_analysis", "console_import_check", "capability_manifest_check", "closed_AArch64_typed_IR_whitelist", "scalar_frame_and_argument_slot_type_checks", "static_ELF_architecture_and_segment_validation"],
+  "static_checks_performed": ["lexer", "parser", "name_resolution", "concrete_type_checking", "integer_literal_range_check", "mutable_binding_check", "conservative_return_analysis", "console_import_check", "capability_manifest_check", "closed_AArch64_typed_IR_whitelist", "whole_value_frame_and_argument_slot_type_checks", "static_ELF_architecture_and_segment_validation"],
   "runtime_checks": ["fixed-width signed and unsigned checked arithmetic", "division by zero", "checked numeric conversions", "seccomp startup success"],
   "formal_verification": "unsupported in AArch64 subset",
   "proven_properties": [],
-  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "aggregates and references", "ownership and arenas", "recoverable exceptions", "network and database profiles"],
+  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "arrays and references", "ownership, arenas and heap", "recoverable exceptions", "network and database profiles"],
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
 }}
 "#

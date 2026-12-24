@@ -5,6 +5,7 @@ pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 pub struct Manifest {
     stdout: bool,
     tcp_port: Option<u16>,
+    heap_pages: Option<u8>,
 }
 impl Manifest {
     pub fn parse(source: &str) -> std::result::Result<Self, String> {
@@ -22,10 +23,12 @@ impl Manifest {
             Security,
             Console,
             Inbound,
+            Heap,
         }
         let mut table = None;
         let (mut security, mut console, mut default, mut stdout) = (false, false, false, None);
         let (mut inbound, mut tcp_port) = (false, None);
+        let (mut heap, mut heap_pages) = (false, None);
         for (index, raw) in source.lines().enumerate() {
             let error = |s: &str| format!("manifest line {}: {s}", index + 1);
             let line = raw
@@ -58,6 +61,13 @@ impl Manifest {
                         }
                         inbound = true;
                         Table::Inbound
+                    }
+                    "[memory.heap]" => {
+                        if heap {
+                            return Err(error("duplicate [memory.heap] table"));
+                        }
+                        heap = true;
+                        Table::Heap
                     }
                     _ => return Err(error("unknown or unsupported manifest table")),
                 });
@@ -111,6 +121,20 @@ impl Manifest {
                             .map_err(|_| error("TCP port must be 1..65535"))?,
                     );
                 }
+                (Some(Table::Heap), "pages") => {
+                    if heap_pages.is_some() {
+                        return Err(error("duplicate memory.heap.pages"));
+                    }
+                    heap_pages = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|n| (1..=16).contains(n) && n.to_string() == value)
+                            .ok_or_else(|| {
+                                error("memory.heap.pages requires canonical literal 1..16")
+                            })?,
+                    );
+                }
                 _ => return Err(error("unknown or out-of-scope manifest key")),
             }
         }
@@ -120,10 +144,20 @@ impl Manifest {
         if inbound && tcp_port.is_none() {
             return Err("[network.inbound] requires tcp=[N]".into());
         }
+        if heap && heap_pages.is_none() {
+            return Err("[memory.heap] requires pages=1..16".into());
+        }
+        if heap && inbound {
+            return Err("owned heap and inbound network cannot share this profile".into());
+        }
         Ok(Self {
+            heap_pages,
             stdout: stdout.unwrap_or(false),
             tcp_port,
         })
+    }
+    pub fn heap_pages_approved(&self) -> Option<u8> {
+        self.heap_pages
     }
     pub fn stdout_approved(&self) -> bool {
         self.stdout
@@ -141,6 +175,25 @@ impl Manifest {
         effective_stdout: bool,
         effective_tcp: Option<u16>,
     ) -> String {
+        self.canonical_policy_with_limits(effective_stdout, effective_tcp, None)
+    }
+    pub fn canonical_policy_with_heap(
+        &self,
+        effective_stdout: bool,
+        effective_heap: Option<u8>,
+    ) -> String {
+        self.canonical_policy_with_limits(effective_stdout, None, effective_heap)
+    }
+    fn canonical_policy_with_limits(
+        &self,
+        effective_stdout: bool,
+        effective_tcp: Option<u16>,
+        effective_heap: Option<u8>,
+    ) -> String {
+        assert!(
+            effective_heap.is_none() || effective_heap == self.heap_pages,
+            "effective heap exceeds permission"
+        );
         assert!(
             !effective_stdout || self.stdout,
             "effective policy exceeds permission"
@@ -152,6 +205,9 @@ impl Manifest {
         let mut policy=format!("xeo-capability-v1\nmode=manifest\nsecurity.default=deny\nconsole.stdout.approved={}\nconsole.stdout.effective={}\n",self.stdout,effective_stdout);
         if let Some(port) = self.tcp_port {
             policy.push_str(&format!("network.inbound.tcp.approved={port}\nnetwork.inbound.tcp.effective={}\nnetwork.inbound.bind=127.0.0.1\n",effective_tcp.map(|p|p.to_string()).unwrap_or("none".into())));
+        }
+        if let Some(pages) = self.heap_pages {
+            policy.push_str(&format!("memory.heap.pages.approved={pages}\nmemory.heap.pages.effective={}\nmemory.heap.mapping_bytes={}\nmemory.heap.blocks={}\nmemory.heap.mapping=anonymous-private-rw-nonexec\n",effective_heap.map(|p|p.to_string()).unwrap_or("none".into()),effective_heap.map(|p|p as usize*4096).unwrap_or(0),effective_heap.map(|p|p as usize*4).unwrap_or(0)));
         }
         policy
     }

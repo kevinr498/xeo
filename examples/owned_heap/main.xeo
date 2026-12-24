@@ -1,0 +1,21 @@
+import std.io
+import std.heap
+
+struct Rate { cents:UInt64 fee:UInt16 }
+
+fn main() {
+    let values:[UInt64;4]=[10,20,30,40]
+    let h=heap.box(values)
+    let moved=h
+    let values2=heap.unbox(moved)
+    io.println(values2[2])
+    let r=heap.box(Rate(cents:42,fee:3))
+    let row=heap.unbox(r)
+    io.println(row.cents+UInt64(row.fee))
+    var i:UInt64=0
+    while i<1000 {
+        let unused=heap.box(i)
+        i+=1
+    }
+    io.println(i)
+}

@@ -98,6 +98,8 @@ pub enum ExprKind {
     GenericCall(String, Vec<TypeRef>, Vec<Expr>),
     Construct(String, Vec<FieldInit>),
     Field(Box<Expr>, String, Span),
+    ArrayLiteral(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
     Binary(Bin, Box<Expr>, Box<Expr>),
     Unary(Unary, Box<Expr>),
 }
@@ -174,6 +176,7 @@ pub struct Program {
     pub stdout: bool,
     pub network: bool,
     pub web: bool,
+    pub heap: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,

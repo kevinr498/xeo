@@ -79,6 +79,10 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.68: Native Optional read result | **Complete (experimental bounded)** | Explicit per-step cardinality, canonical native Some/None aggregate, exhaustive typed handler, SQL/error distinction and commit-gated final scalar |
 | 0.69: Required typed record read result | **Complete (experimental bounded)** | Exact named ordinary struct projection, 2–4 nonnullable integer fields, actual native aggregate ABI and commit-gated explicit result |
 | 0.70: Native typed nullable record fields | **Complete (experimental bounded)** | Exact nullable projection and Optional layout, exhaustive path handling, actual SQL NULL distinct from missing row, canonical bounded reply and commit-gated scalar |
+| 0.71: Native fixed-length typed value arrays | **Complete (experimental bounded)** | Exact context and initialization, bounded layout, checked native index, left-to-right evaluation and aggregate ABI |
+| 0.72: Bounded native owned heap | **Complete (experimental bounded)** | Explicit approved anonymous non-executable mapping, affine local owner, validated generation handle, deterministic supported scope/exception cleanup |
+| Inferred lifetime regions and generalized ownership | Planned | Non-escaping local borrow regions and checked last-use, CFG joins, loops and exception edges; broader heap ownership only as sound |
+| Optional garbage-collected managed values | Planned | Selectively linked opt-in managed heap, pure data/shareable graph types; critical resources remain deterministically owned; no mandatory collector |
 | Native Xeo PostgreSQL | Next / planned | General typed reads/writes, query expressions and calls, application capabilities, mandatory owned transaction scopes and broader DML, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

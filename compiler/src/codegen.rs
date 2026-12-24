@@ -37,9 +37,17 @@ pub fn generate(program: &ir::Program) -> String {
         current_throws: false,
         return_target: None,
         frame_arena_slots: Vec::new(),
+        frame_heap_slots: vec![],
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    if let Some(pages) = program.heap_pages {
+        assert!((1..=16).contains(&pages));
+        // Reject inherited Linux READ_IMPLIES_EXEC before creating RW memory.
+        // personality(0xffffffff) queries only; it cannot change personality.
+        g.out.push_str("  mov eax, 135\n  mov edi, -1\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x0400000\n  jnz .Lstartup_fail\n");
+        writeln!(g.out,"  mov eax, 9\n  xor edi, edi\n  mov esi, {}\n  mov edx, 3\n  mov r10d, 34\n  mov r8, -1\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jle .Lstartup_fail\n  test rax, 4095\n  jnz .Lstartup_fail\n  mov QWORD PTR [rip + .Lheap_base], rax",usize::from(pages)*4096).unwrap();
+    }
     g.out.push_str("  mov eax, 157\n  mov edi, 22\n  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
     writeln!(
         g.out,
@@ -60,6 +68,10 @@ pub fn generate(program: &ir::Program) -> String {
     }
     if g.arena_used {
         g.out.push_str(ARENA_RUNTIME);
+    }
+    if let Some(pages) = program.heap_pages {
+        writeln!(g.out, ".set .Lheap_block_count, {}", usize::from(pages) * 4).unwrap();
+        g.out.push_str(HEAP_RUNTIME);
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -124,6 +136,10 @@ pub fn generate(program: &ir::Program) -> String {
     if g.arena_used {
         g.out.push_str("\n.section .bss\n.balign 8\n.Larena_data:\n  .zero 1024\n.Larena_occupied:\n  .zero 128\n");
     }
+    if program.heap_pages.is_some() {
+        g.out
+            .push_str("\n.section .bss\n.balign 8\n.Lheap_base:\n  .quad 0\n");
+    }
     g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     g.out
 }
@@ -148,6 +164,7 @@ pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String
         current_throws: false,
         return_target: None,
         frame_arena_slots: vec![],
+        frame_heap_slots: vec![],
     };
     g.function(0, handler.function());
     assert!(
@@ -173,6 +190,7 @@ pub(crate) fn db_calculation_fragments(handlers: &[crate::db::CheckedHandler]) -
         current_throws: false,
         return_target: None,
         frame_arena_slots: vec![],
+        frame_heap_slots: vec![],
     };
     for (i, handler) in handlers.iter().enumerate() {
         g.function(i, handler.function());
@@ -205,6 +223,7 @@ struct Generator {
     current_throws: bool,
     return_target: Option<UnwindTarget>,
     frame_arena_slots: Vec<usize>,
+    frame_heap_slots: Vec<usize>,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -281,6 +300,10 @@ impl Generator {
         });
         self.return_target = None;
         self.frame_arena_slots = f.arena_slots.clone();
+        self.frame_heap_slots = f.heap_slots.clone();
+        let mut owned_slots = f.arena_slots.clone();
+        owned_slots.extend(&f.heap_slots);
+        owned_slots.sort_unstable();
         self.hidden_return = if f.result.aggregate() {
             Some(f.locals)
         } else {
@@ -295,7 +318,7 @@ impl Generator {
         if frame > 0 {
             self.emit(&format!("sub rsp, {frame}"))
         }
-        for slot in &f.arena_slots {
+        for slot in &owned_slots {
             self.emit(&format!(
                 "mov QWORD PTR {}, 0",
                 Self::frame_mem(*slot, 1, 0)
@@ -344,9 +367,9 @@ impl Generator {
         }
         let end = self.exit.clone();
         self.mark(&end);
-        if !f.arena_slots.is_empty() {
+        if !owned_slots.is_empty() {
             self.push("rax");
-            for slot in f.arena_slots.iter().rev() {
+            for slot in owned_slots.iter().rev() {
                 self.drop_slot(*slot);
             }
             self.pop("rax");
@@ -377,27 +400,35 @@ impl Generator {
         );
     }
     fn drop_slot(&mut self, slot: usize) {
-        self.arena_used = true;
+        let heap = self.frame_heap_slots.contains(&slot);
+        if !heap {
+            self.arena_used = true;
+        }
         let mem = Self::frame_mem(slot, 1, 0);
         let skip = self.label();
         self.emit(&format!("mov rdi, QWORD PTR {mem}"));
         self.emit("test rdi, rdi");
         self.emit(&format!("jz {skip}"));
         self.emit(&format!("mov QWORD PTR {mem}, 0"));
-        self.call(".Larena_extract");
+        self.call(if heap {
+            ".Lheap_release"
+        } else {
+            ".Larena_extract"
+        });
         self.mark(&skip);
     }
     // Exception jumps leave the ordinary typed expression evaluation path.
     // All transient machine-stack operands are discarded. Catch blocks and
     // exceptional function epilogues are always statement-level depth zero.
     fn unwind_slots(&mut self, range: &std::ops::Range<usize>) {
-        let slots = self
+        let mut slots = self
             .frame_arena_slots
             .iter()
+            .chain(&self.frame_heap_slots)
             .copied()
-            .rev()
             .filter(|slot| range.contains(slot))
             .collect::<Vec<_>>();
+        slots.sort_unstable_by(|a, b| b.cmp(a));
         if !slots.is_empty() {
             self.push("rax");
             self.push("rdx");
@@ -566,7 +597,7 @@ impl Generator {
                 }
                 ir::Stmt::Store(slot, e) => {
                     self.expr(e);
-                    if e.ty.arena() {
+                    if e.ty.arena() || e.ty.heap() {
                         self.push("rax");
                         self.drop_slot(*slot);
                         self.pop("rax");
@@ -770,6 +801,37 @@ impl Generator {
                     ))
                 }
             }
+            E::HeapAllocate(value) => {
+                self.expr(value);
+                if !value.ty.aggregate() {
+                    let temp = self.scratch(1);
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, rax",
+                        Self::frame_mem(temp, 1, 0)
+                    ));
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, 1, 0)));
+                }
+                self.emit("mov rdi, rax");
+                self.emit(&format!("mov esi, {}", value.ty.words()));
+                self.call(".Lheap_allocate");
+            }
+            E::HeapUnbox(value) => {
+                self.expr(value);
+                let words = e.ty.words();
+                let temp = self.scratch(words);
+                self.emit("mov rdi, rax");
+                self.emit(&format!("lea rsi, {}", Self::frame_mem(temp, words, 0)));
+                self.emit(&format!("mov edx, {words}"));
+                self.call(".Lheap_consume");
+                if e.ty.aggregate() {
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, words, 0)));
+                } else {
+                    self.emit(&format!(
+                        "mov rax, QWORD PTR {}",
+                        Self::frame_mem(temp, words, 0)
+                    ));
+                }
+            }
             E::ArenaAllocate(value) => {
                 self.arena_used = true;
                 self.expr(value);
@@ -864,6 +926,35 @@ impl Generator {
                     }
                 }
                 self.emit(&format!("lea rax, {}", Self::frame_mem(slot, words, 0)));
+            }
+            E::Index { base, index } => {
+                let Type::Array { len, element } = &base.ty else {
+                    unreachable!("typed array index")
+                };
+                let words = base.ty.words();
+                // Snapshot the by-value base at its evaluation point, before
+                // evaluating an arbitrary (possibly calling) index expression.
+                let snapshot = self.scratch(words);
+                self.expr(base);
+                self.copy_to_frame("rax", snapshot, words, 0, words);
+                self.expr(index);
+                self.emit(&format!("cmp rax, {len}"));
+                self.emit("jae .Larithmetic_fail");
+                // This multiplication is bounded by the checked length (<=16)
+                // and flattened array size (<=64 qwords).
+                self.emit(&format!("imul rax, {}", element.words() * 8));
+                self.emit(&format!("lea r10, {}", Self::frame_mem(snapshot, words, 0)));
+                self.emit("add rax, r10");
+                if !e.ty.aggregate() {
+                    self.emit("mov rax, QWORD PTR [rax]");
+                }
+            }
+            E::ArrayLength(base) => {
+                let Type::Array { len, .. } = &base.ty else {
+                    unreachable!("typed array length")
+                };
+                self.expr(base);
+                self.emit(&format!("mov rax, {len}"));
             }
             E::Field(base, offset) => {
                 self.expr(base);
@@ -1219,5 +1310,114 @@ const ARENA_RUNTIME: &str = r#"
   jmp .Lexit
 .Larena_exhausted:
   mov edi, 72
+  jmp .Lexit
+"#;
+
+// Private single-threaded owned heap. One trusted bootstrap mapping contains
+// 4..64 fixed 1024-byte blocks. Header: generation, occupied payload words
+// (zero means free). Payload is 64 qwords at +16. Remaining block bytes are
+// never addressed. Handle: generation in bits 7..63, one-based slot in 0..6.
+// A generation at the 57-bit cap is retired, never incremented or wrapped.
+const HEAP_RUNTIME: &str = r#"
+.Lheap_allocate:
+  test rdi, rdi
+  jz .Lheap_invalid
+  cmp rsi, 1
+  jb .Lheap_invalid
+  cmp rsi, 64
+  ja .Lheap_invalid
+  mov r11, rdi
+  mov r9, rsi
+  mov r10, QWORD PTR [rip + .Lheap_base]
+  xor ecx, ecx
+.Lheap_scan:
+  cmp rcx, .Lheap_block_count
+  jae .Lheap_exhausted
+  mov rax, QWORD PTR [r10 + 8]
+  cmp rax, 64
+  ja .Lheap_invalid
+  mov r8, QWORD PTR [r10]
+  mov rdx, 0x1ffffffffffffff
+  cmp r8, rdx
+  ja .Lheap_invalid
+  test rax, rax
+  jnz .Lheap_occupied
+  cmp r8, rdx
+  je .Lheap_next
+  inc r8
+  mov QWORD PTR [r10], r8
+  mov QWORD PTR [r10 + 8], r9
+  shl r8, 7
+  inc rcx
+  or r8, rcx
+  cld
+  lea rdi, [r10 + 16]
+  xor eax, eax
+  mov ecx, 64
+  rep stosq
+  lea rdi, [r10 + 16]
+  mov rsi, r11
+  mov rcx, r9
+  rep movsq
+  mov rax, r8
+  ret
+.Lheap_occupied:
+  test r8, r8
+  jz .Lheap_invalid
+.Lheap_next:
+  inc rcx
+  add r10, 1024
+  jmp .Lheap_scan
+.Lheap_release:
+  xor esi, esi
+  xor edx, edx
+.Lheap_consume:
+  mov rcx, rdi
+  and ecx, 127
+  test rcx, rcx
+  jz .Lheap_invalid
+  cmp rcx, .Lheap_block_count
+  ja .Lheap_invalid
+  dec rcx
+  shl rcx, 10
+  add rcx, QWORD PTR [rip + .Lheap_base]
+  mov r10, rcx
+  mov r8, rdi
+  shr r8, 7
+  test r8, r8
+  jz .Lheap_invalid
+  cmp r8, QWORD PTR [r10]
+  jne .Lheap_invalid
+  mov r9, QWORD PTR [r10 + 8]
+  cmp r9, 1
+  jb .Lheap_invalid
+  cmp r9, 64
+  ja .Lheap_invalid
+  test rsi, rsi
+  jnz .Lheap_copy
+  test rdx, rdx
+  jne .Lheap_invalid
+  jmp .Lheap_no_copy
+.Lheap_copy:
+  cmp rdx, r9
+  jne .Lheap_invalid
+  cld
+  mov rdi, rsi
+  lea rsi, [r10 + 16]
+  mov rcx, r9
+  rep movsq
+.Lheap_no_copy:
+  cld
+  lea rdi, [r10 + 16]
+  xor eax, eax
+  mov ecx, 64
+  rep stosq
+  mov QWORD PTR [r10 + 8], 0
+  ret
+.Lheap_invalid:
+  mov edi, 97
+  jmp .Lexit
+.Lheap_exhausted:
+  mov edi, 98
   jmp .Lexit
 "#;

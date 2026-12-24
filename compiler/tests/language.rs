@@ -1811,3 +1811,113 @@ fn finite_requires_budget_charges_all_inputs_even_if_almost_all_excluded() {
     let src=(0..3).map(|i|format!("fn f{i}(a:UInt8,b:UInt8)->Bool requires a==0 && b==0 ensures true || ({dead}) {{return true}} ")).collect::<String>()+"fn main(){}";
     assert_eq!(xeo_compiler::check(&src).unwrap_err().code, "VERIFY-003");
 }
+
+#[test]
+fn fixed_arrays_exact_types_and_bounded_layout() {
+    use xeo_compiler::types::Type;
+    let p = check(include_str!("../../examples/fixed_arrays.xeo")).unwrap();
+    assert!(matches!(p.functions[0].result, Type::Array { len: 2, .. }));
+    assert_eq!(p.functions[0].result.words(), 4);
+    for source in [
+        "fn main(){let a:[UInt64;0]=[]}",
+        "fn main(){let a:[UInt64;17]=[]}",
+        "fn main(){let a:[UInt64;01]=[1]}",
+        "fn main(){let a:[UInt64;2]=[1]}",
+        "fn main(){let a:[UInt64;2]=[1,2,3]}",
+        "fn main(){let a:[UInt8;2]=[1,256]}",
+        "fn main(){let a=[1,2]}",
+        "fn main(){let a:[UInt8;2]=[UInt16(1),2]}",
+        "type A=distinct UInt64 type B=distinct UInt64 fn main(){let a:[A;1]=[B(1)]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a[2]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a[-1]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:Int=1 let v=a[i]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:UInt8=1 let v=a[i]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:Bool=true let v=a[i]}",
+        "fn main(){let a=1 let v=a[0]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a.capacity}",
+        "fn main(){let a:[UInt64;2]=[1,2] let b:[UInt64;1]=a}",
+        "fn main(){let a:[UInt64;2]=[1,2] let b:[UInt8;2]=a}",
+        "fn main(){var a:[UInt64;2]=[1,2] a[0]=3}",
+        "fn main(){let a:[String;1]=[\"x\"]}",
+        "fn main(){let a:[Owned<UInt64>;1]=[own(1)]}",
+        "fn main(){let a:[[UInt64;2];2]=[[1,2],[3,4]]}",
+        "struct X {a:[UInt64;2]} fn main(){}",
+        "fn f(a:&[UInt64;2]){} fn main(){}",
+        "struct Large {a:Int b:Int c:Int d:Int e:Int} fn main(){let a:[Large;16]=[]}",
+        "fn f(a:[UInt8;2])->UInt8 ensures result==0{return a[0]} fn main(){}",
+    ] {
+        assert!(check(source).is_err(), "unexpected acceptance: {source}");
+    }
+}
+
+#[test]
+fn fixed_array_recursive_syntax_budget_and_effect_loan_hardening() {
+    for source in [
+        format!(
+            "fn f(x:Int)->Int{{return x}} fn main(){{let n={}1{}}}",
+            "f(".repeat(160),
+            ")".repeat(160)
+        ),
+        format!("fn main(){{let a={}1{}}}", "[".repeat(160), "]".repeat(160)),
+        format!(
+            "fn main(){{let n={}0{}}}",
+            "a[".repeat(160),
+            "]".repeat(160)
+        ),
+        format!("fn main(){{let n={}true}}", "!".repeat(160)),
+    ] {
+        assert_eq!(check(&source).unwrap_err().code, "PAR-002");
+    }
+    let s="fn index(n:&mut UInt64)->UInt64{return *n} fn f(n:&mut UInt64,x:UInt64){} fn main(){var n:UInt64=0 let a:[UInt64;1]=[7] f(&mut n,a[index(&mut n)])}";
+    assert_eq!(check(s).unwrap_err().code, "BORROW-003");
+    let s="type Fault=distinct UInt64 fn f()->UInt64 throws Fault{throw Fault(1)} fn main(){try{let x=own(UInt64(7)) let a:[UInt64;2]=[take(x),f()]}catch Fault{}}";
+    assert_eq!(check(s).unwrap_err().code, "EXC-006");
+    let s="type Fault=distinct UInt64 fn f()->UInt64 throws Fault{throw Fault(1)} fn make(x:UInt64)->[UInt64;1]{return [x]} fn main(){let x=make(f()).len}";
+    assert_eq!(check(s).unwrap_err().code, "EXC-002");
+}
+
+#[test]
+fn owned_heap_capability_and_local_affine_restrictions() {
+    use xeo_compiler::{check_with_manifest, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1").unwrap();
+    assert_eq!(m.heap_pages_approved(), Some(1));
+    for bad in ["0", "17", "01", "1.0", "-1", "\"1\"", "true"] {
+        assert!(Manifest::parse(&format!(
+            "[security]\ndefault=\"deny\"\n[memory.heap]\npages={bad}"
+        ))
+        .is_err());
+    }
+    for bad in [
+        "[security]\ndefault=\"deny\"\n[memory.heap]",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\npages=2",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n[memory.heap]\npages=1",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n[network.inbound]\ntcp=[8080]",
+    ] {
+        assert!(Manifest::parse(bad).is_err());
+    }
+    assert!(check("import std.heap fn main(){let b=heap.box(1)}").is_err());
+    assert!(check_with_manifest("fn main(){let b=heap.box(1)}", Some(&m)).is_err());
+    let p = check_with_manifest("import std.heap fn main(){}", Some(&m)).unwrap();
+    assert_eq!(p.heap_pages, None);
+    let p=check_with_manifest("import std.heap fn main(){let a:[UInt64;2]=[1,2] let b:HeapBox<[UInt64;2]>=heap.box(a) let v=heap.unbox(b)}",Some(&m)).unwrap();
+    assert_eq!(p.heap_pages, Some(1));
+    for bad in [
+        "fn main(){let b=heap.box(1) let c=b let x=heap.unbox(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.unbox(b) let y=heap.unbox(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.box(b)}",
+        "fn main(){let b=heap.box(1) drop(b)}",
+        "fn main(){let b=heap.box(1) let p=&b}",
+        "fn f(b:HeapBox<Int>){} fn main(){}",
+        "fn f(b:&HeapBox<Int>){} fn main(){}",
+        "fn f()->HeapBox<Int>{return heap.box(1)} fn main(){}",
+        "struct Bad{box:HeapBox<Int>} fn main(){}",
+        "fn main(){let b:Optional<HeapBox<Int>>=Optional<HeapBox<Int>>.None()}",
+        "fn main(){let b:[HeapBox<Int>;2]=[heap.box(1),heap.box(2)]}",
+        "fn main(){let b=heap.box(own(1))}",
+        "fn main(){let b=heap.unbox(allocate(1))}",
+        "fn main(){let b=heap.box(1) let x=extract(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.unbox(UInt64(129))}",
+        "fn main(){let b=heap.box(1) let x=heap.box(heap.box(2))}",
+        "type Fault=distinct Int fn err()->Int throws Fault{throw Fault(1)} fn main(){try{let b=heap.box(err())}catch Fault{}}",
+    ]{let source=format!("import std.heap {bad}");assert!(check_with_manifest(&source,Some(&m)).is_err(),"unexpected acceptance: {source}");}
+}

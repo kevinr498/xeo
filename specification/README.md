@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.70
+# Xeo language specification — draft 0.72
 
 **Secure by design. Correct by construction.**
 
@@ -123,3 +123,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.69 native required record projections](postgresql-input-record-read-plan.md)
 
 - [Implemented 0.70 nullable native record fields](postgresql-input-nullable-record-read-plan.md)
+
+- [Implemented 0.71 native fixed-length typed arrays](fixed-arrays.md)
+
+- [Implemented 0.72 bounded native owned heap](owned-heap.md)

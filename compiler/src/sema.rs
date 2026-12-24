@@ -70,12 +70,94 @@ fn builtin(name: &str) -> bool {
                 | "own"
                 | "take"
                 | "ArenaBox"
+                | "HeapBox"
                 | "allocate"
                 | "extract"
                 | "drop"
         )
 }
+fn heap_payload(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Primitive(_) | Type::Nominal { .. } | Type::Struct { .. } | Type::Array { .. }
+    ) && (1..=64).contains(&ty.words())
+}
 fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
+    if let Some(inner) = ty
+        .name
+        .strip_prefix("HeapBox<")
+        .and_then(|n| n.strip_suffix('>'))
+    {
+        // Resolve the exact by-value payload through the ordinary type system.
+        // A nested owner/reference is never accepted.
+        if inner.starts_with("HeapBox<") {
+            return Err(Diagnostic::new(
+                "HEAP-001",
+                "nested heap owners are not supported",
+                ty.span.clone(),
+            ));
+        }
+        let inner = resolve_type(
+            &ast::TypeRef {
+                name: inner.into(),
+                span: ty.span.clone(),
+            },
+            nominals,
+            layouts,
+        )?;
+        if !heap_payload(&inner) {
+            return Err(Diagnostic::new("HEAP-001","HeapBox requires an initialized copy-safe scalar, ordinary struct or fixed array up to 64 qwords",ty.span.clone()));
+        }
+        return Ok(Type::HeapBox(Box::new(inner)));
+    }
+    if let Some((element, len)) = ty
+        .name
+        .strip_prefix('[')
+        .and_then(|n| n.strip_suffix(']'))
+        .and_then(|n| n.split_once(';'))
+    {
+        let bad = || {
+            Diagnostic::new("TYPE-016","fixed array requires 1..16 copy-safe integer, Bool, nominal integer or ordinary struct elements within 64 qwords",ty.span.clone())
+        };
+        let len = len
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=16).contains(n))
+            .ok_or_else(bad)?;
+        // No nested arrays, generic container elements or affine/reference
+        // representations. Ordinary struct layouts are already finite and
+        // checked to exclude affine and reference fields.
+        if !element
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(bad());
+        }
+        let element = resolve_type(
+            &ast::TypeRef {
+                name: element.into(),
+                span: ty.span.clone(),
+            },
+            nominals,
+            layouts,
+        )?;
+        if !matches!(
+            element,
+            Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                | Type::Nominal {
+                    repr: Primitive::Integer(_),
+                    ..
+                }
+                | Type::Struct { .. }
+        ) || element.words().checked_mul(len).map_or(true, |n| n > 64)
+        {
+            return Err(bad());
+        }
+        return Ok(Type::Array {
+            element: Box::new(element),
+            len,
+        });
+    }
     if let Some(inner) = ty
         .name
         .strip_prefix("Owned<")
@@ -251,6 +333,9 @@ fn resolve_fields(
                 field.span.clone(),
             ));
         }
+        if field.ty.name.starts_with('[') {
+            return Err(Diagnostic::new("TYPE-016","fixed arrays may be local/parameter/return values, not aggregate fields or variant payloads",field.span.clone()));
+        }
         if decls.contains_key(&field.ty.name) {
             resolve_layout(
                 &field.ty.name,
@@ -315,6 +400,19 @@ fn uses_exceptions(stmts: &[ast::Stmt]) -> bool {
     })
 }
 pub fn lower(p: &ast::Program) -> Result<ir::Program> {
+    lower_with_heap(p, None)
+}
+pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<ir::Program> {
+    let heap_capability = p.heap && approved_pages.is_some_and(|n| (1..=16).contains(&n));
+    if p.heap && !heap_capability {
+        return Err(Diagnostic::new(
+            "SEC-005",
+            "heap import lacks explicit page budget",
+            0..0,
+        ));
+    }
+    let mut heap_used = false;
+
     let mut nominals = Nominals::new();
     for d in &p.distinct {
         if builtin(&d.name) || d.name == "main" {
@@ -382,7 +480,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     let generic_decls: Vec<_> = p
         .generic_instances
         .iter()
-        .filter(|instance| !matches!(instance.base.as_str(), "Owned" | "ArenaBox"))
+        .filter(|instance| !matches!(instance.base.as_str(), "Owned" | "ArenaBox" | "HeapBox"))
         .map(|instance| {
             let variant = |name: &str, payload: Option<(&str, &ast::TypeRef)>| ast::VariantDecl {
                 name: name.into(),
@@ -432,6 +530,25 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             1,
         )?;
     }
+    for instance in &p.generic_instances {
+        if instance.base == "HeapBox" {
+            if !heap_capability {
+                return Err(Diagnostic::new(
+                    "SEC-005",
+                    "HeapBox requires approved std.heap capability",
+                    instance.span.clone(),
+                ));
+            }
+            resolve_type(
+                &ast::TypeRef {
+                    name: instance.name.clone(),
+                    span: instance.span.clone(),
+                },
+                &nominals,
+                &layouts,
+            )?;
+        }
+    }
     let exception_mode = p
         .functions
         .iter()
@@ -465,7 +582,21 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             .iter()
             .map(|x| {
                 let ty = resolve_type(&x.ty, &nominals, &layouts)?;
+                if ty.heap() {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap owners are local-only; cannot be parameters or references",
+                        x.span.clone(),
+                    ));
+                }
                 if let Some(mutable) = x.borrow {
+                    if matches!(ty, Type::Array { .. }) {
+                        return Err(Diagnostic::new(
+                            "TYPE-016",
+                            "array references are not supported; use by-value arrays",
+                            x.span.clone(),
+                        ));
+                    }
                     if ty.affine() {
                         return Err(Diagnostic::new(
                             "MOVE-001",
@@ -497,6 +628,13 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             ));
         }
         let ret = resolve_type(&f.result, &nominals, &layouts)?;
+        if ret.heap() {
+            return Err(Diagnostic::new(
+                "HEAP-001",
+                "heap owners cannot escape through return values",
+                f.result.span.clone(),
+            ));
+        }
         if exception_mode
             && (ret.affine()
                 || args
@@ -590,6 +728,9 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             scopes: vec![HashMap::new()],
             moved: BTreeSet::new(),
             arena_slots: Vec::new(),
+            heap_slots: Vec::new(),
+            heap_capability,
+            heap_used: false,
             slots: 0,
             ret: sig.ret.clone(),
             exception_mode,
@@ -694,6 +835,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         if native_slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
             return Err(Diagnostic::new("TYPE-007","function frame exceeds 4096 qwords including aggregate temporaries and hidden return pointer",f.span.clone()));
         }
+        heap_used |= checker.heap_used;
         functions.push(ir::Function {
             name: f.name.clone(),
             args: sig.args.clone(),
@@ -703,11 +845,13 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             locals: native_slots,
             scratch,
             arena_slots: checker.arena_slots,
+            heap_slots: checker.heap_slots,
             body,
         });
     }
     Ok(ir::Program {
         stdout: p.stdout,
+        heap_pages: if heap_used { approved_pages } else { None },
         listener: None,
         functions,
         main,
@@ -722,6 +866,9 @@ struct Checker<'a> {
     scopes: Vec<HashMap<String, Local>>,
     moved: BTreeSet<usize>,
     arena_slots: Vec<usize>,
+    heap_slots: Vec<usize>,
+    heap_capability: bool,
+    heap_used: bool,
     slots: usize,
     ret: Type,
     exception_mode: bool,
@@ -748,6 +895,7 @@ impl Checker<'_> {
                 | "own"
                 | "take"
                 | "ArenaBox"
+                | "HeapBox"
                 | "allocate"
                 | "extract"
                 | "drop"
@@ -784,6 +932,9 @@ impl Checker<'_> {
         self.slots += ty.words();
         if ty.arena() {
             self.arena_slots.push(slot);
+        }
+        if ty.heap() {
+            self.heap_slots.push(slot);
         }
         scope.insert(name.to_owned(), Local { slot, ty, mutable });
         Ok(slot)
@@ -854,7 +1005,7 @@ impl Checker<'_> {
         let scope = self.scopes.pop().expect("nested scope");
         let mut slots = scope
             .values()
-            .filter(|local| local.ty.arena())
+            .filter(|local| local.ty.arena() || local.ty.heap())
             .map(|local| local.slot)
             .collect::<Vec<_>>();
         slots.sort_unstable_by(|a, b| b.cmp(a));
@@ -1281,6 +1432,42 @@ impl Checker<'_> {
     /// Only raw integer literals may adopt an expected primitive width.
     /// Existing typed values are not converted, nor are nominals inferred.
     fn expr_expected(&mut self, expr: &ast::Expr, expected: Option<&Type>) -> Result<ir::Expr> {
+        if let ast::ExprKind::ArrayLiteral(values) = &expr.kind {
+            let Some(ty @ Type::Array { element, len }) = expected else {
+                return Err(Diagnostic::new(
+                    "TYPE-016",
+                    "array literal requires exact contextual [T;N] type",
+                    expr.span.clone(),
+                ));
+            };
+            if values.len() != *len {
+                return Err(Diagnostic::new(
+                    "TYPE-016",
+                    format!(
+                        "array literal requires exactly {len} initialized elements, received {}",
+                        values.len()
+                    ),
+                    expr.span.clone(),
+                ));
+            }
+            let mut fields = Vec::with_capacity(*len);
+            for (i, v) in values.iter().enumerate() {
+                let value = self.expr_expected(v, Some(element))?;
+                self.same(element, &value.ty, &v.span)?;
+                fields.push((i * element.words(), value));
+            }
+            let value = ir::Expr {
+                ty: ty.clone(),
+                kind: ir::ExprKind::Construct(fields),
+            };
+            if self.exception_mode {
+                let (affine, effect) = ir::expression_flags(&value, self.throwing_ids);
+                if affine && effect {
+                    return Err(Diagnostic::new("EXC-006","one array expression cannot combine affine owner activity with a recoverable throwing call",expr.span.clone()));
+                }
+            }
+            return Ok(value);
+        }
         if let ast::ExprKind::Int(value) = &expr.kind {
             return self.int_literal(
                 *value,
@@ -1442,8 +1629,22 @@ impl Checker<'_> {
                     )
                 }
             }
+            A::ArrayLiteral(_)=>return Err(Diagnostic::new("TYPE-016","array literal requires exact contextual [T;N] type",expr.span.clone())),
+            A::Index(base,index)=>{
+                let base=self.expr(base)?;
+                let Type::Array{element,len}=&base.ty else{return Err(Diagnostic::new("TYPE-016","indexing requires a fixed array value",expr.span.clone()));};
+                if matches!(index.kind,ast::ExprKind::Int(n) if n<0||n>=*len as i128){return Err(Diagnostic::new("TYPE-016","constant array index outside fixed length",index.span.clone()));}
+                let unsigned=Type::Primitive(Primitive::Integer(Integer{signed:false,bits:64}));
+                let ix=self.expr_expected(index,Some(&unsigned))?;
+                self.same(&unsigned,&ix.ty,&index.span)?;
+                (element.as_ref().clone(),I::Index{base:Box::new(base),index:Box::new(ix)})
+            }
             A::Field(base, field, span) => {
                 let v = self.expr(base)?;
+                if matches!(v.ty,Type::Array{..}){
+                    if field!="len"{return Err(Diagnostic::new("TYPE-016","fixed arrays expose only .len",span.clone()));}
+                    return Ok(ir::Expr{ty:Type::Primitive(Primitive::Integer(Integer{signed:false,bits:64})),kind:I::ArrayLength(Box::new(v))});
+                }
                 let Type::Struct { name, .. } = &v.ty else {
                     return Err(Diagnostic::new(
                         "TYPE-013",
@@ -1512,7 +1713,18 @@ impl Checker<'_> {
                         return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
                     }
                     (Type::Unit, I::Print(Box::new(arg)))
-                } else if name=="allocate" {
+                } else if name=="heap.box"{
+                    if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap.box requires approved import std.heap",expr.span.clone()));}
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    if !heap_payload(&value.ty){return Err(Diagnostic::new("HEAP-001","heap.box requires initialized copy-safe payload up to 64 qwords",expr.span.clone()));}
+                    self.heap_used=true;
+                    (Type::HeapBox(Box::new(value.ty.clone())),I::HeapAllocate(Box::new(value)))
+                }else if name=="heap.unbox"{
+                    if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap.unbox requires approved import std.heap",expr.span.clone()));}
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    let Type::HeapBox(inner)=&value.ty else{return Err(Diagnostic::new("HEAP-001","heap.unbox consumes an exact HeapBox owner",expr.span.clone()));};
+                    (inner.as_ref().clone(),I::HeapUnbox(Box::new(value)))
+                }else if name=="allocate" {
                     let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
                     if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","allocate requires a primitive or distinct scalar payload",expr.span.clone()));}
                     (Type::ArenaBox(Box::new(value.ty.clone())),I::ArenaAllocate(Box::new(value)))

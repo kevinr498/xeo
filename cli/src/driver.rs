@@ -12,7 +12,7 @@ enum NativeTarget {
     X86_64,
     Aarch64,
 }
-const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check [--target linux-aarch64] SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db verify-plan SOURCE.xeo  (offline checked calculation evidence)\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE for input plan]  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] [--target linux-x86_64|linux-aarch64] SOURCE.xeo [-o OUTPUT]\n  xeo run [--target linux-aarch64 on native Linux AArch64] SOURCE.xeo\n  xeoc [--target linux-aarch64] SOURCE.xeo [-o OUTPUT]\n\nDefault x86 output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nExplicit experimental Linux AArch64 output: SOURCE_DIRECTORY/build/linux-aarch64/SOURCE_STEM (primitive console only; no native parity claim).\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check [--target linux-aarch64] SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db verify-plan SOURCE.xeo  (offline checked calculation evidence)\n  xeo db migrate|status OLD.xeo NEW.xeo --plan-sha256 HEX --migration-config FILE --ca FILE --secret-file FILE (optional libpq)\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE [--inputs FILE for input plan]  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] [--target linux-x86_64|linux-aarch64] SOURCE.xeo [-o OUTPUT]\n  xeo run [--target linux-aarch64 on native Linux AArch64] SOURCE.xeo\n  xeoc [--target linux-aarch64] SOURCE.xeo [-o OUTPUT]\n\nDefault x86 output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nExplicit experimental Linux AArch64 output: SOURCE_DIRECTORY/build/linux-aarch64/SOURCE_STEM (immutable value console only; no native parity claim).\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -308,6 +308,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     if is_arm && manifest.is_some_and(|m| m.tcp_port_approved().is_some()) {
         return Err("error[TARGET-002]: inbound TCP capability is unsupported in the Linux AArch64 console subset".into());
     }
+    if is_arm && manifest.is_some_and(|m| m.heap_pages_approved().is_some()) {
+        return Err("error[TARGET-002]: owned heap capability is unsupported in the Linux AArch64 console subset".into());
+    }
     let text = crate::policy::read_source(&source)?;
     let schema_source = xeo_compiler::db::is_schema_source(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
@@ -337,7 +340,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
         if is_arm {
             xeo_compiler::aarch64::validate(&ir).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
-            println!("Checked {} function(s). Experimental Linux AArch64 primitive console target checks passed.", ir.functions.len());
+            println!("Checked {} function(s). Experimental Linux AArch64 immutable-value console target checks passed.", ir.functions.len());
             return Ok(0);
         }
         if cmd == "verify" && ir.proofs.is_empty() {
@@ -499,6 +502,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
             let canonical = match &ir.listener {
+                None if input.manifest.heap_pages_approved().is_some() => input
+                    .manifest
+                    .canonical_policy_with_heap(ir.stdout, ir.heap_pages),
                 Some(l) if !l.site_assets.is_empty() => input
                     .manifest
                     .canonical_policy_with_site(l.port, l.connection_budget.unwrap()),
@@ -900,6 +906,8 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "loopback-http-one-shot"
     } else if listener_port.is_some() {
         "loopback-one-shot"
+    } else if ir.heap_pages.is_some() {
+        "console-owned-heap-v1"
     } else {
         "console-bootstrap"
     };
@@ -917,12 +925,15 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let budget_field = connection_budget
         .map(|n| format!("  \"connection_budget\": {n},\n"))
         .unwrap_or_default();
-    let network_limit = if connection_budget.is_some() {
+    let heap_field=manifest.and_then(|m|m.heap_pages_approved()).map(|approved|{let effective=ir.heap_pages.map(|p|p.to_string()).unwrap_or("null".into());let bytes=ir.heap_pages.map(|p|usize::from(p)*4096).unwrap_or(0);let blocks=ir.heap_pages.map(|p|usize::from(p)*4).unwrap_or(0);format!("  \"manifest_heap_pages_approved\": {approved},\n  \"heap_pages_effective\": {effective},\n  \"heap_mapping_bytes\": {bytes},\n  \"heap_live_block_capacity\": {blocks},\n  \"heap_block_bytes\": 1024,\n  \"heap_payload_max_qwords\": 64,\n  \"heap_mapping_executable\": false,\n  \"heap_invalid_handle_exit\": 97,\n  \"heap_exhausted_exit\": 98,\n")}).unwrap_or_default();
+    let network_limit = if ir.heap_pages.is_some() {
+        "One fixed anonymous-private read-write non-executable heap mapping before seccomp; no post-startup mapping calls, no general network/filesystem capabilities, no GC, no total process memory or wall-clock bound"
+    } else if connection_budget.is_some() {
         "Fixed loopback port, bounded sequential connections, no concurrency or keepalive; no general network/filesystem capabilities or wall-clock scheduling guarantee"
     } else {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
-    let security = if is_arm { arm64::security_report(&sha, mode, &approved_json, &raw_hash_json, &canonical_hash_json, embedded, auth) } else { format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n") };
+    let security = if is_arm { arm64::security_report(&sha, mode, &approved_json, &raw_hash_json, &canonical_hash_json, embedded, auth) } else { format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n") };
     let verification = if is_arm { arm64::verification_report(&sha) } else if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();

@@ -2400,3 +2400,333 @@ fn native_false_precondition_is_fatal_before_body_even_from_other_callers() {
     let bad=run("fn guarded(x:Int8)->Int8 requires x!=-128 ensures result == -x{return -x} fn main(){let z=guarded(Int8(-128))}");
     assert_eq!(bad.status.code(), Some(78));
 }
+
+#[test]
+fn fixed_array_native_copy_return_index_length_and_struct_stride() {
+    let out = run(include_str!("../../examples/fixed_arrays.xeo"));
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"10\n20\n30\n40\n65\n");
+    let out = run(r#"import std.io
+        type Amount=distinct UInt64
+        struct Rate {cents:UInt64 fee:UInt16}
+        fn make()->[UInt64;4]{io.println("base") return [10,20,30,40]}
+        fn index()->UInt64{io.println("index") return 2}
+        fn rows()->[Rate;2]{return [Rate(cents:42,fee:3),Rate(cents:58,fee:7)]}
+        fn select(a:[Rate;2],i:UInt64)->Rate{return a[i]}
+        fn total(a:[UInt64;2])->UInt64{return a[0]+a[1]}
+        fn main(){
+            io.println(make()[index()])
+            io.println(make().len)
+            var a:[UInt64;2]=[8,9]
+            let b=a
+            a=[40,41]
+            io.println(b[1])
+            io.println(a[1])
+            io.println(total([100,200]))
+            let row=select(rows(),1)
+            io.println(row.cents)
+            io.println(row.fee)
+            let records=rows()
+            io.println(records[0].fee)
+            let signed:[Int8;2]=[-128,127]
+            io.println(signed[0])
+            let flags:[Bool;2]=[false,true]
+            io.println(flags[1])
+            let amounts:[Amount;2]=[Amount(5),Amount(18446744073709551615)]
+            io.println(unwrap(amounts[1]))
+        }"#);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"base\nindex\n30\nbase\n4\n9\n41\n300\n58\n7\n3\n-128\ntrue\n18446744073709551615\n"
+    );
+}
+#[test]
+fn fixed_array_native_dynamic_bounds_trap_before_later_effects() {
+    for i in [2u64, 3, 18446744073709551615] {
+        let s=format!("import std.io fn access(a:[UInt64;2],i:UInt64)->UInt64{{return a[i]}} fn main(){{io.println(access([7,8],{i})) io.println(99)}}");
+        let out = run(&s);
+        assert_eq!(out.status.code(), Some(70));
+        assert!(out.stdout.is_empty());
+    }
+    let out=run("import std.io fn access(a:[UInt64;2],i:UInt64)->UInt64{return a[i]} fn main(){io.println(access([7,8],0)) io.println(access([7,8],1))}");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"7\n8\n");
+}
+
+fn heap_assembly(source: &str, pages: u8) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=true\n[memory.heap]\npages={pages}"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_manifest(source, Some(&m))
+        .unwrap()
+        .1
+}
+#[test]
+fn owned_heap_native_scope_move_copy_and_exception_reclaim() {
+    let out = run_asm(&heap_assembly(
+        include_str!("../../examples/owned_heap/main.xeo"),
+        1,
+    ));
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"30\n45\n1000\n");
+    let source = r#"import std.io
+        import std.heap
+        type Fault=distinct UInt64
+        fn fail(n:UInt64) throws Fault {
+            let work=heap.box(n)
+            throw Fault(n)
+        }
+        fn early()->UInt64{
+            let unused=heap.box(UInt64(42))
+            return 42
+        }
+        fn main(){
+            let retained=heap.box(UInt64(123))
+            var n:UInt64=0
+            while n<1000{
+                try{
+                    let first=heap.box(n)
+                    let second=heap.box(n+1)
+                    fail(n)
+                }catch Fault as err{
+                    let a=heap.box(unwrap(err))
+                    let b=heap.box(n)
+                    let c=heap.box(n)
+                }finally{
+                    let clean=heap.box(n)
+                    n+=1
+                }
+            }
+            io.println(n)
+            io.println(heap.unbox(retained))
+            var j:UInt64=0
+            while j<1000 { let a=early() j+=1 }
+            io.println(j)
+            var h=heap.box(UInt64(9))
+            h=heap.box(UInt64(10))
+            io.println(heap.unbox(h))
+            let data:[UInt64;2]=[7,8]
+            let first=heap.unbox(heap.box(data))
+            let later:[UInt64;2]=[19,20]
+            let again=heap.box(later)
+            io.println(first[1])
+            io.println(heap.unbox(again)[1])
+        }"#;
+    let out = run_asm(&heap_assembly(source, 1));
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"1000\n123\n1000\n10\n8\n20\n");
+}
+#[test]
+fn owned_heap_native_exact_capacity_and_budget() {
+    for pages in [1, 2, 16] {
+        let n = usize::from(pages) * 4;
+        let body = (0..n)
+            .map(|i| format!("let h{i}=heap.box(UInt64({i})) "))
+            .collect::<String>();
+        let src = format!(
+            "import std.heap import std.io fn main(){{{body} io.println(heap.unbox(h{}))}}",
+            n - 1
+        );
+        let out = run_asm(&heap_assembly(&src, pages));
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}\n", n - 1)
+        );
+        let src = format!("import std.heap fn main(){{{body} let overflow=heap.box(UInt64(1))}}");
+        assert_eq!(run_asm(&heap_assembly(&src, pages)).status.code(), Some(98));
+    }
+}
+#[test]
+fn owned_heap_native_stale_invalid_generation_and_zeroized_block_probes() {
+    let asm = heap_assembly("import std.heap fn main(){let h=heap.box(UInt64(42))}", 1);
+    let probe = |body: &str| run_asm(&asm.replacen(".Lfn0:\n", &format!(".Lfn0:\n{body}\n"), 1));
+    for handle in [0u64, 1, 128, 133, u64::MAX] {
+        let out = probe(&format!(
+            "  mov rdi, {handle}\n  call .Lheap_release\n  ud2"
+        ));
+        assert_eq!(out.status.code(), Some(97), "handle {handle}");
+    }
+    // Stale generation: allocate/release/reuse deterministic first slot;
+    // the original handle must not be accepted for the new occupant.
+    let stale = r#"  sub rsp,16
+  mov QWORD PTR [rsp],42
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  mov [rsp+8],rax
+  mov rdi,rax
+  call .Lheap_release
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  mov rdi,[rsp+8]
+  call .Lheap_release
+  ud2"#;
+    assert_eq!(probe(stale).status.code(), Some(97));
+    let wrong_size = r#"  sub rsp,16
+  mov QWORD PTR [rsp],42
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  mov rdi,rax
+  mov rsi,rsp
+  mov edx,2
+  call .Lheap_consume
+  ud2"#;
+    assert_eq!(probe(wrong_size).status.code(), Some(97));
+    let null_source = "  xor edi,edi\n  mov esi,1\n  call .Lheap_allocate\n  ud2";
+    assert_eq!(probe(null_source).status.code(), Some(97));
+    let null_destination = r#"  sub rsp,16
+  mov QWORD PTR [rsp],42
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  mov rdi,rax
+  xor esi,esi
+  mov edx,1
+  call .Lheap_consume
+  ud2"#;
+    assert_eq!(probe(null_destination).status.code(), Some(97));
+    let clear = r#"  sub rsp,512
+  cld
+  mov rdi,rsp
+  mov ecx,64
+  mov rax,-1
+  rep stosq
+  mov rdi,rsp
+  mov esi,64
+  call .Lheap_allocate
+  mov rdi,rax
+  call .Lheap_release
+  mov r10,[rip+.Lheap_base]
+  cmp QWORD PTR [r10+8],0
+  jne .Lheap_invalid
+  lea rdi,[r10+16]
+  xor eax,eax
+  mov ecx,64
+  repe scasq
+  jne .Lheap_invalid
+  xor edi,edi
+  jmp .Lexit"#;
+    assert_eq!(probe(clear).status.code(), Some(0));
+    let generation = r#"  mov r10,[rip+.Lheap_base]
+  mov rax,0x1fffffffffffffe
+  mov [r10],rax
+  sub rsp,16
+  mov QWORD PTR [rsp],7
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  mov r9,0xffffffffffffff81
+  cmp rax,r9
+  jne .Lheap_invalid
+  mov rdi,rax
+  call .Lheap_release
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  cmp rax,130
+  jne .Lheap_invalid
+  xor edi,edi
+  jmp .Lexit"#;
+    assert_eq!(probe(generation).status.code(), Some(0));
+    let retired = r#"  mov r10,[rip+.Lheap_base]
+  mov rax,0x1ffffffffffffff
+  mov [r10],rax
+  mov [r10+1024],rax
+  mov [r10+2048],rax
+  mov [r10+3072],rax
+  sub rsp,16
+  mov rdi,rsp
+  mov esi,1
+  call .Lheap_allocate
+  ud2"#;
+    assert_eq!(probe(retired).status.code(), Some(98));
+}
+#[test]
+fn owned_heap_native_postfilter_memory_syscalls_denied() {
+    let asm = heap_assembly("import std.heap fn main(){let h=heap.box(1)}", 1);
+    for nr in [9, 10, 11, 12, 135] {
+        let text=asm.replacen(".Lfn0:\n",&format!(".Lfn0:\n  mov eax,{nr}\n  xor edi,edi\n  xor esi,esi\n  xor edx,edx\n  xor r10d,r10d\n  xor r8d,r8d\n  xor r9d,r9d\n  syscall\n  ud2\n"),1);
+        assert_eq!(run_asm(&text).status.signal(), Some(31), "syscall {nr}");
+    }
+    let bad = asm.replacen(
+        "  mov esi, 4096\n  mov edx, 3",
+        "  xor esi, esi\n  mov edx, 3",
+        1,
+    );
+    assert_eq!(run_asm(&bad).status.code(), Some(125));
+    let absent = heap_assembly("import std.heap fn main(){}", 1);
+    assert!(!absent.contains(".Lheap_base"));
+    assert!(!absent.contains(".Lheap_allocate"));
+}
+#[test]
+fn owned_heap_actual_mapping_rw_nonexec_and_sandbox_active() {
+    use std::io::{BufRead, BufReader};
+    let asm = heap_assembly(
+        "import std.heap import std.io fn main(){let h=heap.box(42) io.println(123) while true{}}",
+        2,
+    );
+    let (_dir, exe) = link_asm(&asm);
+    let mut child = {
+        let _guard = PROCESS_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        Command::new(&exe)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut marker = String::new();
+    let marker_result = BufReader::new(child.stdout.take().unwrap()).read_line(&mut marker);
+    let maps = fs::read_to_string(format!("/proc/{}/maps", child.id()));
+    let status = fs::read_to_string(format!("/proc/{}/status", child.id()));
+    let _ = child.kill();
+    child.wait().unwrap();
+    marker_result.unwrap();
+    let maps = maps.unwrap();
+    let status = status.unwrap();
+    assert_eq!(marker, "123\n");
+    assert!(status.lines().any(|line| line.trim() == "Seccomp:\t2"));
+    let anonymous = maps
+        .lines()
+        .filter_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() != 5 {
+                return None;
+            }
+            let (lo, hi) = fields[0].split_once('-')?;
+            Some((
+                u64::from_str_radix(hi, 16).ok()? - u64::from_str_radix(lo, 16).ok()?,
+                fields[1],
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        anonymous
+            .iter()
+            .filter(|(bytes, perms)| *bytes == 8192 && *perms == "rw-p")
+            .count(),
+        1,
+        "{maps}"
+    );
+    assert!(
+        !anonymous.iter().any(|(_, perms)| perms.contains('x')),
+        "{maps}"
+    );
+}
+
+#[test]
+fn owned_heap_native_full_word_copy_mixed_cleanup_and_capacity_rebind() {
+    let rows = (0..16)
+        .map(|i| format!("Four(a:{i},b:{},c:{},d:{})", i + 1, i + 2, i + 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    let src=format!("import std.heap import std.io struct Four{{a:UInt64 b:UInt64 c:UInt64 d:UInt64}} fn copy(v:[Four;16])->[Four;16]{{let h=heap.box(v) let spare=heap.box(UInt64(7)) let arena=allocate(8) return heap.unbox(h)}} fn main(){{let v:[Four;16]=[{rows}] let result=copy(v) io.println(result[0].a) io.println(result[15].d) var i:UInt64=0 while i<1000{{let a=allocate(i) let h=heap.box(i) let b=allocate(i) let j=heap.box(i) i+=1}} io.println(i)}}");
+    let out = run_asm(&heap_assembly(&src, 1));
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"0\n18\n1000\n");
+    let out=run_asm(&heap_assembly("import std.heap fn main(){var a=heap.box(1) let b=heap.box(2) let c=heap.box(3) let d=heap.box(4) a=heap.box(5)}",1));
+    assert_eq!(out.status.code(), Some(98));
+}

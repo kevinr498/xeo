@@ -1,4 +1,4 @@
-//! Experimental, deliberately closed Linux AArch64 console backend.
+//! Experimental, deliberately closed Linux AArch64 immutable-value console backend.
 //! GNU AArch64 as/ld encode and link real native instructions. The frontend
 //! must produce resolved typed IR; an additional target-specific whitelist
 //! rejects every unsupported type, expression, effect and runtime profile.
@@ -30,28 +30,91 @@ fn unsupported(message: impl Into<String>) -> Diagnostic {
     )
 }
 fn require(ok: bool, why: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(unsupported(why))
-    }
+    if ok { Ok(()) } else { Err(unsupported(why)) }
 }
 fn integer_ok(i: Integer) -> bool {
     matches!(i.bits, 8 | 16 | 32 | 64)
 }
+fn primitive(p: &Primitive) -> bool {
+    match p {
+        Primitive::Integer(i) => integer_ok(*i),
+        Primitive::Bool | Primitive::String => true,
+    }
+}
 fn scalar(t: &Type) -> bool {
+    matches!(t, Type::Primitive(p) if primitive(p))
+}
+fn value(t: &Type) -> bool {
     match t {
-        Type::Primitive(Primitive::Integer(i)) => integer_ok(*i),
-        Type::Primitive(Primitive::Bool | Primitive::String) => true,
+        Type::Primitive(p) | Type::Nominal { repr: p, .. } => primitive(p),
+        Type::Struct { words, .. } | Type::Enum { words, .. } => (1..=8).contains(words),
         _ => false,
     }
 }
 
-/// Target-specific gate. In addition to the frontend's own type checking,
-/// check frame indices, type agreement and definite local availability for
-/// admitted IR. Reject all unsupported constructs in ALL reachable or unused
-/// functions; an uncalled unsupported function is not silently ignored.
+// Every initialized word records its whole-value root and exact type. A
+// reference to an interior word cannot masquerade as a different local.
+type Slots = Vec<Option<(usize, Type)>>;
+fn slot_range(slot: usize, ty: &Type, limit: usize) -> Result<std::ops::Range<usize>> {
+    require(value(ty), "unsupported local representation")?;
+    let end = slot
+        .checked_add(ty.words())
+        .ok_or_else(|| unsupported("frame range overflow"))?;
+    require(end <= limit, "frame range outside activation")?;
+    Ok(slot..end)
+}
+fn set_slot(slots: &mut Slots, slot: usize, ty: &Type, fresh: bool) -> Result<()> {
+    let range = slot_range(slot, ty, slots.len())?;
+    let entry = (slot, ty.clone());
+    require(
+        range
+            .clone()
+            .all(|i| slots[i].is_none() || (!fresh && slots[i].as_ref() == Some(&entry))),
+        "overlapping or mistyped local storage",
+    )?;
+    for i in range {
+        slots[i] = Some(entry.clone());
+    }
+    Ok(())
+}
+fn read_slot(slots: &Slots, slot: usize, ty: &Type) -> Result<()> {
+    let mut range = slot_range(slot, ty, slots.len())?;
+    require(
+        range.all(|i| {
+            slots[i]
+                .as_ref()
+                .is_some_and(|(root, actual)| *root == slot && actual == ty)
+        }),
+        "unavailable or mistyped local",
+    )
+}
+fn merge_slots(dst: &mut Slots, other: &Slots) {
+    for (a, b) in dst.iter_mut().zip(other) {
+        if a != b {
+            *a = None;
+        }
+    }
+}
+fn aggregate_range(
+    offset: usize,
+    ty: &Type,
+    words: usize,
+    minimum: usize,
+) -> Result<std::ops::Range<usize>> {
+    require(value(ty) && offset >= minimum, "invalid aggregate subvalue")?;
+    slot_range(offset, ty, words)
+}
+
+/// The trusted frontend establishes declaration-specific layout/type identity.
+/// This target also checks every emitted memory range, exact local/call type,
+/// tag range, nonoverlapping fields and complete struct construction, scratch
+/// plan, and definite local availability before native lowering. Uncalled
+/// functions are not exempt. No unsupported type or effect is admitted.
 pub fn validate(p: &ir::Program) -> Result<()> {
+    require(
+        p.heap_pages.is_none(),
+        "owned heap allocation is unsupported",
+    )?;
     require(
         p.listener.is_none(),
         "network and web profiles are unsupported",
@@ -78,72 +141,175 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             "native precondition gates are unsupported",
         )?;
         require(
-            f.arena_slots.is_empty() && f.scratch == 0,
-            "arena and aggregate scratch are unsupported",
+            f.arena_slots.is_empty() && f.heap_slots.is_empty(),
+            "arena and heap storage are unsupported",
         )?;
         require(
-            f.args.len() <= ABI_ARGS && f.args.iter().all(scalar),
-            "only up to six primitive arguments are supported",
+            f.args.len() <= ABI_ARGS && f.args.iter().all(value),
+            "only up to six supported value arguments are admitted",
         )?;
         require(
-            f.result == Type::Unit || scalar(&f.result),
-            "only primitive and Unit results are supported",
+            f.result == Type::Unit || value(&f.result),
+            "unsupported result representation",
         )?;
+        // Retain existing frontend aggregate-result arity restriction.
         require(
-            f.locals >= f.args.len() && f.locals <= MAX_SLOTS,
-            "invalid scalar frame size",
+            !f.result.aggregate() || f.args.len() < ABI_ARGS,
+            "aggregate result has too many arguments",
+        )?;
+        let arg_words = f.args.iter().map(Type::words).sum::<usize>();
+        require(
+            f.locals >= arg_words
+                && f.locals
+                    .checked_add(f.scratch)
+                    .and_then(|n| n.checked_add(usize::from(f.result.aggregate())))
+                    .is_some_and(|n| n <= MAX_SLOTS),
+            "invalid or excessive activation frame size",
         )?;
     }
     for f in &p.functions {
         let mut slots = vec![None; f.locals];
-        for (slot, t) in slots.iter_mut().zip(&f.args) {
-            *slot = Some(t.clone());
+        let mut next = 0;
+        for ty in &f.args {
+            set_slot(&mut slots, next, ty, true)?;
+            next += ty.words();
         }
         validate_stmts(p, f, &mut slots, &f.body)?;
+        require(
+            ir::scratch_words(&f.body) == f.scratch,
+            "invalid aggregate scratch plan",
+        )?;
     }
     Ok(())
 }
 
-fn validate_expr(p: &ir::Program, slots: &[Option<Type>], e: &Expr) -> Result<()> {
+fn validate_fields(
+    p: &ir::Program,
+    slots: &Slots,
+    ty: &Type,
+    tag: Option<usize>,
+    fields: &[(usize, Expr)],
+) -> Result<()> {
     require(
-        scalar(&e.ty) || e.ty == Type::Unit,
+        match (tag, ty) {
+            (None, Type::Struct { .. }) => true,
+            (Some(t), Type::Enum { .. }) => t < 64,
+            _ => false,
+        },
+        "invalid aggregate construction or enum tag",
+    )?;
+    let mut filled = vec![false; ty.words()];
+    let minimum = usize::from(tag.is_some());
+    if minimum != 0 {
+        filled[0] = true;
+    }
+    for (offset, field) in fields {
+        validate_expr(p, slots, field)?;
+        let range = aggregate_range(*offset, &field.ty, ty.words(), minimum)?;
+        require(
+            range.clone().all(|i| !filled[i]),
+            "overlapping aggregate fields",
+        )?;
+        for i in range {
+            filled[i] = true;
+        }
+    }
+    // Enum padding is initialized to zero at construction; a struct is fully
+    // covered by explicit fields, with no unread initialized-by-assumption gap.
+    require(
+        tag.is_some() || filled.iter().all(|v| *v),
+        "incomplete struct construction",
+    )
+}
+
+fn validate_expr(p: &ir::Program, slots: &Slots, e: &Expr) -> Result<()> {
+    require(
+        value(&e.ty) || e.ty == Type::Unit,
         "unsupported expression representation",
     )?;
     match &e.kind {
         E::Int(n) => {
-            let i = e.ty.integer().ok_or_else(|| unsupported("non-integer literal"))?;
-            require(i.contains(if i.signed { *n as i64 as i128 } else { *n as i128 }), "noncanonical integer literal")
+            let i =
+                e.ty.integer()
+                    .ok_or_else(|| unsupported("non-integer literal"))?;
+            require(
+                i.contains(if i.signed {
+                    *n as i64 as i128
+                } else {
+                    *n as i128
+                }),
+                "noncanonical integer literal",
+            )
         }
         E::Bool(_) => require(e.ty == Type::BOOL, "invalid Bool literal"),
         E::String(_) => require(e.ty == Type::STRING, "invalid String literal"),
-        E::Local(slot) => require(
-            scalar(&e.ty) && slots.get(*slot).and_then(Option::as_ref) == Some(&e.ty),
-            "unavailable or mistyped scalar local",
-        ),
+        E::Local(slot) => read_slot(slots, *slot, &e.ty),
         E::Call(id, args) => {
-            let f = p.functions.get(*id).ok_or_else(|| unsupported("invalid function ID"))?;
-            require(args.len() == f.args.len() && e.ty == f.result, "invalid call ABI")?;
+            let f = p
+                .functions
+                .get(*id)
+                .ok_or_else(|| unsupported("invalid function ID"))?;
+            require(
+                args.len() == f.args.len() && e.ty == f.result,
+                "invalid call ABI",
+            )?;
             for (arg, ty) in args.iter().zip(&f.args) {
                 validate_expr(p, slots, arg)?;
                 require(&arg.ty == ty, "invalid argument type")?;
             }
             Ok(())
         }
+        E::Construct(fields) => validate_fields(p, slots, &e.ty, None, fields),
+        E::EnumConstruct { tag, fields } => validate_fields(p, slots, &e.ty, Some(*tag), fields),
+        E::Field(base, offset) => {
+            validate_expr(p, slots, base)?;
+            require(
+                matches!(base.ty, Type::Struct { .. }),
+                "field base must be a struct",
+            )?;
+            aggregate_range(*offset, &e.ty, base.ty.words(), 0)?;
+            Ok(())
+        }
+        E::NominalWrap(v) | E::NominalUnwrap(v) => {
+            validate_expr(p, slots, v)?;
+            let (nominal, repr) = if matches!(&e.kind, E::NominalWrap(_)) {
+                (&e.ty, &v.ty)
+            } else {
+                (&v.ty, &e.ty)
+            };
+            require(
+                matches!(nominal, Type::Nominal { repr: p, .. } if *repr == Type::Primitive(*p)),
+                "invalid nominal representation conversion",
+            )
+        }
         E::Print(arg) => {
             validate_expr(p, slots, arg)?;
-            require(p.stdout && scalar(&arg.ty) && e.ty == Type::Unit, "stdout not authorized or invalid print")
+            require(
+                p.stdout && scalar(&arg.ty) && e.ty == Type::Unit,
+                "stdout not authorized or invalid print",
+            )
         }
         E::Convert { from, to, value } => {
             validate_expr(p, slots, value)?;
-            require(integer_ok(*from) && integer_ok(*to)
-                && value.ty.integer() == Some(*from) && e.ty.integer() == Some(*to),
-                "invalid checked integer conversion")
+            require(
+                integer_ok(*from)
+                    && integer_ok(*to)
+                    && value.ty.integer() == Some(*from)
+                    && e.ty.integer() == Some(*to),
+                "invalid checked integer conversion",
+            )
         }
         E::Unary(op, arg) => {
             validate_expr(p, slots, arg)?;
             match op {
-                Unary::Neg => require(arg.ty.integer().is_some_and(|i| i.signed) && e.ty == arg.ty, "invalid signed negation"),
-                Unary::Not => require(arg.ty == Type::BOOL && e.ty == Type::BOOL, "invalid Bool negation"),
+                Unary::Neg => require(
+                    arg.ty.integer().is_some_and(|i| i.signed) && e.ty == arg.ty,
+                    "invalid signed negation",
+                ),
+                Unary::Not => require(
+                    arg.ty == Type::BOOL && e.ty == Type::BOOL,
+                    "invalid Bool negation",
+                ),
             }
         }
         E::Binary(op, a, b) => {
@@ -151,41 +317,40 @@ fn validate_expr(p: &ir::Program, slots: &[Option<Type>], e: &Expr) -> Result<()
             validate_expr(p, slots, b)?;
             require(a.ty == b.ty, "invalid binary operand types")?;
             match op {
-                Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem =>
-                    require(a.ty.integer().is_some() && e.ty == a.ty, "invalid integer arithmetic"),
-                Bin::Eq | Bin::Ne =>
-                    require((a.ty.integer().is_some() || a.ty == Type::BOOL) && e.ty == Type::BOOL, "invalid scalar equality"),
-                Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge =>
-                    require(a.ty.integer().is_some() && e.ty == Type::BOOL, "invalid integer comparison"),
-                Bin::And | Bin::Or =>
-                    require(a.ty == Type::BOOL && e.ty == Type::BOOL, "invalid short-circuit Bool operation"),
+                Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem => require(
+                    a.ty.integer().is_some() && e.ty == a.ty,
+                    "invalid integer arithmetic",
+                ),
+                Bin::Eq | Bin::Ne => {
+                    require(a.ty.comparable() && e.ty == Type::BOOL, "invalid equality")
+                }
+                Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge => require(
+                    a.ty.integer().is_some() && e.ty == Type::BOOL,
+                    "invalid integer comparison",
+                ),
+                Bin::And | Bin::Or => require(
+                    a.ty == Type::BOOL && e.ty == Type::BOOL,
+                    "invalid short-circuit Bool operation",
+                ),
             }
         }
-        // Explicit closed admission rather than depending on the x86 backend.
-        // Newly introduced typed IR kinds remain rejected until implemented.
-        _ => Err(unsupported("unsupported expression (aggregate, nominal, ownership, reference, arena or other expression)")),
+        _ => Err(unsupported(
+            "unsupported expression (array, ownership, reference, arena, heap or other expression)",
+        )),
     }
 }
 
 fn validate_stmts(
     p: &ir::Program,
     f: &ir::Function,
-    slots: &mut [Option<Type>],
+    slots: &mut Slots,
     body: &[ir::Stmt],
 ) -> Result<()> {
     for stmt in body {
         match stmt {
             S::Store(slot, e) => {
                 validate_expr(p, slots, e)?;
-                require(scalar(&e.ty), "only scalar locals are supported")?;
-                let dst = slots
-                    .get_mut(*slot)
-                    .ok_or_else(|| unsupported("invalid frame slot"))?;
-                require(
-                    dst.as_ref().map_or(true, |t| t == &e.ty),
-                    "scalar local storage type changed",
-                )?;
-                *dst = Some(e.ty.clone());
+                set_slot(slots, *slot, &e.ty, false)?;
             }
             S::Expr(e) => validate_expr(p, slots, e)?,
             S::Return(e) => {
@@ -193,33 +358,67 @@ fn validate_stmts(
                     validate_expr(p, slots, e)?;
                     require(e.ty == f.result, "invalid return type")?;
                 } else {
-                    require(f.result == Type::Unit, "missing scalar return value")?;
+                    require(f.result == Type::Unit, "missing return value")?;
                 }
             }
             S::If(c, yes, no) => {
                 validate_expr(p, slots, c)?;
                 require(c.ty == Type::BOOL, "non-Bool condition")?;
-                let mut a = slots.to_vec();
-                let mut b = slots.to_vec();
+                let mut a = slots.clone();
+                let mut b = slots.clone();
                 validate_stmts(p, f, &mut a, yes)?;
                 validate_stmts(p, f, &mut b, no)?;
-                for ((slot, a), b) in slots.iter_mut().zip(a).zip(b) {
-                    // Only values initialized with the same type on both paths
-                    // remain available afterwards. The frontend's unique slot
-                    // allocation and lexical checks are still authoritative.
-                    *slot = if a == b { a } else { None };
-                }
+                merge_slots(&mut a, &b);
+                *slots = a;
             }
             S::While(c, block) => {
                 validate_expr(p, slots, c)?;
                 require(c.ty == Type::BOOL, "non-Bool loop condition")?;
-                let mut loop_slots = slots.to_vec();
+                let mut loop_slots = slots.clone();
                 validate_stmts(p, f, &mut loop_slots, block)?;
+            }
+            S::Match(e, arms) => {
+                validate_expr(p, slots, e)?;
+                require(
+                    matches!(e.ty, Type::Enum { .. }) && (1..=64).contains(&arms.len()),
+                    "invalid enum match",
+                )?;
+                let mut seen = vec![false; arms.len()];
+                let mut merged: Option<Slots> = None;
+                for arm in arms {
+                    require(
+                        arm.tag < seen.len() && !seen[arm.tag],
+                        "duplicate or missing enum match tag",
+                    )?;
+                    seen[arm.tag] = true;
+                    let mut local = slots.clone();
+                    let mut payload = vec![false; e.ty.words()];
+                    for bind in &arm.binds {
+                        let range = aggregate_range(bind.offset, &bind.ty, e.ty.words(), 1)?;
+                        require(
+                            range.clone().all(|i| !payload[i]),
+                            "overlapping enum payload bindings",
+                        )?;
+                        for i in range {
+                            payload[i] = true;
+                        }
+                        set_slot(&mut local, bind.slot, &bind.ty, true)?;
+                    }
+                    validate_stmts(p, f, &mut local, &arm.body)?;
+                    if let Some(merged) = &mut merged {
+                        merge_slots(merged, &local);
+                    } else {
+                        merged = Some(local);
+                    }
+                }
+                // Payload bindings belong only to their arms; preserve only
+                // preexisting outer locals across the match.
+                merge_slots(slots, &merged.expect("validated nonempty match"));
             }
             _ => {
                 return Err(unsupported(
-                    "unsupported statement (effects, aggregate match, ownership or references)",
-                ))
+                    "unsupported statement (effects, ownership or references)",
+                ));
             }
         }
     }
@@ -280,6 +479,9 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         labels: 0,
         end: String::new(),
         depth: 0,
+        hidden_return: None,
+        scratch_next: 0,
+        scratch_end: 0,
     };
     writeln!(g.out, "  bl .Lfn{}\n  mov x0, #0\n  b .Lexit", p.main).unwrap();
     g.out.push_str(FAILURES);
@@ -369,6 +571,9 @@ struct Generator {
     labels: usize,
     end: String,
     depth: usize,
+    hidden_return: Option<usize>,
+    scratch_next: usize,
+    scratch_end: usize,
 }
 impl Generator {
     fn emit(&mut self, s: impl AsRef<str>) {
@@ -397,9 +602,40 @@ impl Generator {
         self.emit(format!("add {reg}, {reg}, :lo12:{label}"));
     }
     fn slot_address(&mut self, slot: usize) {
-        // x9 is a caller-clobbered scratch (never a live argument/return).
-        self.imm("x9", (8 * (slot + 1)) as u64);
-        self.emit("sub x9, x29, x9");
+        self.frame_address("x9", slot, 1, 0);
+    }
+    // The logical frame grows downward, but each whole aggregate is stored
+    // contiguously from its lowest address, field offsets increasing upward.
+    fn frame_address(&mut self, reg: &str, slot: usize, words: usize, offset: usize) {
+        assert!(offset < words);
+        self.imm(reg, (8 * (slot + words - offset)) as u64);
+        self.emit(format!("sub {reg}, x29, {reg}"));
+    }
+    fn copy_to_frame(&mut self, src: &str, slot: usize, words: usize, offset: usize, count: usize) {
+        assert!(offset + count <= words);
+        assert!(!matches!(src, "x9" | "x10"));
+        for i in 0..count {
+            self.emit(format!("ldr x10, [{src}, #{}]", i * 8));
+            self.frame_address("x9", slot, words, offset + i);
+            self.emit("str x10, [x9]");
+        }
+    }
+    fn store_value(&mut self, ty: &Type, slot: usize, words: usize, offset: usize) {
+        if ty.aggregate() {
+            self.copy_to_frame("x0", slot, words, offset, ty.words());
+        } else {
+            self.frame_address("x9", slot, words, offset);
+            self.emit("str x0, [x9]");
+        }
+    }
+    fn scratch(&mut self, words: usize) -> usize {
+        let slot = self.scratch_next;
+        self.scratch_next += words;
+        assert!(
+            self.scratch_next <= self.scratch_end,
+            "checked scratch plan underestimated"
+        );
+        slot
     }
     fn push(&mut self) {
         // 16-byte stack cells preserve AAPCS64 alignment at every call.
@@ -416,14 +652,29 @@ impl Generator {
         self.mark(&format!(".Lfn{id}"));
         self.emit("stp x29, x30, [sp, #-16]!");
         self.emit("mov x29, sp");
-        let frame = (8 * f.locals + 15) & !15;
+        self.hidden_return = f.result.aggregate().then_some(f.locals);
+        self.scratch_next = f.locals + usize::from(self.hidden_return.is_some());
+        self.scratch_end = self.scratch_next + f.scratch;
+        let frame = (8 * self.scratch_end + 15) & !15;
         if frame != 0 {
             self.imm("x9", frame as u64);
             self.emit("sub sp, sp, x9");
         }
-        for slot in 0..f.args.len() {
+        if let Some(slot) = self.hidden_return {
+            // Private Xeo ABI uses x8 as the caller-owned result address.
+            // Preserve before nested calls or stdout syscalls clobber x8.
             self.slot_address(slot);
-            self.emit(format!("str x{slot}, [x9]"));
+            self.emit("str x8, [x9]");
+        }
+        let mut slot = 0;
+        for (i, ty) in f.args.iter().enumerate() {
+            if ty.aggregate() {
+                self.copy_to_frame(&format!("x{i}"), slot, ty.words(), 0, ty.words());
+            } else {
+                self.slot_address(slot);
+                self.emit(format!("str x{i}, [x9]"));
+            }
+            slot += ty.words();
         }
         self.stmts(&f.body);
         if f.result == Type::Unit {
@@ -437,19 +688,33 @@ impl Generator {
         self.emit("ldp x29, x30, [sp], #16");
         self.emit("ret");
         assert_eq!(self.depth, 0, "unbalanced internal expression stack");
+        assert_eq!(
+            self.scratch_next, self.scratch_end,
+            "checked scratch plan must match lowering"
+        );
     }
     fn stmts(&mut self, body: &[ir::Stmt]) {
         for stmt in body {
             match stmt {
                 S::Store(slot, e) => {
                     self.expr(e);
-                    self.slot_address(*slot);
-                    self.emit("str x0, [x9]");
+                    self.store_value(&e.ty, *slot, e.ty.words(), 0);
                 }
                 S::Expr(e) => self.expr(e),
                 S::Return(e) => {
                     if let Some(e) = e {
                         self.expr(e);
+                        if e.ty.aggregate() {
+                            self.slot_address(
+                                self.hidden_return.expect("validated aggregate result"),
+                            );
+                            self.emit("ldr x11, [x9]");
+                            for i in 0..e.ty.words() {
+                                self.emit(format!("ldr x10, [x0, #{}]", i * 8));
+                                self.emit(format!("str x10, [x11, #{}]", i * 8));
+                            }
+                            self.emit("mov x0, xzr");
+                        }
                     } else {
                         self.emit("mov x0, xzr");
                     }
@@ -474,6 +739,43 @@ impl Generator {
                     self.emit(format!("cbz x0, {end}"));
                     self.stmts(body);
                     self.emit(format!("b {start}"));
+                    self.mark(&end);
+                }
+                S::Match(e, arms) => {
+                    self.expr(e);
+                    self.emit("ldr x10, [x0]");
+                    let end = self.label();
+                    let labels: Vec<_> = arms.iter().map(|_| self.label()).collect();
+                    for (arm, label) in arms.iter().zip(&labels) {
+                        self.emit(format!("cmp x10, #{}", arm.tag));
+                        self.emit(format!("b.eq {label}"));
+                    }
+                    // Impossible under checked source; do not access payload
+                    // if no tag matches.
+                    self.emit("brk #0");
+                    for (arm, label) in arms.iter().zip(&labels) {
+                        self.mark(label);
+                        // Source x0 is preserved until all payloads have been
+                        // snapshotted. No arm can mutate its source first.
+                        for bind in &arm.binds {
+                            if bind.ty.aggregate() {
+                                self.emit(format!("add x11, x0, #{}", bind.offset * 8));
+                                self.copy_to_frame(
+                                    "x11",
+                                    bind.slot,
+                                    bind.ty.words(),
+                                    0,
+                                    bind.ty.words(),
+                                );
+                            } else {
+                                self.emit(format!("ldr x10, [x0, #{}]", bind.offset * 8));
+                                self.slot_address(bind.slot);
+                                self.emit("str x10, [x9]");
+                            }
+                        }
+                        self.stmts(&arm.body);
+                        self.emit(format!("b {end}"));
+                    }
                     self.mark(&end);
                 }
                 _ => unreachable!("closed ARM64 target whitelist validated statements"),
@@ -532,19 +834,68 @@ impl Generator {
                 self.address("x0", &format!(".Lstr{i}"));
             }
             E::Local(slot) => {
-                self.slot_address(*slot);
-                self.emit("ldr x0, [x9]");
+                if e.ty.aggregate() {
+                    self.frame_address("x0", *slot, e.ty.words(), 0);
+                } else {
+                    self.slot_address(*slot);
+                    self.emit("ldr x0, [x9]");
+                }
+            }
+            E::Construct(fields) | E::EnumConstruct { fields, .. } => {
+                let words = e.ty.words();
+                let slot = self.scratch(words);
+                if let E::EnumConstruct { tag, .. } = &e.kind {
+                    // Inactive payload slots are always initialized and
+                    // cannot be projected before the corresponding tag check.
+                    for i in 0..words {
+                        self.frame_address("x9", slot, words, i);
+                        self.emit("str xzr, [x9]");
+                    }
+                    self.imm("x0", *tag as u64);
+                    self.frame_address("x9", slot, words, 0);
+                    self.emit("str x0, [x9]");
+                }
+                for (offset, v) in fields {
+                    self.expr(v);
+                    self.store_value(&v.ty, slot, words, *offset);
+                }
+                self.frame_address("x0", slot, words, 0);
+            }
+            E::Field(base, offset) => {
+                self.expr(base);
+                if e.ty.aggregate() {
+                    self.emit(format!("add x0, x0, #{}", offset * 8));
+                } else {
+                    self.emit(format!("ldr x0, [x0, #{}]", offset * 8));
+                }
             }
             E::Call(id, args) => {
+                let result = if e.ty.aggregate() {
+                    Some(self.scratch(e.ty.words()))
+                } else {
+                    None
+                };
                 for a in args {
                     self.expr(a);
+                    if a.ty.aggregate() {
+                        let slot = self.scratch(a.ty.words());
+                        self.copy_to_frame("x0", slot, a.ty.words(), 0, a.ty.words());
+                        self.frame_address("x0", slot, a.ty.words(), 0);
+                    }
                     self.push();
                 }
                 for n in (0..args.len()).rev() {
                     self.pop(&format!("x{n}"));
                 }
+                if let Some(slot) = result {
+                    self.frame_address("x8", slot, e.ty.words(), 0);
+                }
                 self.emit(format!("bl .Lfn{id}"));
+                if let Some(slot) = result {
+                    self.frame_address("x0", slot, e.ty.words(), 0);
+                }
             }
+            E::NominalWrap(v) | E::NominalUnwrap(v) => self.expr(v),
             E::Print(arg) => {
                 self.expr(arg);
                 let routine = match &arg.ty {
@@ -795,6 +1146,107 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_aggregate_ir_rejected_before_assembly() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let source = "struct Pair{a:Int b:Int} fn main(){let p=Pair(a:1,b:2) let n=p.b}";
+        let p = crate::check(source).unwrap();
+        assert!(generate(&p).is_ok());
+        let f = p.main;
+        for mutation in 0..7 {
+            let mut bad = p.clone();
+            match mutation {
+                0 => bad.functions[f].scratch -= 1,
+                1 => bad.functions[f].scratch += 1,
+                2 => bad.functions[f].locals = 1,
+                3 | 4 => {
+                    let S::Store(_, e) = &mut bad.functions[f].body[0] else {
+                        panic!()
+                    };
+                    let E::Construct(fields) = &mut e.kind else {
+                        panic!()
+                    };
+                    if mutation == 3 {
+                        fields[1].0 = fields[0].0;
+                    } else {
+                        fields.pop();
+                    }
+                }
+                5 => {
+                    let S::Store(_, e) = &mut bad.functions[f].body[1] else {
+                        panic!()
+                    };
+                    let E::Field(_, offset) = &mut e.kind else {
+                        panic!()
+                    };
+                    *offset = usize::MAX;
+                }
+                6 => {
+                    let S::Store(_, e) = &mut bad.functions[f].body[1] else {
+                        panic!()
+                    };
+                    let E::Field(base, _) = &mut e.kind else {
+                        panic!()
+                    };
+                    base.kind = E::Local(1); // interior word, not a root
+                }
+                _ => unreachable!(),
+            }
+            rejected(&bad);
+        }
+
+        let p =
+            crate::check("enum E{A B(n:Int)} fn main(){match E.B(n:1){A=>{} B(n)=>{}}}").unwrap();
+        assert!(generate(&p).is_ok());
+        let f = p.main;
+        for mutation in 0..5 {
+            let mut bad = p.clone();
+            let S::Match(e, arms) = &mut bad.functions[f].body[0] else {
+                panic!()
+            };
+            match mutation {
+                0 => {
+                    let E::EnumConstruct { tag, .. } = &mut e.kind else {
+                        panic!()
+                    };
+                    *tag = 64;
+                }
+                1 => {
+                    arms[1].tag = arms[0].tag;
+                }
+                2 => {
+                    arms[1].binds[0].offset = 0;
+                }
+                3 => {
+                    arms[1].binds[0].slot = usize::MAX;
+                }
+                4 => {
+                    arms[1].binds[0].offset = usize::MAX;
+                }
+                _ => unreachable!(),
+            }
+            rejected(&bad);
+        }
+        let mut p = crate::check("type A=distinct UInt64 type B=distinct UInt64 fn id(a:A)->A{return a} fn main(){let a=id(A(1))}").unwrap();
+        let S::Store(_, e) = &mut p.functions[p.main].body[0] else {
+            panic!()
+        };
+        let E::Call(_, args) = &mut e.kind else {
+            panic!()
+        };
+        args[0].ty = Type::Nominal {
+            name: "B".into(),
+            repr: Primitive::Integer(Integer {
+                signed: false,
+                bits: 64,
+            }),
+        };
+        rejected(&p);
+    }
 
     // Independent interpreter for exactly the classic BPF instruction subset
     // we emit. This checks branch arithmetic, not actual kernel behavior.
