@@ -240,6 +240,8 @@ def run_outer(a):
                "--mount-proc", "--propagation", "private", "--", PYTHON, str(HERE),
                "--inside", str(plan_dir), str(tools), tokens["net"], tokens["mnt"], tokens["pid"],
                json.dumps(global_before, sort_keys=True)]
+        if a.rules_verifier is not None:
+            cmd += ["--rules-verifier", str(a.rules_verifier.resolve(strict=True))]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
         base["phase"]="isolated-receipt"
         (evidence / "isolated-stdout.json").write_text(result.stdout)
@@ -605,6 +607,38 @@ def isolated(a):
             require(list_rules(g,tools)==actual,"duplicate transaction changed existing tables")
             base["actual_ruleset"]=actual
             base["checks"]["exact_new_tables_and_duplicate_denial"]=True
+            if a.rules_verifier is not None:
+                base["phase"]="independent-native-readback-verifier"
+                from gateway_preflight_fixture import private_tools
+                with tempfile.TemporaryDirectory(prefix="xeo-gateway-ci-root-") as vd:
+                    provenance=private_tools(Path(vd),tools,host_mnt)
+                    try:
+                        outer_fd=os.open("/proc/self/ns/net",os.O_RDONLY|os.O_CLOEXEC)
+                        try:
+                            args=[str(a.rules_verifier),"verify-rules","--policy",str(POLICY),
+                                  "--plan",str(plan_dir),"--approve-sha256",POLICY_SHA,
+                                  "--namespace-fd",str(g.fd),"--outer-netns-fd",str(outer_fd)]
+                            proc=subprocess.run(g.command(args),pass_fds=(g.fd,outer_fd),
+                                                capture_output=True,text=True,timeout=20)
+                            base["native_rule_verification_exit"]=proc.returncode
+                            require(proc.returncode==0,"native ruleset verifier rejected: "+safe_diagnostic(proc.stderr))
+                            receipt=json.loads(proc.stdout)
+                            require(receipt["status"]=="rules-match" and receipt["rules_checked_twice"] is True
+                                    and receipt["approved_policy_sha256"]==POLICY_SHA
+                                    and receipt["plan_sha256"]==plan["plan_sha256"]
+                                    and receipt["deployment_ready"] is False and receipt["forwarding_changed"] is False,
+                                    "native rule verifier receipt mismatch")
+                            base["native_rule_verification"]=receipt
+                            base["native_rule_verification_tools"]=provenance
+                        finally:
+                            os.close(outer_fd)
+                    finally:
+                        if provenance["kind"]=="private-extracted-wrapper":
+                            require(ns_token("mnt")!=host_mnt,"wrong mount namespace before private unmount")
+                            plain(["/usr/bin/umount","/usr/sbin"])
+                require(list_rules(g,tools)==actual and forwarding_state(g)==["0","0"],
+                        "native read-only rule verifier changed initial state")
+                base["checks"]["native_independent_exact_ruleset_readback"]=True
             base["phase"]="isolated-link-and-route-setup"
             setup_links(outer,g,l,w)
             require(forwarding_state(g)==["0","0"],"forwarding changed before test gate")
@@ -774,6 +808,7 @@ def serve_or_client(mode,args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler",type=Path)
+    p.add_argument("--rules-verifier",type=Path)
     p.add_argument("--tools",type=Path)
     p.add_argument("--evidence",type=Path)
     p.add_argument("--inside",nargs=6)

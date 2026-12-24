@@ -76,7 +76,7 @@ def run_outer(a):
         f=r.get("fixture",{})
         public={"status":r["status"],"phase":f.get("phase"),
             "fixture_error":old.safe_diagnostic(f.get("error",r.get("error",""))),
-            "provision_result":f.get("provision_result"),"host_unchanged":r["host_unchanged"],
+            "provision_result":f.get("provision_result"),"apply_result":f.get("apply_result"),"host_unchanged":r["host_unchanged"],
             "deployment_ready":False,"conntrack_limit_enforced":False}
         if r["status"]!="passed" and isinstance(f.get("before"),dict):
             # These are only the explicitly constructed isolated synthetic
@@ -198,6 +198,46 @@ def isolated(args):
                         "preflight result did not reach exact resource gate")
                 for k in ("deployment_ready","conntrack_limit_enforced","kernel_applied","forwarding_enabled","host_network_modified"):
                     require(receipt[k] is False,"preflight claimed deployment")
+                r["phase"]="actual-inactive-apply-excessive-ceiling-denial"
+                # No same-kernel positive apply or global-limit adjustment.
+                # Require actual high global max; if the hosted configuration
+                # changes, refuse rather than run an unintended apply.
+                require(expect_refused,"host test requires naturally excessive global conntrack max")
+                lease_path=root/"apply-lease"
+                lease_fd=os.open(lease_path,os.O_CREAT|os.O_EXCL|os.O_RDWR|os.O_CLOEXEC,0o600)
+                try:
+                    nm=os.fstat(g.fd)
+                    correct=f"xeo-gateway-lease-v1\nnamespace {nm.st_dev}:{nm.st_ino}\n".encode("ascii")
+                    wrong=correct[:-2]+(b"0" if correct[-2:-1]!=b"0" else b"1")+b"\n"
+                    os.write(lease_fd,wrong)
+                    apply_args=argv.copy();apply_args[1]="apply-inactive"
+                    apply_args+=["--lease-fd",str(lease_fd)]
+                    def attempt(args):
+                        return subprocess.run(g.command(args),pass_fds=(g.fd,outer_fd,lease_fd),
+                                              capture_output=True,text=True,timeout=90)
+                    invalid=attempt(apply_args)
+                    require(invalid.returncode!=0 and "lease namespace marker differs" in invalid.stderr
+                            and not invalid.stdout,"malformed actual lease was not rejected")
+                    os.pwrite(lease_fd,correct,0)
+                    wrong_hash=apply_args.copy()
+                    wrong_hash[wrong_hash.index("--approve-sha256")+1]="0"*64
+                    invalid=attempt(wrong_hash)
+                    require(invalid.returncode!=0 and "canonical approval hash mismatch" in invalid.stderr
+                            and not invalid.stdout,"unapproved actual policy was not rejected")
+                    result=attempt(apply_args)
+                    r["apply_stdout"]=result.stdout;r["apply_stderr"]=result.stderr;r["apply_exit"]=result.returncode
+                    denied=json.loads(result.stdout);r["apply_result"]=denied
+                    require(result.returncode==1 and denied["status"]=="refused-global-ceiling"
+                            and denied["observed_global_conntrack_max"]==max_value
+                            and denied["requested_conntrack_max"]==4096
+                            and denied["approved_policy_sha256"]==old.POLICY_SHA
+                            and denied["plan_sha256"]==receipt["plan_sha256"],
+                            "actual inactive apply did not reach exact excessive ceiling gate")
+                    for k in ("kernel_applied","apply_attempted","forwarding_enabled","deployment_ready",
+                              "conntrack_limit_enforced","replacement_attempted","activation_attempted"):
+                        require(denied[k] is False,"negative inactive apply claimed mutation or deployment")
+                finally:
+                    os.close(lease_fd)
                 r["phase"]="unchanged-readback"
                 after=snapshot(g);r["after"]=after
                 require(before==after and old.forwarding_state()==outer_forward,"read-only provisioner changed fixture state")
@@ -211,6 +251,7 @@ def isolated(args):
         r["error"]=str(exc)
         # Include sanitized synthetic stderr if failure was before receipt.
         if "provision_stderr" in r:r["error"]+=": "+old.safe_diagnostic(r["provision_stderr"])
+        if "apply_stderr" in r:r["error"]+=": "+old.safe_diagnostic(r["apply_stderr"])
     finally:
         if g is not None:g.close()
         if outer_fd is not None:os.close(outer_fd)

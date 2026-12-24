@@ -1,5 +1,7 @@
-//! Separate read-only preflight. No application capability, setns, netlink
-//! writes, nft application, sysctl writes or forwarding enable operation.
+//! Separate administrator preflight and explicitly approved inactive apply.
+//! No setns, route mutation, forwarding enable, deletion or replacement.
+mod gateway_inactive_apply;
+mod gateway_nft_ast;
 mod gateway_preflight_json;
 mod gateway_report;
 use gateway_preflight_json::{parse, Json};
@@ -104,6 +106,9 @@ fn stable_file(mut f: File, max: usize) -> R<Vec<u8>> {
     Ok(v)
 }
 fn tool(path: &str, args: &[&str], input: Option<&[u8]>) -> R<Vec<u8>> {
+    tool_bounded(path, args, input, MAX_OUTPUT)
+}
+fn tool_bounded(path: &str, args: &[&str], input: Option<&[u8]>, limit: usize) -> R<Vec<u8>> {
     // Trusted standard tools in administrator-owned rootfs; no caller PATH,
     // LD_PRELOAD, locale, shell, custom executable or unrestricted arguments.
     let mut cmd = Command::new("/usr/bin/timeout");
@@ -128,7 +133,6 @@ fn tool(path: &str, args: &[&str], input: Option<&[u8]>) -> R<Vec<u8>> {
             .and_then(|mut s| s.write_all(data).ok())
             .is_some();
         if !ok {
-            let _ = child.kill();
             let _ = child.wait();
             return Err("tool input failed");
         }
@@ -138,9 +142,9 @@ fn tool(path: &str, args: &[&str], input: Option<&[u8]>) -> R<Vec<u8>> {
         .stdout
         .take()
         .ok_or("missing tool output")?
-        .take((MAX_OUTPUT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut out);
-    if read.is_err() || out.len() > MAX_OUTPUT {
+    if read.is_err() || out.len() > limit {
         // stdout has been closed; allow trusted timeout to reap/terminate
         // its own group rather than killing only the supervising process.
         let _ = child.wait();
@@ -211,6 +215,17 @@ impl Identity {
         let bytes = tool(path, args, None)?;
         self.check()?;
         parse(&bytes)
+    }
+    fn ruleset(&self) -> R<Json> {
+        self.check()?;
+        let bytes = tool_bounded(
+            NFT,
+            &["-j", "list", "ruleset"],
+            None,
+            gateway_preflight_json::MAX_RULESET_BYTES,
+        )?;
+        self.check()?;
+        gateway_preflight_json::parse_ruleset(&bytes)
     }
     fn sys(&self, s: &str) -> R<u64> {
         self.check()?;
@@ -621,7 +636,7 @@ fn empty_nft(j: &Json) -> R<()> {
         "unexpected nft JSON schema",
     )
 }
-fn observe_topology(ns: &Identity, p: &GatewayPolicy, t: &Topology) -> R<Vec<Json>> {
+fn observe_network(ns: &Identity, p: &GatewayPolicy, t: &Topology) -> R<Vec<Json>> {
     let mut observed = Vec::new();
     let link = ns.observe(IP, &["-j", "link", "show"])?;
     links(&link, p, t)?;
@@ -637,12 +652,16 @@ fn observe_topology(ns: &Identity, p: &GatewayPolicy, t: &Topology) -> R<Vec<Jso
         rules(&rule, v6)?;
         observed.push(rule);
     }
+    Ok(observed)
+}
+fn observe_topology(ns: &Identity, p: &GatewayPolicy, t: &Topology) -> R<Vec<Json>> {
+    let mut observed = observe_network(ns, p, t)?;
     let nft = ns.observe(NFT, &["-j", "list", "ruleset"])?;
     empty_nft(&nft)?;
     observed.push(nft);
     Ok(observed)
 }
-const USAGE:&str="usage: xeo-gateway-provision preflight --policy ABS --plan ABS --approve-sha256 HEX --namespace-fd N --outer-netns-fd N --lan-address A/P --wan-address A/P --wan-next-hop A --ingress-index I --egress-index I";
+const USAGE:&str="usage: xeo-gateway-provision preflight --policy ABS --plan ABS --approve-sha256 HEX --namespace-fd N --outer-netns-fd N --lan-address A/P --wan-address A/P --wan-next-hop A --ingress-index I --egress-index I | apply-inactive SAME-PREFLIGHT-ARGS --lease-fd N | verify-rules --policy ABS --plan ABS --approve-sha256 HEX --namespace-fd N --outer-netns-fd N";
 fn verify_artifacts(
     policy_path: &Path,
     plan_path: &Path,
@@ -681,7 +700,15 @@ fn run() -> R<()> {
         "unsupported host",
     )?;
     let a = std::env::args().skip(1).collect::<Vec<_>>();
-    req(a.len() == 21 && a[0] == "preflight", USAGE)?;
+    let mode = a.first().map(String::as_str).unwrap_or("");
+    req(
+        matches!(
+            (mode, a.len()),
+            ("preflight", 21) | ("apply-inactive", 23) | ("verify-rules", 11)
+        ),
+        USAGE,
+    )?;
+
     let mut opts = BTreeMap::new();
     for pair in a[1..].chunks_exact(2) {
         req(
@@ -700,12 +727,32 @@ fn run() -> R<()> {
         decimal(get("--namespace-fd")?, 3, i32::MAX as u64)? as i32,
         decimal(get("--outer-netns-fd")?, 3, i32::MAX as u64)? as i32,
     )?;
+    let lease = if mode == "apply-inactive" {
+        Some(gateway_inactive_apply::Lease::new(
+            decimal(get("--lease-fd")?, 3, i32::MAX as u64)? as i32,
+            &ns,
+        )?)
+    } else {
+        None
+    };
     let approved = get("--approve-sha256")?;
     let (p, plan_sha) = verify_artifacts(
         Path::new(get("--policy")?),
         Path::new(get("--plan")?),
         approved,
     )?;
+    if mode == "verify-rules" {
+        let first = ns.ruleset()?;
+        gateway_nft_ast::verify(&p, &first)?;
+        let second = ns.ruleset()?;
+        req(
+            first == second,
+            "nft rule inventory changed during verification",
+        )?;
+        gateway_nft_ast::verify(&p, &second)?;
+        println!("{{\"format\":\"xeo-gateway-rule-verification-v1\",\"status\":\"rules-match\",\"approved_policy_sha256\":\"{}\",\"plan_sha256\":\"{}\",\"rules_checked_twice\":true,\"deployment_ready\":false,\"conntrack_limit_enforced\":false,\"forwarding_changed\":false}}",approved,plan_sha);
+        return Ok(());
+    }
     let t = Topology {
         lan: Address::parse(get("--lan-address")?)?,
         wan: Address::parse(get("--wan-address")?)?,
@@ -756,6 +803,18 @@ fn run() -> R<()> {
     ns.check()?;
     let (ns_dev, ns_ino) = id(&ns.target)?;
     let ceiling_ok = max <= u64::from(p.conntrack_max());
+    if let Some(lease) = lease {
+        return gateway_inactive_apply::execute(
+            &ns,
+            lease,
+            &p,
+            &t,
+            &observed,
+            [max, buckets, expect],
+            approved,
+            &plan_sha,
+        );
+    }
     println!("{{\"format\":\"xeo-gateway-preflight-v1\",\"status\":\"{}\",\"approved_policy_sha256\":\"{}\",\"plan_sha256\":\"{}\",\"namespace_dev\":{},\"namespace_ino\":{},\"ingress_index\":{},\"egress_index\":{},\"topology_checked_twice\":true,\"observed_global_conntrack_max\":{},\"requested_conntrack_max\":{},\"observed_global_conntrack_buckets\":{},\"observed_global_expect_max\":{},\"conntrack_limit_enforced\":false,\"deployment_ready\":false,\"kernel_applied\":false,\"forwarding_enabled\":false,\"host_network_modified\":false}}",
         if ceiling_ok{"observed-prerequisites"}else{"refused-global-ceiling"},approved,plan_sha,ns_dev,ns_ino,t.ingress,t.egress,max,p.conntrack_max(),buckets,expect);
     req(

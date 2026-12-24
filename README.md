@@ -416,3 +416,14 @@ and observed global conntrack ceiling. It neither installs firewall rules nor
 enables forwarding. Global ceiling observation is not isolated resource
 enforcement; deployment remains unsupported. See [gateway specification and
 scoped kernel evidence](specification/gateway.md).
+
+### Independently checked inactive gateway apply (0.90 experimental)
+
+The optional administrator-only `xeo-gateway-provision` has a separate
+`verify-rules` observation and explicitly approved `apply-inactive`
+operation. It verifies the observed normalized nft rule inventory against
+an independent typed policy model, requires a pinned dedicated namespace
+and cooperative exclusive lease, and never enables forwarding. It rejects
+an excessive global conntrack ceiling and unsupported range readback before
+mutation. Full activation, isolated state limits and general deployment
+remain unimplemented. See [gateway specification](specification/gateway.md).

@@ -350,3 +350,126 @@ the test-only fallback binds an exact root-private extracted nft wrapper
 and ip tool in its already-private mount namespace, records tool hashes,
 and forwards only the known read-only nft invocation. This fixture is not
 part of the ordinary CLI or a production provisioning mechanism.
+
+## 0.90 independently verified normalized rules and inactive atomic apply
+
+**Experimental separately privileged host tool. No activation, replacement,
+deletion, production deployment, or per-policy resource enforcement.** The
+offline planner remains unchanged; this stage additionally narrows the
+live rule-readback/apply subset to singleton allowed ports, supported by the
+observed exact libnftables JSON schema. Offline port ranges remain supported,
+but are refused before any apply until a separately verified real range
+representation is available.
+
+The earlier successful hosted diagnostic run 51608641188 (job 159515044938)
+emitted all 22 exact synthetic nft JSON rows from the disposable namespace.
+Their canonical compact sorted JSON SHA-256 is
+`c947fb9a9f8b6761d1ee917bc336c44b78e40ab4bcc8f252f1da14d6359f3d40`;
+the full captured synthetic observation is retained as
+[the regression fixture](../validation/fixtures/gateway-nft-1.0.9-synthetic.json).
+It includes the known TCP/UDP allow rules and complete drop/masquerade
+inventory, not any host or customer networking configuration.
+
+The new independent expected JSON rule model is generated directly from the
+sealed typed policy, not from the observed JSON, editable plan or generated
+nft text. It checks the two exact table families/names, base chain
+type/hook/priority/policy, every ordered rule within its own chain, all typed
+interface, packet CIDR/port, original conntrack direction/tuple, protocol,
+state/status, exact TCP NEW flag mask and verdict/masquerade expressions.
+Only positive kernel object handles are omitted from semantic comparison
+(table handles are independent of table-local chain/rule handle uniqueness).
+Unknown rows/fields, extra statements, duplicate objects/handles, changed
+operators/values/ordering and unsupported schema/version are refused.
+This first verifier accepts the exact observed nftables 1.0.9 release
+`Old Doc Yak #3`, JSON schema 1. In that representation /32 is printed as
+an address, and the decompiler elides the explicit conntrack protocol
+comparison in TCP NEW rows that also have the exact TCP flags expression;
+every other approved row must retain it. This is verification of the
+**normalized, reified nft JSON**, not direct proof of the kernel's internal
+instructions, a hostile kernel or malicious administrator. The actual
+data-plane fixture remains a distinct necessary test.
+
+The optional executable's read-only verification command independently reads
+the actual nft rules twice inside the explicitly pinned namespace:
+
+```sh
+xeo-gateway-provision verify-rules \
+  --policy /approved/policy.xgw --plan /approved/plan \
+  --approve-sha256 3e4040069281b8f76848ae07cb2946674932f47c7ae5374c172968509e79b464 \
+  --namespace-fd 7 --outer-netns-fd 8
+```
+
+The receipt `rules-match` means solely this normalized ruleset matched,
+not that forwarding, topology, resource limits, peer identity or
+deployment were verified. It never changes rules or forwarding.
+
+The separately explicit mutation command is **apply-inactive**, with all
+the exact 0.89 preflight arguments and an additional inherited
+`--lease-fd N`. A trusted, root-owned supervisor provides one shared
+namespace-specific singly-linked mode-0600 regular file whose entire
+content is exactly the following (decimal actual namespace device/inode,
+LF terminators):
+
+```text
+xeo-gateway-lease-v1
+namespace DEVICE:INODE
+```
+
+The process checks file inode, owner, mode, link count and marker against
+the pinned current namespace, reopens the validated descriptor through
+trusted procfs into a **fresh open file description**, matches dev/inode,
+and acquires a nonblocking exclusive advisory flock on that fresh OFD.
+This prevents same-inherited-FD cooperative contenders from sharing a lock;
+the supervisor must give every contender the same unique lease inode and
+keep independently privileged administrative mutations excluded. It is not
+a kernel namespace-wide lock or adversarial-root defense. The original
+supervisor descriptor is not the lock; the exclusive lock ends when the
+fresh OFD closes. The tool does not create or delete a lease file.
+
+The preflight requires exact approved source/artifacts, both IPv4/IPv6
+forwarding off, matching static interfaces/addresses/routes/policy rules,
+empty nft inventory, strict TCP tracking, empty conntrack, known nft schema,
+and repeated mutually consistent observations. The observed global
+conntrack max must be no greater than the approved ceiling; a naturally
+larger global max results in `refused-global-ceiling`, before any nft
+transaction. Even a compliant global observation is not isolation of
+resource usage per policy. The tool never changes global conntrack settings.
+
+Only after all checks and while holding the lease, the tool sends the
+fresh regenerated compiler new-table batch to fixed trusted nft check mode
+(`-c -f -`), rechecks the complete original fresh namespace state, and
+submits exactly that batch (`-f -`) in one atomic kernel transaction.
+No editable artifact rule text, shell, general commands, create-overwrite
+or delete/replace/flush operation is accepted. The complete independently
+expected installed normalized AST and unchanged topology/global/strict/
+count/forwarding controls must be observed twice. Even on confirmed
+`installed-inactive`, both forwarding controls remain disabled:
+`activation_attempted=false`, `deployment_ready=false`,
+`conntrack_limit_enforced=false`. There is **no enable-forwarding code path**.
+
+Before any apply attempt, syntax failure or preflight drift refuses with
+no apply mutation; unknown state is not presented as a confirmed
+rollback. If an apply attempt loses acknowledgement, a verified unchanged
+empty ruleset and prerequisite state permits only `not-applied-confirmed`
+under the trusted exclusive lease assumption. Otherwise any postattempt
+failure or inconsistent readback is distinct `apply-unconfirmed-inactive`
+if forwarding is confirmed off, or `indeterminate-forwarding` if it cannot
+be confirmed. The receipt's `kernel_applied` is null for uncertain outcomes.
+After an admitted mutation attempt only, emergency cleanup may write **zero
+only** to the two known per-namespace forwarding controls after rechecking
+the live pinned identity and lease, followed by actual readback; it never
+touches a host/global setting or uncertain installed rules. No automatic
+table deletion or retry. An already-forwarding or foreign environment
+refused at initial preflight is not modified. Kernel I/O, receipt loss,
+process death and malicious privileged changes remain distinct limitations.
+
+The hosted test uses the earlier independently successful isolated fixture
+to exercise the new native executable's live rule verifier, and uses its
+separate static topology fixture to assert actual malformed lease/wrong
+approval denial and the strict naturally excessive global ceiling apply
+refusal with unchanged forwarding, rules and host observations. The
+positive inactive apply gate is separate: a genuinely disconnected
+disposable VM with its own kernel and guest-only configured global
+ceiling is required. No positive apply, forwarding activation, production
+resource bound or deployment is asserted merely from the hosted rejection
+or from offline state-machine tests.

@@ -52,6 +52,7 @@ jobs:
           test -d "$RUNNER_TEMP/xeo-gateway-evidence"
           python3 validation/gateway_kernel_fixture.py \
             --compiler "$PWD/target/release/xeo" \
+            --rules-verifier "$PWD/target/release/xeo-gateway-provision" \
             --tools "$RUNNER_TEMP/xeo-gateway-tools/extracted" \
             --evidence "$RUNNER_TEMP/xeo-gateway-evidence"
       - name: Actual read-only provisioner preflight in separate disposable namespace

@@ -51,6 +51,7 @@ struct Reader<'a> {
     b: &'a [u8],
     i: usize,
     n: usize,
+    max_nodes: usize,
 }
 impl Reader<'_> {
     fn ws(&mut self) {
@@ -106,7 +107,7 @@ impl Reader<'_> {
     }
     fn value(&mut self, depth: usize) -> R<Json> {
         self.n += 1;
-        if depth > 16 || self.n > 4096 {
+        if depth > 16 || self.n > self.max_nodes {
             return Err("JSON structure exceeds bound");
         }
         self.ws();
@@ -169,14 +170,22 @@ impl Reader<'_> {
         }
     }
 }
+pub(crate) const MAX_RULESET_BYTES: usize = 262144;
 pub(crate) fn parse(bytes: &[u8]) -> R<Json> {
-    if bytes.len() > 65536 {
+    parse_bounded(bytes, 65536, 4096)
+}
+pub(crate) fn parse_ruleset(bytes: &[u8]) -> R<Json> {
+    parse_bounded(bytes, MAX_RULESET_BYTES, 32768)
+}
+fn parse_bounded(bytes: &[u8], max_bytes: usize, max_nodes: usize) -> R<Json> {
+    if bytes.len() > max_bytes {
         return Err("JSON byte bound exceeded");
     }
     let mut r = Reader {
         b: bytes,
         i: 0,
         n: 0,
+        max_nodes,
     };
     let v = r.value(0)?;
     r.ws();
