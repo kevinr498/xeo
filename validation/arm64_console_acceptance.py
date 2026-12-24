@@ -23,7 +23,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -41,7 +41,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -103,7 +103,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False):
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
     assert not (arena and exceptions)
-    assert r["profile"]==("console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if exceptions:
         assert r["recoverable_exceptions"] is True
         assert r["typed_error_abi"]=="x0 payload and x1 exact nominal tag"
@@ -113,6 +113,11 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False):
     else:
         assert "recoverable_exceptions" not in r and "typed_error_abi" not in r
 
+    if finalizers:
+        assert exceptions and r["finally_pending_completion"] is True
+        assert "exact pending finalizer completion kind checks" in reports["verification"]["runtime_checks"]
+    else:
+        assert "finally_pending_completion" not in r
     if arena:
         assert r["arena_cells"]==128 and r["arena_bss_bytes"]==1152
         assert r["arena_bss_zero_initialized"] is True and r["arena_bss_executable"] is False
@@ -148,7 +153,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -157,7 +162,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -1207,8 +1212,6 @@ def exception_corpus(f):
     case("fatal-array-bounds-not-caught",
          'let a:[UInt64;2]=[1,2] try{io.println("before") io.println(a[idx()]) throw Failure(1)}catch Failure{io.println("wrong")}',
          E+" fn idx()->UInt64{return 18446744073709551615}",want="before\n",status=70)
-    case("finally-even-empty-rejected",
-         "try{throw Failure(1)}catch Failure{}finally{}",E,diag="TARGET-002")
     case("owned-temp-outside-protected-rejected",
          "let a=take(own(1)) try{throw Failure(1)}catch Failure{}",E,diag="TARGET-002")
     case("arena-temp-outside-protected-rejected",
@@ -1226,6 +1229,64 @@ def exception_corpus(f):
     f.program('import std.io type E=distinct Int fn main(){try{throw E(7)}catch E as e{io.println(unwrap(e))}}',b"7\n",
         manifest='[security]\ndefault="deny"\n[console]\nstdout=true\n',compiler=True,exceptions=True,repeat=True)
     STATS["exception_value_programs"]+=1
+
+def finally_corpus(f):
+    E="type Failure=distinct Int"
+    F=E+" fn fail(n:Int)->Int throws Failure{throw Failure(n)}"
+    def case(body,defs="",want=None,status=None,repro=False,diag=None):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None and status is None:
+            f.reject(source,reason=diag)
+            STATS["finally_rejections"]+=1
+        else:
+            f.program(source,(want or "").encode(),status or 0,repeat=repro,exceptions=True,finalizers=True)
+            STATS["finally_trap_programs" if status else "finally_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/finally.xeo").read_text(),b"Calculation finished\n42\nDone\n",repeat=True,exceptions=True,finalizers=True)
+    STATS["finally_value_programs"]+=1
+    case('try{}finally{}',want="",repro=True)
+    case('try{io.println("body")}finally{io.println("finally")} io.println("after")',want="body\nfinally\nafter\n")
+    case('try{throw Failure(7)}catch Failure as e{io.println(unwrap(e))}finally{io.println("done")}',E,"7\ndone\n")
+    case('try{try{throw Failure(7)}finally{io.println("inner")}}catch Failure as e{io.println(unwrap(e))}finally{io.println("outer")}',E,"inner\n7\nouter\n")
+    case('io.println(f())','fn f()->Int{var n=42 try{return n}finally{n=99 io.println(n)}}',"99\n42\n")
+    case('f() io.println("after")','fn f(){try{return;}finally{io.println("unit")}}',"unit\nafter\n")
+    case('io.println(f())','fn f()->UInt64{try{return 18446744073709551615}finally{let a:UInt64=18446744073709551615 io.println(a)}}',"18446744073709551615\n18446744073709551615\n")
+    case('io.println(f())','fn f()->String{try{return "payload"}finally{io.println("noise")}}',"noise\npayload\n")
+    case('io.println(f())',F+' fn f()->Int{try{return fail(7)}catch Failure as e{return unwrap(e)}finally{io.println(99)}}',"99\n7\n")
+    case('let p=f() io.println(p.x)','struct P{x:Int} fn g()->P{return P(x:77)} fn f()->P{var p=P(x:42) try{return p}finally{p=g() io.println(p.x)}}',"77\n42\n")
+    case('let a=f() io.println(a[0]) io.println(a[1])','fn g()->[Int;2]{return [7,8]} fn f()->[Int;2]{var a:[Int;2]=[1,2] try{return a}finally{a=g() io.println(a[1])}}',"8\n1\n2\n")
+    case('match f(){A(n)=>{io.println(n)} B=>{io.println("bad")}}','enum V{A(n:Int) B} fn f()->V{var v=V.A(n:9) try{return v}finally{v=V.B()}}',"9\n")
+    case('io.println(f())','fn f()->Int{try{try{return 9}finally{io.println(1)}}finally{io.println(2)}}',"1\n2\n9\n")
+    case('try{try{throw Failure(5)}finally{try{throw Failure(8)}catch Failure as e{io.println(unwrap(e))}}}catch Failure as e{io.println(unwrap(e))}',E,"8\n5\n")
+    case('try{try{if true{throw A(1)}else{throw B(7)}}catch A{throw B(2)}catch B{io.println("wrong")}finally{io.println("first")}}catch B as e{io.println(unwrap(e))}',"type A=distinct Int type B=distinct Int","first\n2\n")
+    case('try{f()}catch Failure as e{io.println(unwrap(e))}',F+' fn f() throws Failure{try{let n=fail(6)}finally{io.println(7)}}',"7\n6\n")
+    case('try{sink(1,2,3,4,5,10+fail(6))}catch Failure as e{io.println(unwrap(e))}finally{io.println(7)} io.println(8)',F+' fn sink(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int){}',"6\n7\n8\n")
+    case('var n=0 while n<1000{try{n+=1}finally{n+=1}} io.println(n)',want="1000\n")
+    case('io.println(f(4))','fn f(n:Int)->Int{try{if n==0{return 0} return n+f(n-1)}finally{io.println(n)}}',"0\n1\n2\n3\n4\n10\n")
+    case('try{try{throw Failure(3)}finally{io.println(4)}}catch Failure as e{io.println(unwrap(e))}',E,"4\n3\n")
+    case('try{let z=0 io.println(1/z)}finally{io.println("wrong")}',status=70)
+    case('try{io.println("body")}finally{io.println("once") let z=0 io.println(1/z)}',want="body\nonce\n",status=70)
+    for body,defs in [
+        ('try{}finally{return;}',''),
+        ('try{}finally{if false{return;}}',''),
+        ('try{}finally{while false{return;}}',''),
+        ('try{}finally{try{}finally{return;}}',''),
+        ('try{}finally{throw Failure(1)}',E),
+        ('try{try{}finally{throw Failure(1)}}catch Failure{}',E),
+        ('try{}finally{let x=fail(1)}',F),
+        ('try{let a=1}finally{io.println(a)}',''),
+        ('try{throw Failure(1)}catch Failure as e{}finally{io.println(unwrap(e))}',E),
+        ('try{}catch Failure{}finally{}',E),
+        ('try{}',''),
+        ('try{throw Failure(1)}catch Failure{}catch Failure{}finally{}',E),
+    ]: case(body,defs)
+    for body,defs in [
+        ('let a=take(own(1)) try{}finally{}',''),
+        ('let a=extract(allocate(1)) try{}finally{}',''),
+        ('try{}finally{}','fn other(){let a=own(1)}'),
+    ]: case(body,defs,diag="TARGET-002")
+    f.program("fn main(){try{}finally{}}",stdout=False,exceptions=True,finalizers=True,repeat=True)
+    STATS["finally_value_programs"]+=1
 
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
@@ -1270,7 +1331,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     arena_corpus(f)
     arena_map_probe(f)
     exception_corpus(f)
-    for name in ("finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    finally_corpus(f)
+    for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -1335,7 +1397,7 @@ def x86_compare(f,baseline):
         STATS["x86_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","manifest_console/hello.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1346,7 +1408,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

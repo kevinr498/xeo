@@ -192,7 +192,7 @@ fn frame_value(f: &ir::Function, slot: usize, ty: &Type, catches: &BTreeSet<usiz
     let range = slot_range(slot, ty, f.locals)?;
     require(
         !catches.range(range.clone()).next().is_some(),
-        "ordinary frame storage overlaps immutable catch binding",
+        "ordinary frame storage overlaps reserved catch/finalizer slot",
     )?;
     if arena_value(ty) {
         require(
@@ -274,6 +274,31 @@ pub fn uses_exceptions(p: &ir::Program) -> bool {
     p.functions
         .iter()
         .any(|f| !f.throws.is_empty() || f.body.iter().any(stmt))
+}
+pub fn uses_finally(p: &ir::Program) -> bool {
+    fn stmt(s: &S) -> bool {
+        match s {
+            S::Try(body, catches, finally, _) => finally.is_some()
+                || body.iter().any(stmt) || catches.iter().any(|c| c.body.iter().any(stmt)),
+            S::If(_, a, b) => a.iter().any(stmt) || b.iter().any(stmt),
+            S::While(_, b) => b.iter().any(stmt),
+            S::Match(_, arms) => arms.iter().any(|a| a.body.iter().any(stmt)),
+            _ => false,
+        }
+    }
+    p.functions.iter().any(|f| f.body.iter().any(stmt))
+}
+fn has_return(body: &[S]) -> bool {
+    body.iter().any(|s| match s {
+        S::Return(_) => true,
+        S::Try(b, catches, finally, _) => has_return(b)
+            || catches.iter().any(|c| has_return(&c.body))
+            || finally.as_ref().is_some_and(|f| has_return(&f.body)),
+        S::If(_, a, b) => has_return(a) || has_return(b),
+        S::While(_, b) => has_return(b),
+        S::Match(_, arms) => arms.iter().any(|a| has_return(&a.body)),
+        _ => false,
+    })
 }
 fn error_type(p: &ir::Program, tag: usize) -> Result<&Type> {
     tag.checked_sub(1)
@@ -367,8 +392,8 @@ fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
             }
             S::Try(body, catches, finally, _) => {
                 require(
-                    finally.is_none() && (1..=16).contains(&catches.len()),
-                    "finally or invalid catch count is unsupported",
+                    catches.len() <= 16 && (finally.is_some() || !catches.is_empty()),
+                    "invalid catch count or absent finalizer",
                 )?;
                 let mut protected = exception_effects(p, body)?;
                 for catch in catches {
@@ -382,6 +407,11 @@ fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
                     effects.extend(exception_effects(p, &catch.body)?);
                 }
                 effects.extend(protected);
+                if let Some(finalizer) = finally {
+                    require(!has_return(&finalizer.body)
+                        && exception_effects(p, &finalizer.body)?.is_empty(),
+                        "finally cannot return or let a recoverable error escape")?;
+                }
             }
             _ => {
                 return Err(unsupported(
@@ -398,8 +428,8 @@ fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
             match stmt {
                 S::Try(body, catches, finally, range) => {
                     require(
-                        finally.is_none() && range.start <= range.end && range.end <= limit,
-                        "finally or invalid protected frame range",
+                        range.start <= range.end && range.end <= limit,
+                        "invalid protected frame range",
                     )?;
                     walk(body, limit, slots)?;
                     for catch in catches {
@@ -410,6 +440,17 @@ fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
                             )?;
                         }
                         walk(&catch.body, limit, slots)?;
+                    }
+                    if let Some(f) = finally {
+                        require(range.end.checked_add(3).is_some_and(|end| end <= limit)
+                            && f.kind_slot == range.end
+                            && f.payload_slot == range.end + 1
+                            && f.tag_slot == range.end + 2,
+                            "invalid finalizer pending slots")?;
+                        for slot in [f.kind_slot, f.payload_slot, f.tag_slot] {
+                            require(slots.insert(slot), "overlapping pending/catch slot")?;
+                        }
+                        walk(&f.body, limit, slots)?;
                     }
                 }
                 S::If(_, a, b) => {
@@ -894,8 +935,8 @@ fn validate_stmts(
             }
             S::Try(body, catches, finally, range) => {
                 require(
-                    finally.is_none()
-                        && (1..=16).contains(&catches.len())
+                    catches.len() <= 16
+                        && (finally.is_some() || !catches.is_empty())
                         && range.start <= range.end
                         && range.end <= f.locals,
                     "unsupported try/finally shape",
@@ -925,6 +966,14 @@ fn validate_stmts(
                             continuing = Some(handler);
                         }
                     }
+                }
+                if let Some(finalizer) = finally {
+                    let mut local = slots.clone();
+                    require(!has_return(&finalizer.body)
+                        && !validate_stmts(p, f, &mut local, &finalizer.body, catch_bindings)?,
+                        "finally must complete normally")?;
+                    // Copy-only mode: no new branch-local root or affine
+                    // state can flow out of the finalizer.
                 }
                 if let Some(join) = continuing {
                     retain_outer(slots, &join);
@@ -1131,6 +1180,7 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         scratch_end: 0,
         throwing: p.functions.iter().map(|f| f.throws.clone()).collect(),
         exception_target: None,
+        return_target: None,
         current_throws: false,
     };
     writeln!(g.out, "  bl .Lfn{}\n  mov x0, #0\n  b .Lexit", p.main).unwrap();
@@ -1242,6 +1292,7 @@ struct Generator {
     scratch_end: usize,
     throwing: Vec<Vec<usize>>,
     exception_target: Option<String>,
+    return_target: Option<String>,
     current_throws: bool,
 }
 impl Generator {
@@ -1327,6 +1378,7 @@ impl Generator {
             None
         };
         self.exception_target = exception_exit.clone();
+        self.return_target = None;
         self.mark(&format!(".Lfn{id}"));
         self.emit("stp x29, x30, [sp, #-16]!");
         self.emit("mov x29, sp");
@@ -1383,7 +1435,7 @@ impl Generator {
             self.mark(&label);
             self.check_error_tag(&f.throws);
             // Status and payload survive the ordinary frame teardown. No
-            // owner/borrow/heap/finalizer unwinding in this profile.
+            // owner/borrow/heap resource unwinding in this profile.
             self.emit("mov sp, x29");
             self.emit("ldp x29, x30, [sp], #16");
             self.emit("ret");
@@ -1420,6 +1472,90 @@ impl Generator {
             self.emit("brk #0");
         }
     }
+    fn return_jump(&mut self) {
+        assert_eq!(self.depth, 0);
+        if self.current_throws {
+            self.emit("mov x1, xzr");
+        }
+        self.emit(format!("b {}", self.return_target.as_ref().unwrap_or(&self.end)));
+    }
+    fn pending_kind(&mut self, slot: usize, value: u64) {
+        self.slot_address(slot);
+        self.imm("x10", value);
+        self.emit("str x10, [x9]");
+    }
+    fn try_finally(&mut self, body: &[S], catches: &[ir::CatchArm], f: &ir::Finalizer) {
+        assert_eq!(self.depth, 0);
+        let dispatch = self.label();
+        let end = self.label();
+        let run = self.label();
+        let on_return = self.label();
+        let on_error = self.label();
+        let resume_return = self.label();
+        let resume_error = self.label();
+        let outer_exception = self.exception_target.replace(dispatch.clone());
+        let outer_return = self.return_target.replace(on_return.clone());
+        self.stmts(body);
+        self.pending_kind(f.kind_slot, 0);
+        self.emit(format!("b {run}"));
+        self.mark(&dispatch);
+        let labels: Vec<_> = catches.iter().map(|_| self.label()).collect();
+        for (catch, label) in catches.iter().zip(&labels) {
+            self.imm("x9", catch.tag as u64);
+            self.emit("cmp x1, x9");
+            self.emit(format!("b.eq {label}"));
+        }
+        self.emit(format!("b {on_error}"));
+        self.exception_target = Some(on_error.clone());
+        for (catch, label) in catches.iter().zip(&labels) {
+            self.mark(label);
+            if let Some(slot) = catch.binding {
+                self.slot_address(slot);
+                self.emit("str x0, [x9]");
+            }
+            self.stmts(&catch.body);
+            self.pending_kind(f.kind_slot, 0);
+            self.emit(format!("b {run}"));
+        }
+        self.mark(&on_return);
+        self.slot_address(f.payload_slot);
+        self.emit("str x0, [x9]");
+        self.pending_kind(f.kind_slot, 1);
+        self.emit(format!("b {run}"));
+        self.mark(&on_error);
+        self.slot_address(f.payload_slot);
+        self.emit("str x0, [x9]");
+        self.slot_address(f.tag_slot);
+        self.emit("str x1, [x9]");
+        self.pending_kind(f.kind_slot, 2);
+        self.mark(&run);
+        // Local nested catches remain available; an escaping unexpected
+        // status traps rather than replacing the saved completion.
+        self.exception_target = None;
+        self.return_target = None;
+        self.stmts(&f.body);
+        self.exception_target = outer_exception;
+        self.return_target = outer_return;
+        self.slot_address(f.kind_slot);
+        self.emit("ldr x10, [x9]");
+        self.emit(format!("cbz x10, {end}"));
+        self.emit("cmp x10, #1");
+        self.emit(format!("b.eq {resume_return}"));
+        self.emit("cmp x10, #2");
+        self.emit(format!("b.eq {resume_error}"));
+        self.emit("brk #0");
+        self.mark(&resume_return);
+        self.slot_address(f.payload_slot);
+        self.emit("ldr x0, [x9]");
+        self.return_jump();
+        self.mark(&resume_error);
+        self.slot_address(f.payload_slot);
+        self.emit("ldr x0, [x9]");
+        self.slot_address(f.tag_slot);
+        self.emit("ldr x1, [x9]");
+        self.exception_jump();
+        self.mark(&end);
+    }
     fn drop_arena_slot(&mut self, slot: usize) {
         let skip = self.label();
         self.slot_address(slot);
@@ -1439,6 +1575,7 @@ impl Generator {
                     self.imm("x1", *tag as u64);
                     self.exception_jump();
                 }
+                S::Try(body, catches, Some(f), _) => self.try_finally(body, catches, f),
                 S::Try(body, catches, None, _) => {
                     assert_eq!(self.depth, 0, "try starts at statement depth");
                     let dispatch = self.label();
@@ -1517,10 +1654,7 @@ impl Generator {
                     } else {
                         self.emit("mov x0, xzr");
                     }
-                    if self.current_throws {
-                        self.emit("mov x1, xzr");
-                    }
-                    self.emit(format!("b {}", self.end));
+                    self.return_jump();
                 }
                 S::If(c, a, b) => {
                     let other = self.label();
@@ -1580,7 +1714,6 @@ impl Generator {
                     }
                     self.mark(&end);
                 }
-                _ => unreachable!("closed ARM64 target whitelist validated statements"),
             }
             assert_eq!(self.depth, 0, "statement left expression stack values");
         }
@@ -2160,11 +2293,50 @@ mod tests {
         rejected(&p);
         let p = crate::check("type A=distinct Int fn main(){try{throw A(1)}catch A{} finally{}}")
             .unwrap();
-        rejected(&p);
+        assert!(uses_finally(&p));
+        assert!(generate(&p).is_ok());
 
         let pure = crate::check("type A=distinct Int fn main(){let a=A(7)}").unwrap();
         assert!(!uses_exceptions(&pure));
         assert!(generate(&pure).is_ok());
+    }
+
+    #[test]
+    fn finalizer_target_rejects_bad_pending_metadata_and_escaping_control() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original = crate::check(
+            "type E=distinct Int fn main(){var n=1 try{throw E(2)}catch E as e{n=unwrap(e)}finally{n+=1}}"
+        ).unwrap();
+        assert!(uses_finally(&original));
+        assert!(generate(&original).is_ok());
+        let main = original.main;
+        for mutation in 0..9 {
+            let mut p = original.clone();
+            let f = &mut p.functions[main];
+            let S::Try(body, catches, Some(finalizer), range) = &mut f.body[1] else { panic!() };
+            match mutation {
+                0 => finalizer.kind_slot = usize::MAX,
+                1 => finalizer.payload_slot = finalizer.kind_slot,
+                2 => finalizer.tag_slot = f.locals,
+                3 => catches[0].binding = Some(finalizer.kind_slot),
+                4 => { let S::Store(_, e) = &finalizer.body[0] else { panic!() };
+                       body.insert(0, S::Store(finalizer.payload_slot,e.clone())); },
+                5 => finalizer.body.push(S::Return(None)),
+                6 => finalizer.body.push(S::If(Expr {ty: Type::BOOL, kind:E::Bool(false)},vec![S::Return(None)],vec![])),
+                7 => { let S::Throw(tag,e) = &body[0] else {panic!()};
+                       finalizer.body.push(S::Throw(*tag,e.clone())); },
+                8 => { range.end=0; finalizer.kind_slot=0; finalizer.payload_slot=1; finalizer.tag_slot=2; catches.clear(); },
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        let mut p = crate::check("fn main(){try{}finally{}}").unwrap();
+        let S::Try(_, _, finalizer, _) = &mut p.functions[p.main].body[0] else {panic!()};
+        *finalizer=None;
+        rejected(&p);
     }
 
     #[test]

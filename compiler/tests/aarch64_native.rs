@@ -321,3 +321,33 @@ fn real_kernel_typed_exception_status_and_partial_stack_guard() {
     assert!(r.status.success(), "{:?}", r.status);
     assert_eq!(r.stdout, b"99\n");
 }
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_finalizer_pending_kind_and_nested_stack_guard() {
+    let asm = generate("import std.io fn main(){try{io.println(1)}finally{io.println(2)} io.println(3)}");
+    // Corrupt the read of the completion kind only, after one finalizer.
+    let marker = "  ldr x10, [x9]\n  cbz x10, ";
+    assert_eq!(asm.matches(marker).count(), 1);
+    let corrupt = asm.replace(marker, "  ldr x10, [x9]\n  movz x10, #99\n  cbz x10, ");
+    let r = run_asm(&corrupt);
+    assert_eq!(r.status.signal(), Some(5));
+    assert_eq!(r.stdout,b"1\n2\n");
+    let r = run_asm(&asm);
+    assert!(r.status.success());
+    assert_eq!(r.stdout,b"1\n2\n3\n");
+
+    let asm = generate("import std.io type E=distinct Int fn fail()->Int throws E{throw E(42)} fn sink(a:Int,b:Int,c:Int){} fn main(){try{try{sink(1,2+fail(),3)}finally{try{sink(4,5+fail(),6)}catch E{io.println(7)}}}catch E as e{io.println(unwrap(e))} io.println(99)}");
+    let push = "  str x0, [sp, #-16]!";
+    let check = "  movz x0, #99";
+    assert!(!asm.contains("x19"));
+    assert_eq!(asm.matches(check).count(),1);
+    let checked=asm.replacen(push,&format!("  mov x19, sp\n{push}"),1).replace(check,
+      &format!("  mov x10, sp\n  cmp x10, x19\n  b.ne .Larithmetic_fail\n{check}"));
+    let r=run_asm(&checked);
+    assert!(r.status.success(),"{:?}",r.status);
+    assert_eq!(r.stdout,b"7\n42\n99\n");
+}

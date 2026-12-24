@@ -280,8 +280,11 @@ pub(crate) fn security_report(
     stdout: bool,
     arena: bool,
     exceptions: bool,
+    finally: bool,
 ) -> String {
-    let profile = if exceptions {
+    let profile = if finally {
+        "console-finally-v1"
+    } else if exceptions {
         "console-exceptions-v1"
     } else if arena {
         "console-arena-v1"
@@ -302,7 +305,10 @@ pub(crate) fn security_report(
     } else {
         String::new()
     };
-    let limitations = if exceptions {
+    let finally_fields = if finally { "  \"finally_pending_completion\": true,\n" } else { "" };
+    let limitations = if finally {
+        "Experimental copy-only typed exceptions and finally; no ownership, reference, arena, heap or resource unwinding; fatal traps and divergence do not promise cleanup; no network, database or contract backend"
+    } else if exceptions {
         "Experimental copy-only typed exceptions console subset; no finally, ownership, reference, arena, heap or resource unwinding; no network, database or contract backend"
     } else if arena {
         "Experimental bounded 128-cell scalar arena console subset only; no listener, database, escaping or local references, heap, exception or contract backend"
@@ -329,7 +335,7 @@ pub(crate) fn security_report(
   "manifest_inbound_tcp_approved": null,
   "inbound_tcp_ports": [],
   "inbound_bind_address": null,
-{arena_fields}{exception_fields}  "outbound": [],
+{arena_fields}{exception_fields}{finally_fields}  "outbound": [],
   "filesystem_read": [],
   "filesystem_write": [],
   "environment_access": [],
@@ -345,8 +351,10 @@ pub(crate) fn security_report(
     )
 }
 
-pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool) -> String {
-    let checks = if exceptions {
+pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool, finally: bool) -> String {
+    let checks = if finally {
+        r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer", "exact pending finalizer completion kind checks""#
+    } else if exceptions {
         r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer""#
     } else if arena {
         r#", "unsigned arena handle range and occupancy", "arena capacity and deterministic normal cleanup", "bounded page-separated zero-file-byte non-executable arena BSS", "startup personality query rejects READ_IMPLIES_EXEC and failure""#
@@ -360,7 +368,9 @@ pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool) -> S
     } else {
         "arena and heap owners"
     };
-    let exception_limit = if exceptions {
+    let exception_limit = if finally {
+        "resource unwinding and guaranteed finalization on fatal trap or divergence"
+    } else if exceptions {
         "finally and resource unwinding"
     } else {
         "recoverable exceptions"
@@ -379,8 +389,10 @@ pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool) -> S
 "#
     )
 }
-pub(crate) fn sbom(sha: &str, arena: bool, exceptions: bool) -> String {
-    let runtime = if exceptions {
+pub(crate) fn sbom(sha: &str, arena: bool, exceptions: bool, finally: bool) -> String {
+    let runtime = if finally {
+        "Xeo generated AArch64 machine code, console, typed exception and finally runtime"
+    } else if exceptions {
         "Xeo generated AArch64 machine code, console and typed exception runtime"
     } else if arena {
         "Xeo generated AArch64 machine code, console and fixed scalar arena runtime"
