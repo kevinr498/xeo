@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.46
+# Xeo language specification — draft 0.47
 
 **Secure by design. Correct by construction.**
 
@@ -54,6 +54,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.44 compiler-sealed transactional outbox enqueue](postgresql-outbox.md)
 - [Implemented 0.45 separate outbox typed claim/acknowledgement](postgresql-outbox-delivery.md)
 - [Implemented 0.46 native sealed transactional outbox](postgresql-native-outbox.md)
+- [Implemented 0.47 sealed typed PostgreSQL UPDATE](postgresql-update.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

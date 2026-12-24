@@ -89,7 +89,9 @@ impl ApprovedMigration {
         plan_hash: &str,
         sql_hash: &str,
     ) -> std::result::Result<Self, MigrationError> {
-        if old.has_outbox()
+        if old.has_updates()
+            || new.has_updates()
+            || old.has_outbox()
             || new.has_outbox()
             || old.is_tenant_scoped() != new.is_tenant_scoped()
             || role.starts_with("xeo_tenant_")

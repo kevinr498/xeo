@@ -69,6 +69,18 @@ pub fn compare(old: &Schema, new: &Schema) -> Diff {
             sql: None,
         };
     }
+    if old.has_updates() || new.has_updates() {
+        return Diff {
+            changes: vec![Change {
+                kind: "update_migration_unsupported",
+                risk: Risk::Unsupported,
+                table: None,
+                field: None,
+                supported: false,
+            }],
+            sql: None,
+        };
+    }
     if old.has_outbox() || new.has_outbox() {
         return Diff {
             changes: vec![Change {

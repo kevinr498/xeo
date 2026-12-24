@@ -206,6 +206,7 @@ pub(super) enum CatalogMode {
     OutboxEnqueue,
     OutboxDispatchEvent,
     OutboxBusiness,
+    UpdateBusiness,
 }
 pub(super) fn verify_table(
     c: &Connection,
@@ -229,6 +230,7 @@ pub(super) fn verify_table(
         CatalogMode::OutboxEnqueue => schema.has_outbox() && m.outbox && key.is_none(),
         CatalogMode::OutboxDispatchEvent => schema.has_delivery() && m.outbox && key.is_none(),
         CatalogMode::OutboxBusiness => schema.has_outbox() && !m.outbox && key.is_none(),
+        CatalogMode::UpdateBusiness => schema.has_updates() && !m.outbox && key.is_none(),
     };
     if !valid || schema.is_tenant_scoped() != key.is_some() {
         return Err(E::Table);

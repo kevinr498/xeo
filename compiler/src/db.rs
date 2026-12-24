@@ -158,6 +158,7 @@ pub struct Schema {
     inserts: Vec<Insert>,
     lookups: Vec<Lookup>,
     enqueues: Vec<Enqueue>,
+    updates: Vec<Update>,
     tenant_nominal: Option<String>,
 }
 /// Immutable, compiler-validated INSERT plan. No public constructor or
@@ -230,6 +231,59 @@ impl Enqueue {
     pub fn sql(&self) -> String {
         self.0.sql()
     }
+}
+/// Sealed, exact primary-key-bound UPDATE; no arbitrary SQL or conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    name: String,
+    model: String,
+    table: String,
+    parameters: Vec<QueryParameter>,
+    assignments: Vec<(String, usize)>,
+    predicate: (String, usize),
+}
+impl Update {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+    pub fn parameters(&self) -> &[QueryParameter] {
+        &self.parameters
+    }
+    pub fn assignments(&self) -> &[(String, usize)] {
+        &self.assignments
+    }
+    pub fn predicate(&self) -> &(String, usize) {
+        &self.predicate
+    }
+    pub fn sql(&self) -> String {
+        let sets = self
+            .assignments
+            .iter()
+            .map(|(f, p)| format!("{} = ${p}", quote(f)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "UPDATE {} SET {sets} WHERE {} OPERATOR(pg_catalog.=) ${}",
+            qtable(&self.table),
+            quote(&self.predicate.0),
+            self.predicate.1
+        )
+    }
+}
+#[derive(Debug)]
+struct RawUpdate {
+    name: String,
+    params: Vec<(String, String)>,
+    model: String,
+    assignments: Vec<(String, String)>,
+    predicate: (String, String),
+    span: Span,
 }
 #[derive(Debug)]
 struct RawInsert {
@@ -470,6 +524,7 @@ impl Parser {
         let mut nominals = Vec::new();
         let mut queries = Vec::new();
         let mut inserts = Vec::new();
+        let mut updates = Vec::new();
         let mut invocation = None;
         let mut write_invocation = None;
         let mut handler = None;
@@ -589,7 +644,7 @@ impl Parser {
                     ));
                 }
                 queries.push(self.query()?);
-                if queries.len() + inserts.len() > MAX_QUERIES {
+                if queries.len() + inserts.len() + updates.len() > MAX_QUERIES {
                     return Err(err(
                         "DB-007",
                         "schema exceeds 64 queries",
@@ -615,10 +670,27 @@ impl Parser {
                     ));
                 }
                 inserts.push(self.insert()?);
-                if queries.len() + inserts.len() > MAX_QUERIES {
+                if queries.len() + inserts.len() + updates.len() > MAX_QUERIES {
                     return Err(err(
                         "DB-011",
                         "schema exceeds 64 combined query/insert plans",
+                        self.current().span.clone(),
+                    ));
+                }
+                self.eat(&T::Semi);
+            } else if matches!(&self.current().kind,T::Ident(n) if n=="update") {
+                if application || write {
+                    return Err(err(
+                        "DB-021",
+                        "UPDATE declarations are trusted host schema-only",
+                        self.current().span.clone(),
+                    ));
+                }
+                updates.push(self.update()?);
+                if queries.len() + inserts.len() + updates.len() > MAX_QUERIES {
+                    return Err(err(
+                        "DB-021",
+                        "schema exceeds 64 combined plans",
                         self.current().span.clone(),
                     ));
                 }
@@ -690,7 +762,7 @@ impl Parser {
             }
         }
         Ok((
-            resolve(nominals, models, queries, inserts)?,
+            resolve(nominals, models, queries, inserts, updates)?,
             invocation,
             write_invocation,
         ))
@@ -939,6 +1011,54 @@ impl Parser {
             span,
         })
     }
+    fn update(&mut self) -> Result<RawUpdate> {
+        let span = self.keyword("update")?;
+        let name = self.ident()?.0;
+        self.expect(&T::LParen, "'('")?;
+        let mut params = Vec::new();
+        loop {
+            let p = self.ident()?.0;
+            self.expect(&T::Colon, "':'")?;
+            let ty = self.ident()?.0;
+            params.push((p, ty));
+            if params.len() > MAX_PARAMS {
+                return Err(err("DB-021", "UPDATE exceeds 16 parameters", span));
+            }
+            if self.eat(&T::RParen) {
+                break;
+            }
+            self.expect(&T::Comma, "','")?;
+        }
+        self.expect(&T::LBrace, "'{'")?;
+        self.keyword("UPDATE")?;
+        let model = self.ident()?.0;
+        self.keyword("SET")?;
+        let binding = |p: &mut Self| -> Result<(String, String)> {
+            let field = p.ident()?.0;
+            p.expect(&T::Eq, "'='")?;
+            p.expect(&T::Colon, "':'")?;
+            let param = p.ident()?.0;
+            Ok((field, param))
+        };
+        let mut assignments = vec![binding(self)?];
+        while self.eat(&T::Comma) {
+            assignments.push(binding(self)?);
+            if assignments.len() > 15 {
+                return Err(err("DB-021", "UPDATE exceeds 15 SET fields", span));
+            }
+        }
+        self.keyword("WHERE")?;
+        let predicate = binding(self)?;
+        self.expect(&T::RBrace, "'}'")?;
+        Ok(RawUpdate {
+            name,
+            params,
+            model,
+            assignments,
+            predicate,
+            span,
+        })
+    }
     fn query(&mut self) -> Result<RawQuery> {
         let lookup = matches!(&self.current().kind,T::Ident(n) if n=="lookup");
         let span = self.keyword(if lookup { "lookup" } else { "query" })?;
@@ -1059,6 +1179,7 @@ fn resolve(
     raw: Vec<RawModel>,
     raw_queries: Vec<RawQuery>,
     raw_inserts: Vec<RawInsert>,
+    raw_updates: Vec<RawUpdate>,
 ) -> Result<Schema> {
     let mut nominals = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -1130,6 +1251,13 @@ fn resolve(
                 0..0,
             ));
         }
+    }
+    if !raw_updates.is_empty() && (tenant_scoped || outboxes > 0) {
+        return Err(err(
+            "DB-021",
+            "UPDATE plans are ordinary-only in this release",
+            0..0,
+        ));
     }
     let mut tenant_nominal: Option<String> = None;
     let mut models = Vec::new();
@@ -1613,6 +1741,91 @@ fn resolve(
     }
     inserts.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let mut updates = Vec::new();
+    for raw in raw_updates {
+        let fail = |s: String| err("DB-021", s, raw.span.clone());
+        if !logical_name(&raw.name) || !names.insert(raw.name.clone()) {
+            return Err(fail("invalid or duplicate UPDATE plan name".into()));
+        }
+        let model = models
+            .iter()
+            .find(|m| m.name == raw.model)
+            .ok_or_else(|| fail("unknown UPDATE model".into()))?;
+        let mut parameters = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (name, ty) in &raw.params {
+            if !logical_name(name) || !seen.insert(name.clone()) {
+                return Err(fail("invalid or duplicate UPDATE parameter".into()));
+            }
+            let ty = if let Some(scalar) = Scalar::from_name(ty) {
+                LogicalType {
+                    nominal: None,
+                    scalar,
+                }
+            } else if let Some(scalar) = nominals.get(ty) {
+                LogicalType {
+                    nominal: Some(ty.clone()),
+                    scalar: scalar.clone(),
+                }
+            } else {
+                return Err(fail(
+                    "unknown or unsupported nonnullable UPDATE parameter type".into(),
+                ));
+            };
+            parameters.push(QueryParameter {
+                name: name.clone(),
+                ty,
+            });
+        }
+        let mut used = BTreeSet::new();
+        let mut fields = BTreeSet::new();
+        let mut bind =
+            |(name, param): &(String, String), primary: bool| -> Result<(String, usize)> {
+                let field = model
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .ok_or_else(|| fail("unknown UPDATE field".into()))?;
+                if field.nullable || field.primary != primary {
+                    return Err(fail(if primary {
+                        "UPDATE WHERE must bind the nonnullable primary key".into()
+                    } else {
+                        "UPDATE SET requires nonnullable non-primary field".into()
+                    }));
+                }
+                let i = parameters
+                    .iter()
+                    .position(|p| p.name == *param)
+                    .ok_or_else(|| fail("unknown UPDATE parameter".into()))?;
+                if field.ty != parameters[i].ty {
+                    return Err(fail(
+                        "UPDATE binding must have exact logical type and nominal identity".into(),
+                    ));
+                }
+                used.insert(i);
+                Ok((name.clone(), i + 1))
+            };
+        let mut assignments = Vec::new();
+        for a in &raw.assignments {
+            if !fields.insert(&a.0) {
+                return Err(fail("duplicate UPDATE SET target".into()));
+            }
+            assignments.push(bind(a, false)?);
+        }
+        let predicate = bind(&raw.predicate, true)?;
+        if used.len() != parameters.len() {
+            return Err(fail("every UPDATE parameter must be used".into()));
+        }
+        updates.push(Update {
+            name: raw.name,
+            model: model.name.clone(),
+            table: model.table.clone(),
+            parameters,
+            assignments,
+            predicate,
+        });
+    }
+    updates.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Schema {
         nominals,
         models,
@@ -1620,6 +1833,7 @@ fn resolve(
         inserts,
         lookups,
         enqueues,
+        updates,
         tenant_nominal,
     })
 }
@@ -1663,6 +1877,12 @@ const DELIVERY_DDL:&str=concat!(
 impl Schema {
     pub fn tenant_nominal(&self) -> Option<&str> {
         self.tenant_nominal.as_deref()
+    }
+    pub fn has_updates(&self) -> bool {
+        !self.updates.is_empty()
+    }
+    pub fn updates(&self) -> &[Update] {
+        &self.updates
     }
     pub fn has_delivery(&self) -> bool {
         self.models.iter().any(|m| m.delivery)
@@ -2016,6 +2236,29 @@ impl Schema {
         if self.has_delivery() {
             json = json.replacen("xeo-postgresql-schema-v7", "xeo-postgresql-schema-v8", 1);
             json.push_str(",\n  \"delivery\": {\"table\":\"outbox_delivery\",\"generated\":true,\"event_table\":\"outbox_events\",\"event_fk\":\"__xeo_delivery_fk\",\"event_id\":\"UUID primary key\",\"attempt\":\"INTEGER 1..5\",\"lease_token\":\"UUID unique\",\"claimed_at\":\"TIMESTAMPTZ\",\"lease_until\":\"TIMESTAMPTZ\",\"acked_at\":\"Optional<TIMESTAMPTZ>\",\"max_attempts\":5,\"lease_seconds\":{\"min\":1,\"max\":300},\"clock\":\"PostgreSQL statement_timestamp for claim; clock_timestamp for final freshness and acknowledgement\",\"external_dispatch_supported\":false,\"native_execution_supported\":false}");
+        }
+        if self.has_updates() {
+            for old in [
+                "xeo-postgresql-schema-v1",
+                "xeo-postgresql-schema-v2",
+                "xeo-postgresql-schema-v3",
+                "xeo-postgresql-schema-v4",
+            ] {
+                json = json.replacen(old, "xeo-postgresql-schema-v9", 1);
+            }
+            json.push_str(",\n  \"updates\": [\n");
+            let rows=self.updates.iter().map(|q|{
+                let params=q.parameters().iter().enumerate().map(|(i,p)|{
+                    let nominal=p.ty.nominal.as_ref().map(|n|format!("\"{n}\"")).unwrap_or("null".into());
+                    let bounds=if let Scalar::Integer(n)=p.ty.scalar{format!("{{\"min\":\"{}\",\"max\":\"{}\",\"integral\":true}}",n.min(),n.max())}else{"null".into()};
+                    format!("{{\"name\":\"{}\",\"position\":{},\"type\":\"{}\",\"nominal\":{nominal},\"underlying\":\"{}\",\"postgres_type\":\"{}\",\"postgres_oid\":{},\"integer_bounds\":{bounds},\"nullable\":false}}",p.name,i+1,p.ty.name(),p.ty.scalar.logical_name(),p.ty.scalar.postgres_type(),p.ty.scalar.postgres_oid())
+                }).collect::<Vec<_>>().join(",");
+                let bindings=q.assignments().iter().map(|(f,p)|format!("{{\"field\":\"{f}\",\"parameter_position\":{p}}}")).collect::<Vec<_>>().join(",");
+                let (field,pos)=q.predicate();let sql=q.sql().replace('"',"\\\"");
+                format!("    {{\"name\":\"{}\",\"model\":\"{}\",\"table\":\"{}\",\"sql\":\"{sql}\",\"parameters\":[{params}],\"assignments\":[{bindings}],\"primary_predicate\":{{\"field\":\"{field}\",\"parameter_position\":{pos}}},\"expected_affected_rows\":1,\"requires_transaction\":true,\"read_write_transaction_required\":true,\"required_capability\":\"Update\",\"execution_supported\":false}}",q.name(),q.model(),q.table())
+            }).collect::<Vec<_>>();
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n  ]");
         }
         json.push_str("\n}\n");
         json
@@ -2864,7 +3107,7 @@ pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
         i: 4,
     }
     .parse(false, false)?;
-    if schema.is_tenant_scoped() || schema.has_outbox() {
+    if schema.is_tenant_scoped() || schema.has_outbox() || schema.has_updates() {
         return Err(bad(
             "tenant or outbox native execution is not supported in this profile",
         ));
@@ -3389,7 +3632,8 @@ fn parse_ordered_profile(source: &str, tenant: bool, outbox: bool) -> Result<Ord
     let mut st = tokens[..first].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
-    if schema.has_outbox() != outbox || schema.is_tenant_scoped() != tenant {
+    if schema.has_updates() || schema.has_outbox() != outbox || schema.is_tenant_scoped() != tenant
+    {
         return Err(bad(
             "schema requires matching explicit tenant, outbox or ordinary plan",
         ));

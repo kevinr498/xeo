@@ -7,6 +7,7 @@ use tenant_catalog::rows;
 
 const ROLE:&[u8]=b"SELECT r.rolcanlogin,NOT r.rolinherit,NOT EXISTS(SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member=r.oid OR m.roleid=r.oid),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_shdepend d WHERE d.refclassid='pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid=r.oid AND d.deptype='o' AND (d.dbid=0 OR d.dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()))),NOT pg_catalog.has_database_privilege(CURRENT_USER,pg_catalog.current_database(),'CREATE,TEMP,CONNECT WITH GRANT OPTION'),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace n WHERE pg_catalog.has_schema_privilege(CURRENT_USER,n.oid,'CREATE,USAGE WITH GRANT OPTION')),NOT pg_catalog.has_parameter_privilege(CURRENT_USER,'session_replication_role','SET'),pg_catalog.current_setting('session_replication_role')='origin',pg_catalog.current_setting('row_security')='on' FROM pg_catalog.pg_roles r WHERE r.rolname=CURRENT_USER AND SESSION_USER::text=$1 AND CURRENT_USER::text=$1\0";
 const TABLE:&[u8]=b"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE,DELETE,REFERENCES,TRIGGER,TRUNCATE,MAINTAIN,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'UPDATE,REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='S' AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_sequence_privilege(CURRENT_USER,c.oid,'USAGE,UPDATE,SELECT WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND (c.relrowsecurity OR c.relforcerowsecurity OR EXISTS(SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid)))\0";
+const UPDATE_TABLE:&[u8]=b"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'UPDATE,DELETE,REFERENCES,TRIGGER,TRUNCATE,MAINTAIN,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='S' AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_sequence_privilege(CURRENT_USER,c.oid,'USAGE,UPDATE,SELECT WITH GRANT OPTION')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND (c.relrowsecurity OR c.relforcerowsecurity OR EXISTS(SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid=c.oid)))\0";
 fn all_true(actual: Vec<Vec<String>>, count: usize) -> Result<()> {
     if actual.len() != 1 || actual[0].len() != count || !actual[0].iter().all(|v| v == "t") {
         return Err(Error::Begin);
@@ -49,6 +50,9 @@ pub(super) fn verify(
 ) -> Result<()> {
     verify_base(c, a)?;
     all_true(rows(c, TABLE, &[]).map_err(|_| Error::Begin)?, 4)?;
+    verify_reservations(c, outbox, delivery)
+}
+fn verify_reservations(c: &Connection, outbox: bool, delivery: bool) -> Result<()> {
     let reserved=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_events')\0",&[]).map_err(|_|Error::Begin)?;
     if reserved != [vec![if outbox { "t" } else { "f" }]] {
         return Err(Error::Begin);
@@ -56,6 +60,24 @@ pub(super) fn verify(
 
     let ledger=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_delivery')\0",&[]).map_err(|_|Error::Begin)?;
     if ledger != [vec![if delivery { "t" } else { "f" }]] {
+        return Err(Error::Begin);
+    }
+    Ok(())
+}
+pub(super) fn verify_update(
+    c: &Connection,
+    a: &ApprovedLoopback,
+    expected: &std::collections::BTreeSet<(String, String)>,
+) -> Result<()> {
+    verify_base(c, a)?;
+    all_true(rows(c, UPDATE_TABLE, &[]).map_err(|_| Error::Begin)?, 4)?;
+    verify_reservations(c, false, false)?;
+    let actual=rows(c,b"SELECT n.nspname::text,c.relname::text,x.attname::text FROM pg_catalog.pg_attribute x JOIN pg_catalog.pg_class c ON c.oid=x.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND x.attnum>0 AND NOT x.attisdropped AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_column_privilege(CURRENT_USER,c.oid,x.attnum,'UPDATE') ORDER BY n.nspname::text COLLATE \"C\",c.relname::text COLLATE \"C\",x.attname::text COLLATE \"C\"\0",&[]).map_err(|_|Error::Begin)?;
+    let expected = expected
+        .iter()
+        .map(|(t, f)| vec!["public".into(), t.clone(), f.clone()])
+        .collect::<Vec<Vec<String>>>();
+    if actual != expected {
         return Err(Error::Begin);
     }
     Ok(())

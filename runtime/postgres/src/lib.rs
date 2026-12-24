@@ -195,7 +195,7 @@ impl ApprovedWritePair {
         first: &str,
         second: &str,
     ) -> std::result::Result<Self, WriteError> {
-        if schema.is_tenant_scoped() || schema.has_outbox() {
+        if schema.is_tenant_scoped() || schema.has_outbox() || schema.has_updates() {
             return Err(WriteError::Approval);
         }
         if first == second {
@@ -239,7 +239,7 @@ impl ApprovedReadInsert {
         lookup: &str,
         insert: &str,
     ) -> Result<Self> {
-        if schema.is_tenant_scoped() || schema.has_outbox() {
+        if schema.is_tenant_scoped() || schema.has_outbox() || schema.has_updates() {
             return Err(Error::Configuration);
         }
         let lookup = schema
@@ -268,6 +268,8 @@ pub enum MixedFailure {
     RequiredRowMissing,
     InsertBinding(Error),
     InsertStatement(WriteReason),
+    UpdateBinding(Error),
+    UpdateStatement(WriteReason),
     SerializationFailure,
     TenantMismatch,
     OutOfOrder,
@@ -314,12 +316,14 @@ pub enum StepKind {
     Lookup,
     Insert,
     Enqueue,
+    Update,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepSpec<'a> {
     Lookup(&'a str),
     Insert(&'a str),
     Enqueue(&'a str),
+    Update(&'a str),
 }
 pub const MAX_TRANSACTION_STEPS: usize = 16;
 #[derive(Clone)]
@@ -328,6 +332,7 @@ enum PlanStep {
     Lookup(xeo_compiler::db::Lookup),
     Insert(xeo_compiler::db::Insert),
     Enqueue(xeo_compiler::db::Enqueue),
+    Update(xeo_compiler::db::Update),
 }
 impl PlanStep {
     fn kind(&self) -> StepKind {
@@ -335,6 +340,7 @@ impl PlanStep {
             Self::Lookup(_) => StepKind::Lookup,
             Self::Insert(_) => StepKind::Insert,
             Self::Enqueue(_) => StepKind::Enqueue,
+            Self::Update(_) => StepKind::Update,
         }
     }
 }
@@ -343,6 +349,7 @@ pub enum PlanApprovalError {
     Length,
     RequiresMixedKinds,
     RequiresFinalEnqueue,
+    RequiresUpdateAndOther,
     UnknownStep { step: usize, kind: StepKind },
     Configuration,
 }
@@ -364,7 +371,7 @@ impl ApprovedTransactionPlan {
         schema: &xeo_compiler::db::Schema,
         specs: &[StepSpec<'_>],
     ) -> std::result::Result<Self, PlanApprovalError> {
-        if schema.is_tenant_scoped() {
+        if schema.is_tenant_scoped() || schema.has_updates() {
             return Err(PlanApprovalError::Configuration);
         }
         let steps = resolve_plan_steps(schema, specs)?;
@@ -446,6 +453,7 @@ fn resolve_plan_steps(
                         .clone(),
                 )
             }
+            StepSpec::Update(_) => return Err(PlanApprovalError::Configuration),
         };
         steps.push(step);
     }
@@ -458,6 +466,91 @@ fn resolve_plan_steps(
     }
 
     Ok(steps)
+}
+/// Explicit separate authority for fixed ordinary UPDATE-bearing plans.
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedUpdatePlan {
+    endpoint: ApprovedLoopback,
+    schema: xeo_compiler::db::Schema,
+    steps: Vec<PlanStep>,
+    update_columns: std::collections::BTreeSet<(String, String)>,
+}
+impl ApprovedUpdatePlan {
+    pub fn new(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[StepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        if !schema.has_updates() || schema.has_outbox() || schema.is_tenant_scoped() {
+            return Err(PlanApprovalError::Configuration);
+        }
+        if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
+            return Err(PlanApprovalError::Length);
+        }
+        let mut steps = Vec::new();
+        let mut columns = std::collections::BTreeSet::new();
+        let mut other = false;
+        for (i, spec) in specs.iter().enumerate() {
+            let missing = |kind| PlanApprovalError::UnknownStep { step: i + 1, kind };
+            let step = match *spec {
+                StepSpec::Lookup(name) => {
+                    other = true;
+                    PlanStep::Lookup(
+                        schema
+                            .lookups()
+                            .iter()
+                            .find(|p| p.name() == name)
+                            .ok_or_else(|| missing(StepKind::Lookup))?
+                            .clone(),
+                    )
+                }
+                StepSpec::Insert(name) => {
+                    other = true;
+                    PlanStep::Insert(
+                        schema
+                            .inserts()
+                            .iter()
+                            .find(|p| p.name() == name)
+                            .ok_or_else(|| missing(StepKind::Insert))?
+                            .clone(),
+                    )
+                }
+                StepSpec::Update(name) => {
+                    let p = schema
+                        .updates()
+                        .iter()
+                        .find(|p| p.name() == name)
+                        .ok_or_else(|| missing(StepKind::Update))?;
+                    for (field, _) in p.assignments() {
+                        columns.insert((p.table().to_owned(), field.clone()));
+                    }
+                    PlanStep::Update(p.clone())
+                }
+                StepSpec::Enqueue(_) => return Err(PlanApprovalError::Configuration),
+            };
+            steps.push(step);
+        }
+        if !other || columns.is_empty() {
+            return Err(PlanApprovalError::RequiresUpdateAndOther);
+        }
+        let endpoint = ApprovedLoopback::new(port, database, role, ca)
+            .map_err(|_| PlanApprovalError::Configuration)?;
+        Ok(Self {
+            endpoint,
+            schema: schema.clone(),
+            steps,
+            update_columns: columns,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+    pub fn step_kind(&self, index: usize) -> Option<StepKind> {
+        self.steps.get(index).map(PlanStep::kind)
+    }
 }
 /// Explicit trusted host assertion that the caller has authorized this UUID.
 /// This constructor does not authenticate an application user.
@@ -507,14 +600,14 @@ impl ApprovedTenantPlan {
         schema: &xeo_compiler::db::Schema,
         specs: &[StepSpec<'_>],
     ) -> std::result::Result<Self, PlanApprovalError> {
-        if !schema.is_tenant_scoped() || schema.has_outbox() {
+        if !schema.is_tenant_scoped() || schema.has_outbox() || schema.has_updates() {
             return Err(PlanApprovalError::Configuration);
         }
         let steps = resolve_plan_steps(schema, specs)?;
         if steps.iter().any(|p| match p {
             PlanStep::Lookup(q) => q.tenant_parameter().is_none(),
             PlanStep::Insert(q) => q.tenant_parameter().is_none(),
-            PlanStep::Enqueue(_) => true,
+            PlanStep::Enqueue(_) | PlanStep::Update(_) => true,
         }) {
             return Err(PlanApprovalError::Configuration);
         }
@@ -583,21 +676,25 @@ pub struct PlanReceipt {
     lookups: usize,
     inserts: usize,
     enqueues: usize,
+    updates: usize,
     recycled: bool,
 }
 impl PlanReceipt {
     pub fn lookups(&self) -> usize {
         self.lookups
     }
-    /// Total successful row insertions, including committed enqueue rows.
+    /// Total successful row mutations, including committed enqueue and UPDATE rows.
     pub fn affected_rows(&self) -> usize {
-        self.inserts + self.enqueues
+        self.inserts + self.enqueues + self.updates
     }
     pub fn business_inserts(&self) -> usize {
         self.inserts
     }
     pub fn enqueued(&self) -> usize {
         self.enqueues
+    }
+    pub fn updated_rows(&self) -> usize {
+        self.updates
     }
 
     /// True only if the already confirmed transaction's connection passed
@@ -606,7 +703,7 @@ impl PlanReceipt {
         self.recycled
     }
     pub fn completed(&self) -> usize {
-        self.lookups + self.inserts + self.enqueues
+        self.lookups + self.inserts + self.enqueues + self.updates
     }
 }
 /// Bounded local synchronous pool policy. No minimum idle connections or
@@ -877,9 +974,9 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
-    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_write, migrate,
-    migration_status, read, write_pair, ApprovedMigration, MigrationError, MigrationFailure,
-    MigrationReceipt, OwnedTransactionPlan, ReadInsertTransaction, TenantPool,
+    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_update_plan, begin_write,
+    migrate, migration_status, read, write_pair, ApprovedMigration, MigrationError,
+    MigrationFailure, MigrationReceipt, OwnedTransactionPlan, ReadInsertTransaction, TenantPool,
     TenantTransactionPlan, WriteTransaction,
 };
 
@@ -1262,6 +1359,95 @@ mod outbox_approval_tests {
         assert!(approve(&steps).is_ok());
         steps.insert(0, Insert("add_invoice"));
         assert!(matches!(approve(&steps), Err(PlanApprovalError::Length)));
+        std::fs::remove_file(ca).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod update_approval_tests {
+    use super::*;
+    use StepSpec::*;
+    #[test]
+    fn separate_update_authority_and_exact_approved_set_union() {
+        let s = xeo_compiler::db::parse_schema(include_str!(
+            "../../../examples/postgresql_update/billing.xeo"
+        ))
+        .unwrap();
+        let ca = std::env::temp_dir().join(format!("xeo-update-approval-{}", std::process::id()));
+        std::fs::write(&ca, "fixture").unwrap();
+        let approve = |steps: &[StepSpec<'_>]| {
+            ApprovedUpdatePlan::new(1, "testdb", "updater", &ca, &s, steps)
+        };
+        let a = approve(&[
+            Lookup("obtain_invoice"),
+            Update("revise_invoice"),
+            Update("revise_number"),
+        ])
+        .unwrap();
+        assert_eq!(a.len(), 3);
+        assert_eq!(a.step_kind(1), Some(StepKind::Update));
+        assert_eq!(
+            a.update_columns.iter().cloned().collect::<Vec<_>>(),
+            [
+                ("invoices".into(), "cents".into()),
+                ("invoices".into(), "number".into())
+            ]
+        );
+        let a = approve(&[
+            Update("revise_invoice"),
+            Update("revise_invoice"),
+            Lookup("obtain_invoice"),
+        ])
+        .unwrap();
+        assert_eq!(a.update_columns.len(), 1);
+        for steps in [
+            vec![Lookup("obtain_invoice"), Insert("add_invoice")],
+            vec![Update("revise_invoice"), Update("revise_number")],
+            vec![Update("add_invoice"), Lookup("obtain_invoice")],
+            vec![Insert("add_invoice"), Enqueue("revise_invoice")],
+        ] {
+            assert!(approve(&steps).is_err());
+        }
+        assert!(matches!(
+            ApprovedTransactionPlan::new(
+                1,
+                "testdb",
+                "updater",
+                &ca,
+                &s,
+                &[Lookup("obtain_invoice"), Update("revise_invoice")]
+            ),
+            Err(PlanApprovalError::Configuration)
+        ));
+        assert!(matches!(
+            ApprovedWritePair::new(
+                1,
+                "testdb",
+                "updater",
+                &ca,
+                &s,
+                "add_invoice",
+                "revise_invoice"
+            ),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedReadInsert::new(
+                1,
+                "testdb",
+                "updater",
+                &ca,
+                &s,
+                "obtain_invoice",
+                "add_invoice"
+            ),
+            Err(Error::Configuration)
+        ));
+        let mut many = vec![Update("revise_invoice"); 15];
+        many.push(Lookup("obtain_invoice"));
+        assert!(approve(&many).is_ok());
+        many.push(Lookup("obtain_invoice"));
+        assert!(matches!(approve(&many), Err(PlanApprovalError::Length)));
         std::fs::remove_file(ca).unwrap();
     }
 }

@@ -387,6 +387,45 @@ impl Connection {
         }
         Ok(())
     }
+    fn update_mixed(&self, bound: &BoundInsert) -> std::result::Result<(), MixedFailure> {
+        if self.status() != PQTRANS_INTRANS {
+            return Err(MixedFailure::UpdateStatement(WriteReason::Other));
+        }
+        let vals = bound.values.iter().map(|v| v.as_ptr()).collect::<Vec<_>>();
+        let r = Reply(
+            NonNull::new(unsafe {
+                PQexecParams(
+                    self.ptr(),
+                    bound.sql.as_ptr(),
+                    bound.oids.len() as c_int,
+                    bound.oids.as_ptr(),
+                    vals.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            })
+            .ok_or(MixedFailure::UpdateStatement(WriteReason::Other))?,
+        );
+        let p = r.0.as_ptr();
+        if unsafe { PQresultStatus(p) } != PGRES_COMMAND_OK {
+            // Never expose server error messages, details or data values.
+            let sqlstate = unsafe { PQresultErrorField(p, b'C' as c_int) };
+            return Err(if equal(sqlstate, b"40001") {
+                MixedFailure::SerializationFailure
+            } else {
+                MixedFailure::UpdateStatement(classify_sqlstate(sqlstate))
+            });
+        }
+        if !equal(unsafe { PQcmdStatus(p) }, b"UPDATE 1") || !equal(unsafe { PQcmdTuples(p) }, b"1")
+        {
+            return Err(MixedFailure::UpdateStatement(WriteReason::AffectedRows));
+        }
+        if self.status() != PQTRANS_INTRANS {
+            return Err(MixedFailure::UpdateStatement(WriteReason::Other));
+        }
+        Ok(())
+    }
     fn query(&self, q: &Query, params: &[TypedValue]) -> Result<Vec<Row>> {
         self.query_mixed(
             &q.sql(),
@@ -512,7 +551,7 @@ pub fn read(
     query_name: &str,
     params: &[TypedValue],
 ) -> Result<Vec<Row>> {
-    if schema.is_tenant_scoped() || schema.has_outbox() {
+    if schema.is_tenant_scoped() || schema.has_outbox() || schema.has_updates() {
         return Err(Error::Configuration);
     }
     let q = schema
@@ -1333,6 +1372,73 @@ pub fn begin_transaction_plan(
         },
     })
 }
+/// Separate ordinary UPDATE authority; actual Serializable transaction and
+/// exact live column grants/catalog before exposing a mutable handle.
+pub fn begin_update_plan(
+    approved: &ApprovedUpdatePlan,
+    password: &Password,
+) -> PlanResult<OwnedTransactionPlan> {
+    let c = begin_serializable(
+        &approved.endpoint,
+        password,
+        "xeo-experimental-update-plan",
+        false,
+        false,
+        false,
+    )
+    .map_err(|e| match e {
+        MixedError::Connect(e) => PlanError::Connect(e),
+        MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
+        _ => unreachable!("private begin errors"),
+    })?;
+    let guard = (|| {
+        application_role::verify_update(&c, &approved.endpoint, &approved.update_columns)?;
+        for (t, m) in approved.schema.models().iter().enumerate() {
+            let select = approved
+                .steps
+                .iter()
+                .any(|s| matches!(s,PlanStep::Lookup(p) if p.table()==m.table));
+            let insert = approved
+                .steps
+                .iter()
+                .any(|s| matches!(s,PlanStep::Insert(p) if p.table()==m.table));
+            let update = approved
+                .steps
+                .iter()
+                .any(|s| matches!(s,PlanStep::Update(p) if p.table()==m.table));
+            if !(select || insert || update) {
+                continue;
+            }
+            // Narrow column UPDATE does not grant explicit table-wide write
+            // lock authority; ACCESS SHARE for update-only targets.
+            lock_outbox_target(&c, &m.table, insert)?;
+            tenant_catalog::verify_table(
+                &c,
+                &approved.schema,
+                t,
+                m,
+                select,
+                insert,
+                tenant_catalog::CatalogMode::UpdateBusiness,
+            )
+            .map_err(|_| Error::Begin)?;
+        }
+        Ok::<(), Error>(())
+    })();
+    if guard.is_err() {
+        return Err(PlanError::Begin {
+            cleanup_confirmed: c.rollback(true).is_ok(),
+        });
+    }
+    Ok(OwnedTransactionPlan {
+        steps: approved.steps.clone(),
+        tenant: None,
+        state: PlanState::Active {
+            connection: PlanConnection::Direct(c),
+            completed: 0,
+        },
+    })
+}
 impl OwnedTransactionPlan {
     pub fn completed(&self) -> usize {
         match &self.state {
@@ -1475,6 +1581,14 @@ impl OwnedTransactionPlan {
             _ => Err(MixedFailure::OutOfOrder),
         })
     }
+    pub fn update_next(&mut self, params: &[TypedValue]) -> PlanResult<()> {
+        self.checked_step(StepKind::Update, |c, step| match step {
+            PlanStep::Update(p) => bind_sealed_insert(p.parameters(), p.sql(), params)
+                .map_err(MixedFailure::UpdateBinding)
+                .and_then(|b| c.update_mixed(&b)),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
     pub fn commit(self) -> PlanResult<PlanReceipt> {
         match self.state {
             PlanState::Failed {
@@ -1518,11 +1632,17 @@ impl OwnedTransactionPlan {
                     .iter()
                     .filter(|s| s.kind() == StepKind::Enqueue)
                     .count();
+                let updates = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.kind() == StepKind::Update)
+                    .count();
                 let recycled = connection.finish_committed();
                 Ok(PlanReceipt {
                     lookups,
-                    inserts: completed - lookups - enqueues,
+                    inserts: completed - lookups - enqueues - updates,
                     enqueues,
+                    updates,
                     recycled,
                 })
             }
