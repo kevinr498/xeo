@@ -218,3 +218,11 @@ writes or external traffic are part of the fixture. Package/toolchain
 retrieval is separate from isolated data-plane testing. Kernel/module
 availability and the runner privilege model can block the gate; it must
 fail rather than fall back to a host namespace or simulate a pass.
+
+The hosted fixture alone accepts inherited forwarding-enabled defaults only
+in its freshly created, fd-pinned, disconnected gateway namespace: it checks
+that only loopback exists and no nonlocal IPv4 or IPv6 route exists in any
+routing table, records inherited settings, disables both forwarding controls
+before attaching links, and verifies zero plus unchanged sibling, outer and
+host forwarding readbacks. This is test initialization, not permission to
+disable forwarding on an existing or attached gateway.

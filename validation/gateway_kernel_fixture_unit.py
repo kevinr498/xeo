@@ -38,6 +38,45 @@ def main():
     refused(lambda:fixture.set_sys(NeverExecute(),"/proc/sys/kernel/hostname","unsafe"))
     # This run is not a hosted CI privilege path, so refuse at the outer guard.
     refused(lambda:fixture.run_outer(argparse.Namespace(compiler=None,tools=None,evidence=None)))
+    # Test inherited enabled forwarding with a disconnected namespace, and
+    # prove that link/route contamination is rejected before any write.
+    import json
+    from unittest.mock import patch
+    class StubNamespace:
+        host_net,outer="net:[host]","net:[outer]"
+        def __init__(self,token,links=None,routes=None):
+            self.token=token
+            self.links=links if links is not None else [{"ifname":"lo","flags":["LOOPBACK"]}]
+            self.routes=routes if routes is not None else []
+            self.forwarding=["1","1"]
+        def run(self,args,**_kw):
+            if args==["/usr/bin/readlink","/proc/self/ns/net"]: return self.token
+            if args==[fixture.IP,"-j","link","show"]: return json.dumps(self.links)
+            if args in ([fixture.IP,"-4","-j","route","show","table","all"],[fixture.IP,"-6","-j","route","show","table","all"]):
+                return json.dumps(self.routes if args[1]=="-4" else [])
+            raise AssertionError("unexpected command")
+    g,l,w=[StubNamespace("net:["+k+"]") for k in ("g","l","w")]
+    writes=[]
+    def state(ns=None): return list(ns.forwarding) if ns is not None else ["1","0"]
+    def write(ns,path,value):
+        assert ns is g and value==0
+        writes.append(path)
+        ns.forwarding[fixture.FORWARDING.index(path)]=str(value)
+    with patch.object(fixture,"forwarding_state",state),patch.object(fixture,"set_sys",write):
+        base={"checks":{}}
+        fixture.initialize_disconnected_forwarding(g,l,w,base)
+        assert writes==list(fixture.FORWARDING)
+        assert base["initial_forwarding_inherited"]==["1","1"] and base["initial_forwarding_after"]==["0","0"]
+        assert base["initial_sibling_forwarding_after"]==[["1","1"],["1","1"]]
+        assert base["initial_outer_forwarding_after"]==["1","0"]
+        assert base["checks"]["disconnected_gateway_forwarding_disabled"] is True
+        for bad in (StubNamespace("net:[g]",links=[{"ifname":"lo","flags":["LOOPBACK"]},{"ifname":"eth0"}]),
+                    StubNamespace("net:[g]",routes=[{"dst":"default","dev":"eth0","gateway":"192.0.2.1"}]),
+                    StubNamespace("net:[g]",routes=[{"dst":"192.0.2.1","dev":"lo","type":"local"}]),
+                    StubNamespace("net:[host]")):
+            writes.clear()
+            refused(lambda:fixture.initialize_disconnected_forwarding(bad,l,w,{"checks":{}}))
+            assert writes==[]
     from types import SimpleNamespace
     r=fixture.public_receipt(
         {"status":"failed","phase":"isolated-receipt","isolated_exit":1,"error":"kernel failed",

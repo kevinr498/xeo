@@ -7,6 +7,7 @@ fd-pinned namespace entry. No local fallback, no customer data or real NIC.
 """
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ NSENTER = "/usr/bin/nsenter"
 UNSHARE = "/usr/bin/unshare"
 GLOBAL_NAMES = ("nf_conntrack_max", "nf_conntrack_buckets", "nf_conntrack_expect_max")
 LOOSE = "/proc/sys/net/netfilter/nf_conntrack_tcp_loose"
+FORWARDING = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
 ALLOWED_SYSCTLS = {
     "/proc/sys/net/ipv4/ip_forward",
     "/proc/sys/net/ipv6/conf/all/forwarding",
@@ -129,6 +131,7 @@ def public_receipt(base,result):
             k for k in checks if isinstance(k,str) and re.fullmatch(r"[a-z0-9_]{1,80}",k)
         )[:32] if isinstance(checks,dict) else []
     receipt["global_conntrack_unchanged"]=base.get("global_conntrack_unchanged",False) is True
+    receipt["host_forwarding_unchanged"]=base.get("host_forwarding_unchanged",False) is True
     receipt["host_tcp_loose_unchanged"]=base.get("host_tcp_loose_unchanged",False) is True
     if base["status"]!="passed":
         receipt["phase"]=base.get("phase","outer")
@@ -160,13 +163,14 @@ def run_outer(a):
     _, plan = verify_plan(plan_dir)
     tokens = {k: ns_token(k) for k in ("net", "mnt", "pid")}
     global_before = host_globals()
+    host_forwarding_before = forwarding_state()
     loose_before = Path(LOOSE).read_text().strip()
     require(loose_before in ("0", "1"), "unexpected host tcp_loose state")
     base = dict(format="xeo-gateway-kernel-fixture-v1", source_commit=os.environ.get("GITHUB_SHA"),
                 compiler_sha256=sha(compiler.read_bytes()), policy_sha256=POLICY_SHA,
                 nft_rules_sha256=NFT_SHA, plan_sha256=plan["plan_sha256"],
                 host_namespace=tokens, host_conntrack_before=global_before,
-                host_tcp_loose_before=loose_before, deployment_ready=False,
+                host_tcp_loose_before=loose_before, host_forwarding_before=host_forwarding_before, deployment_ready=False,
                 conntrack_limit_enforced=False, test_only=True, status="failed",phase="isolated-launch")
     result = None
     try:
@@ -190,9 +194,11 @@ def run_outer(a):
         try:
             base["host_conntrack_after"] = host_globals()
             base["host_tcp_loose_after"] = Path(LOOSE).read_text().strip()
+            base["host_forwarding_after"] = forwarding_state()
+            base["host_forwarding_unchanged"] = base["host_forwarding_after"] == host_forwarding_before
             base["global_conntrack_unchanged"] = base["host_conntrack_after"] == global_before
             base["host_tcp_loose_unchanged"] = base["host_tcp_loose_after"] == loose_before
-            if not base["global_conntrack_unchanged"] or not base["host_tcp_loose_unchanged"]:
+            if not all(base[k] for k in ("global_conntrack_unchanged","host_tcp_loose_unchanged","host_forwarding_unchanged")):
                 base["status"] = "failed"
                 base["error"] = "host readback changed; no deployment approval"
         except Exception as e:
@@ -277,6 +283,48 @@ def set_sys(ns,path,value):
         "if p.read_text().strip()!=sys.argv[3]: raise SystemExit('sysctl readback mismatch')\n"
     )
     ns.run([PYTHON,"-c",code,ns.token,path,str(value)])
+
+def forwarding_state(ns=None):
+    values=[get_sys(ns,p) if ns is not None else Path(p).read_text().strip() for p in FORWARDING]
+    require(all(v in ("0","1") for v in values),"unexpected forwarding sysctl state")
+    return values
+
+def require_disconnected_gateway(g):
+    # A newly created, pinned G may inherit enabled forwarding defaults.
+    # Only permit resetting them while the namespace has no non-loopback
+    # interfaces and no nonlocal route in *any* IPv4/IPv6 routing table.
+    require(g.run(["/usr/bin/readlink","/proc/self/ns/net"]).strip()==g.token
+            and g.token not in (g.host_net,g.outer),"wrong initial gateway namespace")
+    links=json.loads(g.run([IP,"-j","link","show"]))
+    require(len(links)==1 and links[0].get("ifname")=="lo"
+            and "LOOPBACK" in links[0].get("flags",[]),"gateway not disconnected (non-loopback link)")
+    for family,loopback in (("-4",ipaddress.ip_network("127.0.0.0/8")),("-6",ipaddress.ip_network("::1/128"))):
+        routes=json.loads(g.run([IP,family,"-j","route","show","table","all"]))
+        for route in routes:
+            require(route.get("type") in ("local","broadcast") and route.get("dev")=="lo"
+                    and "gateway" not in route and "nexthops" not in route
+                    and ipaddress.ip_network(route.get("dst","default"),strict=False).subnet_of(loopback),
+                    "gateway contains nonlocal route before forwarding reset")
+
+def initialize_disconnected_forwarding(g,l,w,base):
+    require_disconnected_gateway(g)
+    inherited=forwarding_state(g)
+    siblings_before=[forwarding_state(n) for n in (l,w)]
+    outer_before=forwarding_state()
+    base["initial_forwarding_inherited"]=inherited
+    base["initial_sibling_forwarding"]=siblings_before
+    base["initial_outer_forwarding"]=outer_before
+    for path in FORWARDING:
+        set_sys(g,path,0)
+    require(forwarding_state(g)==["0","0"],"gateway forwarding not initially disabled")
+    require_disconnected_gateway(g)
+    require([forwarding_state(n) for n in (l,w)]==siblings_before
+            and forwarding_state()==outer_before,"initial reset changed other namespace forwarding")
+    base["initial_forwarding_after"]=forwarding_state(g)
+    base["initial_sibling_forwarding_after"]=[forwarding_state(n) for n in (l,w)]
+    base["initial_outer_forwarding_after"]=forwarding_state()
+    base["checks"]["disconnected_gateway_forwarding_disabled"]=True
+    return siblings_before,outer_before
 
 def list_rules(ns,tools):
     return json.loads(ns.run(tool_cmd(tools,"nft","-j","list","ruleset")))
@@ -435,7 +483,7 @@ def isolated(a):
             base["fixture_netns"]={n.name:n.token for n in namespaces}
             require(len(excluded)==5,"fixture namespace aliases")
             base["phase"]="initial-gateway-state"
-            require(get_sys(g,"/proc/sys/net/ipv4/ip_forward")=="0","gateway forwarding not initially disabled")
+            sibling_forwarding,outer_forwarding=initialize_disconnected_forwarding(g,l,w,base)
             require(not tables(list_rules(g,tools)),"initial gateway ruleset not empty")
             # nft check runs actual kernel/parser inside G; never host.
             base["phase"]="kernel-syntax-check"
@@ -490,7 +538,7 @@ def isolated(a):
             base["checks"]["exact_new_tables_and_duplicate_denial"]=True
             base["phase"]="isolated-link-and-route-setup"
             setup_links(outer,g,l,w)
-            require(get_sys(g,"/proc/sys/net/ipv4/ip_forward")=="0","forwarding changed before test gate")
+            require(forwarding_state(g)==["0","0"],"forwarding changed before test gate")
             # Test fixture only; deployment remains false because the global
             # conntrack ceiling is not adjustable in an isolated namespace.
             base["phase"]="isolated-forwarding-and-spoof-controls"
@@ -585,6 +633,11 @@ def isolated(a):
             base["observed_conntrack_count"]=int(get_sys(g,"/proc/sys/net/netfilter/nf_conntrack_count"))
             require({n:get_sys(g,"/proc/sys/net/netfilter/"+n) for n in GLOBAL_NAMES}==host_global,
                     "global conntrack value changed inside fixture")
+            require([forwarding_state(n) for n in (l,w)]==sibling_forwarding
+                    and forwarding_state()==outer_forwarding,"fixture changed other namespace forwarding")
+            base["final_sibling_forwarding"]=[forwarding_state(n) for n in (l,w)]
+            base["final_outer_forwarding"]=forwarding_state()
+            base["checks"]["other_namespace_forwarding_unchanged"]=True
             base["status"]="passed"
     except Exception as e:
         base["error"]=str(e)
