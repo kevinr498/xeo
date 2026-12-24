@@ -350,6 +350,11 @@ impl Parser {
                 }
             }
         }
+        let ensures = if self.eat(&T::Ensures) {
+            Some(self.expression(0)?)
+        } else {
+            None
+        };
         let body = self.block()?;
         let end = self.tokens[self.i - 1].span.end;
         Ok(Function {
@@ -358,6 +363,7 @@ impl Parser {
             args,
             result,
             throws,
+            ensures,
             body,
             span: start..end,
         })

@@ -2255,3 +2255,50 @@ fn native_site_keeps_same_exact_kernel_authority() {
         assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "fd{fd}");
     }
 }
+
+#[test]
+fn native_verified_functions_agree_with_all_finite_valuations() {
+    let src = r#"import std.io
+        fn fits(a:UInt8,b:UInt8)->Bool
+            ensures result == (UInt16(a)+UInt16(b)<=255)
+        {return a<=255-b}
+        fn signed_rem(a:Int8)->Int8 ensures result == Int8(Int16(a)%3) {return a%3}
+        fn guarded(x:UInt8)->Bool ensures result {return x==0 || 255/x>0}
+        fn flip(x:Bool)->Bool ensures result != x {return !x}
+        fn main(){
+            var a:UInt16=0
+            var pairs:UInt32=0
+            while a<256{
+                var b:UInt16=0
+                while b<256{
+                    if fits(UInt8(a),UInt8(b)) != (a+b<=255){io.println("mismatch");return;}
+                    pairs+=1
+                    b+=1
+                }
+                if !guarded(UInt8(a)){io.println("guard mismatch");return;}
+                a+=1
+            }
+            var s:Int16=-128
+            var signed:UInt16=0
+            while s<=127{
+                if Int16(signed_rem(Int8(s))) != s%3 {io.println("signed mismatch");return;}
+                signed+=1
+                s+=1
+            }
+            if flip(true) || !flip(false){io.println("Bool mismatch");return;}
+            io.println(pairs)
+            io.println(signed)
+            io.println("verified native differential complete")
+        }"#;
+    let (ir, asm) = assembly(src).unwrap();
+    assert_eq!(
+        ir.proofs.iter().map(|p| p.valuations).collect::<Vec<_>>(),
+        [65536, 256, 256, 2]
+    );
+    let out = run_asm(&asm);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"65536\n256\nverified native differential complete\n"
+    );
+}

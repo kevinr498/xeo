@@ -10,6 +10,7 @@ mod parser;
 mod sema;
 mod specialize;
 pub mod types;
+pub mod verifier;
 
 use diag::{Diagnostic, Result};
 
@@ -52,6 +53,17 @@ pub fn check_with_asset_loader(
         ));
     }
     let ast = parser::parse(tokens)?;
+    for f in &ast.functions {
+        if f.ensures.is_some()
+            && (!f.type_params.is_empty() || f.name == "main" || !f.throws.is_empty())
+        {
+            return Err(Diagnostic::new(
+                "VERIFY-001",
+                "finite ensures requires a non-generic, non-throwing, non-entry function",
+                f.span.clone(),
+            ));
+        }
+    }
     if ast.network || ast.web {
         return listener::check(&ast, manifest, loader);
     }

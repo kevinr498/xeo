@@ -34,6 +34,7 @@ pub fn check(
         || !f.args.is_empty()
         || f.result.name != "Unit"
         || !f.throws.is_empty()
+        || f.ensures.is_some()
         || f.body.len() != 1
     {
         return Err(fail(
@@ -170,5 +171,6 @@ pub fn check(
             body: vec![],
         }],
         main: 0,
+        proofs: vec![],
     })
 }

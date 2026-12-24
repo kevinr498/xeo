@@ -11,6 +11,7 @@ pub struct Program {
     pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,
+    pub proofs: Vec<crate::verifier::Proof>,
 }
 #[derive(Debug, Clone)]
 pub struct Listener {

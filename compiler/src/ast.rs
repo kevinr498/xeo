@@ -164,6 +164,7 @@ pub struct Function {
     pub args: Vec<Param>,
     pub result: TypeRef,
     pub throws: Vec<TypeRef>,
+    pub ensures: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }

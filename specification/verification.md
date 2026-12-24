@@ -22,3 +22,5 @@ fn transfer(from: &mut Account, to: &mut Account, amount: Money)
 ```
 
 Proof assumes distinct exclusively borrowed accounts and checked decimal arithmetic, no concurrency/aliasing. A database transaction proof additionally requires exact schema and policies, concurrent writers, isolation and locking model, external triggers/functions, failures and transaction outcome. In-memory old-state conservation is not a proof of database serializability. Record solver assumptions and runtime checks separately.
+
+**0.20 implementation update:** [Exhaustive finite typed-IR postconditions](finite-postconditions.md) introduces one explicit ensures on restricted pure functions with up to two finite Bool/Int8/UInt8 parameters. Actual total correctness under modeled checked IR, complete finite enumeration and counterexamples; no requires, SMT, proof certificate or machine-code proof. Prior no-proof milestones remain historical.

@@ -258,3 +258,35 @@ pub fn embed_site_manifest(
     }
     Ok(evidence)
 }
+
+pub fn embed_finite_proof(
+    asm: &mut String,
+    canonical: &[u8],
+    hash: &str,
+) -> Result<Vec<u8>, String> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err("error[VERIFY-004]: invalid proof evidence digest".into());
+    }
+    let mut evidence = b"XEO_FINITE_PROOF_V1\0".to_vec();
+    evidence.extend_from_slice(canonical);
+    evidence.push(0);
+    evidence.extend_from_slice(hash.as_bytes());
+    evidence.push(0);
+    asm.push_str("\n.section .rodata\n.balign 8\n");
+    for chunk in evidence.chunks(32) {
+        asm.push_str("  .byte ");
+        asm.push_str(
+            &chunk
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        asm.push('\n');
+    }
+    Ok(evidence)
+}

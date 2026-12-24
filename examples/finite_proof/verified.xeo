@@ -1,0 +1,15 @@
+import std.io
+fn half(x: UInt8) -> UInt8
+    ensures result <= x && UInt16(result) * 2 <= UInt16(x)
+{
+    return x / 2
+}
+fn ordered(a: UInt8, b: UInt8) -> Bool
+    ensures result == (UInt16(a) <= UInt16(b))
+{
+    return a <= b
+}
+fn main() {
+    io.println(half(UInt8(255)))
+    io.println(ordered(UInt8(5), UInt8(7)))
+}

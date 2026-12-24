@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.19.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
+const HELP:&str="Xeo 0.20.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including bounded sequential HTML and a strictly routed three-asset site.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,18 +22,19 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.19.0 (experimental linux-x86_64)");
+        println!("xeo 0.20.0 (experimental linux-x86_64)");
         return Ok(0);
     }
-    let (cmd, tail) = if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run")) {
-        ("build", &args[..])
-    } else {
-        (
-            args[0].to_str().ok_or("invalid command encoding")?,
-            &args[1..],
-        )
-    };
-    if !matches!(cmd, "build" | "check" | "run") {
+    let (cmd, tail) =
+        if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run" | "verify")) {
+            ("build", &args[..])
+        } else {
+            (
+                args[0].to_str().ok_or("invalid command encoding")?,
+                &args[1..],
+            )
+        };
+    if !matches!(cmd, "build" | "check" | "run" | "verify") {
         return Err(format!(
             "error[CLI-001]: unsupported command '{cmd}'\n{HELP}"
         ));
@@ -91,12 +92,50 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let policy_input = crate::policy::discover(source_dir)?;
     let manifest = policy_input.as_ref().map(|x| &x.manifest);
     let text = crate::policy::read_source(&source)?;
-    if cmd == "check" {
+    if matches!(cmd, "check" | "verify") {
         let ir = xeo_compiler::check_with_asset_loader(&text, manifest, |name| {
             crate::policy::read_asset(source_dir, name)
         })
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
-        println!("Checked {} function(s). {} capability checks passed. Formal verification not implemented.",ir.functions.len(),if ir.listener.as_ref().is_some_and(|l|!l.site_assets.is_empty()) {"Bounded static site HTTP"}else if ir.listener.as_ref().is_some_and(|l|l.connection_budget.is_some()) {"Bounded sequential embedded HTML HTTP"}else if ir.listener.as_ref().is_some_and(|l|l.asset_name.is_some()) {"Embedded HTML loopback HTTP"}else if ir.listener.as_ref().is_some_and(|l|l.http){"Literal loopback HTTP"}else if ir.listener.is_some(){"Literal loopback listener"}else{"Types and console"});
+        if cmd == "verify" && ir.proofs.is_empty() {
+            return Err("error[VERIFY-001]: no finite ensures obligations declared".into());
+        }
+        println!(
+            "Checked {} function(s). {} capability checks passed.",
+            ir.functions.len(),
+            if ir
+                .listener
+                .as_ref()
+                .is_some_and(|l| !l.site_assets.is_empty())
+            {
+                "Bounded static site HTTP"
+            } else if ir
+                .listener
+                .as_ref()
+                .is_some_and(|l| l.connection_budget.is_some())
+            {
+                "Bounded sequential embedded HTML HTTP"
+            } else if ir.listener.as_ref().is_some_and(|l| l.asset_name.is_some()) {
+                "Embedded HTML loopback HTTP"
+            } else if ir.listener.as_ref().is_some_and(|l| l.http) {
+                "Literal loopback HTTP"
+            } else if ir.listener.is_some() {
+                "Literal loopback listener"
+            } else {
+                "Types and console"
+            }
+        );
+        if ir.proofs.is_empty() {
+            println!("No finite postconditions declared; general formal verification unsupported.");
+        } else {
+            for proof in &ir.proofs {
+                println!("  {}: VERIFIED finite typed IR postcondition ({} valuations, {} evaluated nodes)",proof.function,proof.valuations,proof.evaluated_nodes);
+            }
+            println!(
+                "{} finite postcondition(s) verified; no native compiler correctness proof.",
+                ir.proofs.len()
+            );
+        }
         return Ok(0);
     }
     if release || profile.is_some() {
@@ -266,6 +305,50 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         )?);
         site_manifest_sha = Some(sha);
     }
+    // Hash exact source bytes consumed, and bind finite-model evidence to them.
+    let input = stage.0.join("input.xeo");
+    fs::write(&input, text.as_bytes()).map_err(|e| e.to_string())?;
+    let source_hash = digest(&input)?;
+    let mut proof_rows = Vec::new();
+    let mut proof_sha = None;
+    let mut proof_evidence = None;
+    if !ir.proofs.is_empty() {
+        let mut canonical =
+            format!("xeo-finite-model-v1\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n");
+        for proof in &ir.proofs {
+            let param_text = proof
+                .parameters
+                .iter()
+                .map(|(n, t)| format!("{n}:{t}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            canonical.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                proof.function,
+                param_text,
+                proof.return_type,
+                proof.valuations,
+                proof.expression_nodes,
+                proof.evaluated_nodes
+            ));
+            let params = proof
+                .parameters
+                .iter()
+                .map(|(n, t)| format!("{{\"name\": \"{n}\", \"type\": \"{t}\"}}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            proof_rows.push(format!("{{\"function\": \"{}\", \"parameters\": [{}], \"return_type\": \"{}\", \"valuations\": {}, \"expression_nodes\": {}, \"evaluated_nodes\": {}, \"property\": \"total normal return and declared Boolean ensures for every modeled input\"}}",proof.function,params,proof.return_type,proof.valuations,proof.expression_nodes,proof.evaluated_nodes));
+        }
+        let proof_path = stage.0.join("proof.effective");
+        fs::write(&proof_path, canonical.as_bytes()).map_err(|e| e.to_string())?;
+        let sha = digest(&proof_path)?;
+        proof_evidence = Some(crate::policy::embed_finite_proof(
+            &mut asm,
+            canonical.as_bytes(),
+            &sha,
+        )?);
+        proof_sha = Some(sha);
+    }
     fs::write(&a, asm).map_err(|e| e.to_string())?;
     tool(
         Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
@@ -322,11 +405,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             return Err("error[BUILD-004]: embedded site payload or manifest evidence missing from executable".into());
         }
     }
+    if let Some(evidence) = proof_evidence {
+        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
+        if !binary.windows(evidence.len()).any(|w| w == evidence) {
+            return Err("error[BUILD-004]: finite proof evidence missing from executable".into());
+        }
+    }
     let sha = digest(&exe)?;
-    // Hash the exact source bytes consumed, not a possibly changed source file.
-    let input = stage.0.join("input.xeo");
-    fs::write(&input, text.as_bytes()).map_err(|e| e.to_string())?;
-    let source_hash = digest(&input)?;
     let auth = ir.stdout;
     let listener_port = ir.listener.as_ref().map(|l| l.port);
     let approved_tcp_json = manifest
@@ -375,7 +460,11 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
     let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
-    let verification = if site {
+    let verification = if let Some(proof_sha) = proof_sha.as_ref() {
+        let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
+        let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
+        format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_finite_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_evaluated_nodes\": {visits},\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"all finite parameter values enumerated, including endpoints; no preconditions\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
+    } else if site {
         let budget = connection_budget.unwrap();
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_literal_site_entry_check\", \"exact_approved_port_and_all_three_asset_name_checks\", \"bounded_regular_UTF8_asset_snapshots\", \"asset_payloads_and_site_manifest_evidence_embedded\", \"literal_connection_budget_1_to_16\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4 each connection\", \"4096-byte request ceiling\", \"three exact static GET request-line matches\", \"strict header allowlist and exact local Host\", \"observed trailing bytes rejected\", \"16 read and 32 send attempts per connection\", \"2048-byte response chunks and complete bounded response send\", \"close fd4 before reuse\", \"clear scratch, selected response and reset poll record\", \"accepted connection budget {budget}\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
     } else if let Some(budget) = connection_budget {
@@ -389,7 +478,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.19.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.20.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
     let asset_provenance = if let Some(site_sha) = site_manifest_sha.as_ref() {
         format!(
             "  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n",
@@ -402,7 +491,11 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         String::new()
     };
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}  \"compiler_version\":\"0.19.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let proof_provenance = proof_sha
+        .as_ref()
+        .map(|p| format!("  \"finite_proof_evidence_sha256\": \"{p}\",\n"))
+        .unwrap_or_default();
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.20.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let mut sidecars = vec![
         (".security.json", security),
         (".verification.json", verification),
@@ -435,7 +528,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
-    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: not implemented",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"});
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
     Ok(0)
 }
 fn exit_code(status: ExitStatus) -> i32 {

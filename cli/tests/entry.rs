@@ -1123,3 +1123,121 @@ fn site_cli_manifest_snapshot_reproducibility_all_inputs_and_stale_report() {
     assert!(child.wait().unwrap().success());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }
+
+#[test]
+fn finite_postcondition_cli_enforces_all_entrypoints_and_binds_exact_proof_evidence() {
+    let d = Dir::new();
+    let src = d.0.join("verified.xeo");
+    let good="import std.io fn identity(x:UInt8)->UInt8 ensures result == x {return x} fn main(){io.println(identity(UInt8(255)))}";
+    fs::write(&src, good).unwrap();
+    for entry in ["check", "verify"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("256 valuations"));
+    }
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let exe = d.0.join("build/verified");
+    let report = d.0.join("build/verified.verification.json");
+    let provenance = d.0.join("build/verified.provenance.json");
+    let first = fs::read(&exe).unwrap();
+    let first_report = fs::read_to_string(&report).unwrap();
+    let first_hash = hash(&exe);
+    let source_hash = hash(&src);
+    assert_eq!(field(&first_report, "executable_sha256"), first_hash);
+    assert_eq!(field(&first_report, "source_sha256"), source_hash);
+    assert_eq!(
+        field(&first_report, "formal_verification"),
+        "finite_exhaustive_typed_ir"
+    );
+    assert!(first_report.contains("\"obligation_count\": 1"));
+    assert!(first_report.contains("\"total_valuations\": 256"));
+    assert!(first_report.contains("\"total_evaluated_nodes\": 1024"));
+    let canonical=format!("xeo-finite-model-v1\nsource.sha256={source_hash}\nmodel=checked-typed-ir\nidentity\tx:UInt8\tUInt8\t256\t4\t1024\n");
+    let canonical_file = d.0.join("proof.effective");
+    fs::write(&canonical_file, &canonical).unwrap();
+    let proof_sha = hash(&canonical_file);
+    assert_eq!(field(&first_report, "proof_evidence_sha256"), proof_sha);
+    assert_eq!(
+        field(
+            &fs::read_to_string(&provenance).unwrap(),
+            "finite_proof_evidence_sha256"
+        ),
+        proof_sha
+    );
+    let marker = format!("XEO_FINITE_PROOF_V1\0{canonical}\0{proof_sha}\0");
+    assert!(first.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&exe).unwrap(), first);
+    assert_eq!(fs::read_to_string(&report).unwrap(), first_report);
+    let out = Command::new(&exe).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"255\n");
+    // Changing only the proved contract changes the source-bound read-only
+    // evidence and ELF even though the native function body is identical.
+    let other = good.replace("result == x", "result >= 0");
+    fs::write(&src, &other).unwrap();
+    assert!(Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let changed = fs::read(&exe).unwrap();
+    let changed_report = fs::read_to_string(&report).unwrap();
+    assert_ne!(changed, first);
+    assert_ne!(field(&changed_report, "proof_evidence_sha256"), proof_sha);
+    let false_src = good.replace("result == x", "result != 255");
+    fs::write(&src, &false_src).unwrap();
+    for entry in ["check", "verify", "build", "run"] {
+        let out = cmd().arg(entry).arg(&src).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{entry}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("VERIFY-002") && err.contains("x=255") && err.contains("result=255"),
+            "{entry}: {err}"
+        );
+    }
+    let failed = Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("VERIFY-002"));
+    assert_eq!(fs::read(&exe).unwrap(), changed);
+    assert_eq!(fs::read_to_string(&report).unwrap(), changed_report);
+    fs::write(&src, "fn main(){}").unwrap();
+    let out = cmd().arg("verify").arg(&src).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no finite ensures obligations"));
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let r = fs::read_to_string(&report).unwrap();
+    assert_eq!(field(&r, "formal_verification"), "unsupported");
+    assert!(!r.contains("proof_evidence_sha256"));
+    assert!(!fs::read(&exe)
+        .unwrap()
+        .windows(b"XEO_FINITE_PROOF_V1".len())
+        .any(|w| w == b"XEO_FINITE_PROOF_V1"));
+}

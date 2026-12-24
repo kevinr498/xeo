@@ -4,11 +4,11 @@ version = 3
 
 [[package]]
 name = "xeo-cli"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "xeo-compiler",
 ]
 
 [[package]]
 name = "xeo-compiler"
-version = "0.19.0"
+version = "0.20.0"

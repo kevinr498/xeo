@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.19.0 is an experimental native compiler with console, one-shot TCP, bounded loopback HTTP, embedded HTML, finite sequential and three-asset static site profiles**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.20.0 is an experimental native compiler with console, bounded web profiles and first exhaustive finite-model formal verification**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, exhaustive finite typed-IR postconditions, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -29,7 +29,7 @@ xeo run examples/exception_cleanup.xeo
 xeo run examples/manifest_console/hello.xeo
 ```
 
-The command line supports `xeo check file.xeo`, `xeo build file.xeo`, `xeo run file.xeo`, output `-o path`, and `xeoc file.xeo`. The CLI is a Rust program that invokes GNU assembler and linker at build time. Generated programs are standalone static native ELF executables; no Xeo interpreter, libc or external runtime is required when running them. macOS, Windows, ARM64 and Wasm targets are not implemented.
+The command line supports `xeo verify file.xeo` for declared finite proofs, `xeo check file.xeo`, `xeo build file.xeo`, `xeo run file.xeo`, output `-o path`, and `xeoc file.xeo`. The CLI is a Rust program that invokes GNU assembler and linker at build time. Generated programs are standalone static native ELF executables; no Xeo interpreter, libc or external runtime is required when running them. macOS, Windows, ARM64 and Wasm targets are not implemented.
 
 ```xeo
 import std.io
@@ -58,6 +58,18 @@ Build `xeo build examples/sequential_html/serve.xeo`. Run `./examples/sequential
 
 Build `xeo build examples/static_site/serve.xeo`. Run `./examples/static_site/build/serve`. In another local shell issue three separate `curl --noproxy "*" http://127.0.0.1:18084/`, `curl --noproxy "*" http://127.0.0.1:18084/styles.css`, and `curl --noproxy "*" http://127.0.0.1:18084/app.js` requests promptly. Each exact asset is embedded; process exits after three accepted connections. The narrow request parser is not a general browser-compatible server.
 
+### Try genuine finite verification
+
+```xeo
+fn half(x: UInt8) -> UInt8
+    ensures result <= x && UInt16(result) * 2 <= UInt16(x)
+{
+    return x / 2
+}
+```
+
+Run `xeo verify examples/finite_proof/verified.xeo` to check two declared obligations across 65,792 complete typed input valuations. Use `xeo build` and run the resulting native binary. Any counterexample, checked-arithmetic trap, unsupported proof obligation or budget failure rejects the build. Proof is explicitly limited to the modeled typed IR of annotated functions, not the compiler or machine code.
+
 ## Evidence and security
 
 - Lexing, parsing, name resolution, concrete static types and resolved typed IR.
@@ -77,6 +89,7 @@ Build `xeo build examples/static_site/serve.xeo`. Run `./examples/static_site/bu
 - Embedded HTML: a single 1–16KiB UTF-8 literal sibling file read during compilation, checked path and exact digest, read-only native response, no runtime file access. See [embedded HTML](specification/embedded-html.md).
 - Sequential embedded HTML: literal accepted count1–16, exact fd4 closure and scratch/state reset between clients, bounded per-client and total attempts, first failure reported. See [sequential serving](specification/sequential-html.md).
 - Three-asset site: explicit sibling HTML/CSS/JS, exact routes/MIME, deterministic executable-bound asset manifest and read-only bytes, bounded lifecycle. See [embedded site](specification/embedded-site.md).
+- Exhaustive postconditions: restricted pure finite Bool/Int8/UInt8 functions, exact checked arithmetic, actual domain counts and counterexamples, deterministic resource limits; no SMT or machine-code proof. See [finite postconditions](specification/finite-postconditions.md).
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
 - Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
 
@@ -104,9 +117,10 @@ python3 validation/http_acceptance.py --compiler target/release/xeo --report val
 python3 validation/embedded_html_acceptance.py --compiler target/release/xeo --report validation/results/embedded-html.json
 python3 validation/sequential_html_acceptance.py --compiler target/release/xeo --report validation/results/sequential-html.json
 python3 validation/static_site_acceptance.py --compiler target/release/xeo --report validation/results/static-site.json
+python3 validation/finite_proof_acceptance.py --compiler target/release/xeo --report validation/results/finite-proof.json
 ```
 
-See [the current verified milestone report](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.20.md), [embedded site](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 

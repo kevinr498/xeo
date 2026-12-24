@@ -578,6 +578,8 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         .map(|s| s.index)
         .collect::<BTreeSet<_>>();
     let mut functions = vec![];
+    let mut proof_budget = crate::verifier::Budget::default();
+    let mut proofs = Vec::new();
     for f in &p.functions {
         let sig = signatures.get(&f.name).expect("checked signature");
         let mut checker = Checker {
@@ -600,7 +602,52 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         for (param, ty) in f.args.iter().zip(&sig.args) {
             checker.declare(&param.name, ty.clone(), false, &param.span)?;
         }
+        if let Some(contract) = &f.ensures {
+            crate::verifier::validate_signature(f, &sig.args, &sig.ret)?;
+            if !matches!(
+                f.body.as_slice(),
+                [ast::Stmt {
+                    kind: ast::StmtKind::Return(Some(_)),
+                    ..
+                }]
+            ) {
+                return Err(Diagnostic::new(
+                    "VERIFY-001",
+                    "finite ensures currently requires exactly one direct return expression",
+                    contract.span.clone(),
+                ));
+            }
+        }
         let (body, returns) = checker.block(&f.body, false)?;
+        let native_slots = checker.slots;
+        if let Some(contract) = &f.ensures {
+            let [ir::Stmt::Return(Some(returned))] = body.as_slice() else {
+                return Err(Diagnostic::new(
+                    "VERIFY-001",
+                    "unsupported finite verified body IR",
+                    f.span.clone(),
+                ));
+            };
+            let result_slot = checker.declare("result", sig.ret.clone(), false, &contract.span)?;
+            if result_slot != sig.args.len() {
+                return Err(Diagnostic::new(
+                    "VERIFY-001",
+                    "unsupported contract binding layout",
+                    contract.span.clone(),
+                ));
+            }
+            let post = checker.expr(contract)?;
+            checker.same(&Type::BOOL, &post.ty, &contract.span)?;
+            let evidence = crate::verifier::verify(
+                f,
+                &sig.args,
+                &sig.ret,
+                returned,
+                &post,
+                &mut proof_budget,
+            )?;
+            proofs.push(evidence);
+        }
         let unhandled = checker
             .effects
             .iter()
@@ -634,7 +681,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             ));
         }
         let scratch = ir::scratch_words(&body);
-        if checker.slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
+        if native_slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
             return Err(Diagnostic::new("TYPE-007","function frame exceeds 4096 qwords including aggregate temporaries and hidden return pointer",f.span.clone()));
         }
         functions.push(ir::Function {
@@ -642,7 +689,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             args: sig.args.clone(),
             result: sig.ret.clone(),
             throws: sig.throws.clone(),
-            locals: checker.slots,
+            locals: native_slots,
             scratch,
             arena_slots: checker.arena_slots,
             body,
@@ -653,6 +700,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         listener: None,
         functions,
         main,
+        proofs,
     })
 }
 struct Checker<'a> {

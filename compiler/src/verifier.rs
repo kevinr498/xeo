@@ -1,0 +1,293 @@
+//! Exhaustive finite-model postcondition verification over typed IR.
+//! This is a bounded proof by enumeration, not sampling or SMT. The compiler
+//! and native lowering remain part of the trusted computing base.
+use crate::{
+    ast::{self, Bin, Unary},
+    diag::{Diagnostic, Result},
+    ir,
+    types::{Integer, Primitive, Type},
+};
+
+pub const MAX_OBLIGATIONS: usize = 32;
+pub const MAX_MODEL_NODES: usize = 16_777_216;
+#[derive(Debug, Clone)]
+pub struct Proof {
+    pub function: String,
+    pub parameters: Vec<(String, Type)>,
+    pub return_type: Type,
+    pub valuations: usize,
+    pub expression_nodes: usize,
+    pub evaluated_nodes: usize,
+}
+#[derive(Default)]
+pub struct Budget {
+    obligations: usize,
+    nodes: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Bool(bool),
+    Int(i128),
+}
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(n) => write!(f, "{n}"),
+        }
+    }
+}
+fn finite(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Primitive(Primitive::Bool)
+            | Type::Primitive(Primitive::Integer(Integer { bits: 8, .. }))
+    )
+}
+fn numeric_or_bool(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(Primitive::Bool | Primitive::Integer(_)))
+}
+fn unsupported(f: &ast::Function, msg: &str) -> Diagnostic {
+    Diagnostic::new("VERIFY-001", format!("{}: {msg}", f.name), f.span.clone())
+}
+pub fn validate_signature(f: &ast::Function, args: &[Type], ret: &Type) -> Result<()> {
+    if f.args.len() > 2
+        || args.iter().any(|t| !finite(t))
+        || !finite(ret)
+        || f.args.iter().any(|p| p.name == "result")
+        || !f.type_params.is_empty()
+        || !f.throws.is_empty()
+        || f.name == "main"
+    {
+        return Err(unsupported(f,"finite ensures requires 0..2 by-value Bool/Int8/UInt8 parameters and a result in those types, non-generic, non-throwing, and no parameter named result"));
+    }
+    Ok(())
+}
+/// Walk every typed node, including short-circuited branches. Never let an
+/// unsupported operation become accepted because a particular path is dead.
+fn shape(expr: &ir::Expr, locals: &[Type]) -> std::result::Result<usize, &'static str> {
+    use ir::ExprKind as E;
+    if !numeric_or_bool(&expr.ty) {
+        return Err("only primitive integer and Bool expressions are supported");
+    }
+    match &expr.kind{
+        E::Int(_) if expr.ty.integer().is_some()=>Ok(1),
+        E::Bool(_) if expr.ty==Type::BOOL=>Ok(1),
+        E::Local(slot) if locals.get(*slot)==Some(&expr.ty)=>Ok(1),
+        E::Convert{from,to,value} if value.ty.integer()==Some(*from)&&expr.ty.integer()==Some(*to)=>Ok(1+shape(value,locals)?),
+        E::Unary(_,value)=>Ok(1+shape(value,locals)?),
+        E::Binary(_,a,b)=>Ok(1+shape(a,locals)?+shape(b,locals)?),
+        _=>Err("unsupported operation in finite proof (calls, locals beyond parameters/result, ownership, references, effects and aggregate/nominal values are excluded)"),
+    }
+}
+fn domain(ty: &Type) -> Vec<Value> {
+    match ty {
+        Type::Primitive(Primitive::Bool) => vec![Value::Bool(false), Value::Bool(true)],
+        Type::Primitive(Primitive::Integer(i)) => (i.min()..=i.max()).map(Value::Int).collect(),
+        _ => unreachable!("validated finite domain"),
+    }
+}
+fn int(v: Value) -> std::result::Result<i128, &'static str> {
+    match v {
+        Value::Int(n) => Ok(n),
+        _ => Err("typed model expected integer"),
+    }
+}
+fn boolean(v: Value) -> std::result::Result<bool, &'static str> {
+    match v {
+        Value::Bool(b) => Ok(b),
+        _ => Err("typed model expected Bool"),
+    }
+}
+fn checked(i: Integer, v: Option<i128>) -> std::result::Result<Value, &'static str> {
+    match v {
+        Some(n) if i.contains(n) => Ok(Value::Int(n)),
+        _ => Err("checked integer overflow or out-of-range conversion"),
+    }
+}
+fn eval(
+    e: &ir::Expr,
+    locals: &[Value],
+    steps: &mut usize,
+) -> std::result::Result<Value, &'static str> {
+    use ir::ExprKind as E;
+    *steps += 1;
+    match &e.kind {
+        E::Int(raw) => {
+            let i = e.ty.integer().ok_or("typed integer literal has no width")?;
+            let n = if i.signed {
+                (*raw as i64) as i128
+            } else {
+                *raw as i128
+            };
+            checked(i, Some(n))
+        }
+        E::Bool(b) => Ok(Value::Bool(*b)),
+        E::Local(slot) => locals
+            .get(*slot)
+            .copied()
+            .ok_or("invalid local in typed model"),
+        E::Convert { to, value, .. } => checked(*to, Some(int(eval(value, locals, steps)?)?)),
+        E::Unary(Unary::Not, v) => Ok(Value::Bool(!boolean(eval(v, locals, steps)?)?)),
+        E::Unary(Unary::Neg, v) => checked(
+            v.ty.integer().ok_or("invalid negation type")?,
+            int(eval(v, locals, steps)?)?.checked_neg(),
+        ),
+        E::Binary(Bin::And, a, b) => {
+            let left = boolean(eval(a, locals, steps)?)?;
+            if !left {
+                Ok(Value::Bool(false))
+            } else {
+                Ok(Value::Bool(boolean(eval(b, locals, steps)?)?))
+            }
+        }
+        E::Binary(Bin::Or, a, b) => {
+            let left = boolean(eval(a, locals, steps)?)?;
+            if left {
+                Ok(Value::Bool(true))
+            } else {
+                Ok(Value::Bool(boolean(eval(b, locals, steps)?)?))
+            }
+        }
+        E::Binary(op, a, b) => {
+            let lhs = eval(a, locals, steps)?;
+            let rhs = eval(b, locals, steps)?;
+            match op {
+                Bin::Eq => Ok(Value::Bool(lhs == rhs)),
+                Bin::Ne => Ok(Value::Bool(lhs != rhs)),
+                Bin::Lt => Ok(Value::Bool(int(lhs)? < int(rhs)?)),
+                Bin::Le => Ok(Value::Bool(int(lhs)? <= int(rhs)?)),
+                Bin::Gt => Ok(Value::Bool(int(lhs)? > int(rhs)?)),
+                Bin::Ge => Ok(Value::Bool(int(lhs)? >= int(rhs)?)),
+                Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Rem => {
+                    let i = a.ty.integer().ok_or("invalid arithmetic width")?;
+                    let l = int(lhs)?;
+                    let r = int(rhs)?;
+                    if matches!(op, Bin::Div | Bin::Rem) {
+                        if r == 0 {
+                            return Err("division or remainder by zero");
+                        }
+                        if i.signed && l == i.min() && r == -1 {
+                            return Err("signed minimum divided or reduced by -1");
+                        }
+                    }
+                    checked(
+                        i,
+                        match op {
+                            Bin::Add => l.checked_add(r),
+                            Bin::Sub => l.checked_sub(r),
+                            Bin::Mul => l.checked_mul(r),
+                            Bin::Div => l.checked_div(r),
+                            Bin::Rem => l.checked_rem(r),
+                            _ => unreachable!(),
+                        },
+                    )
+                }
+                _ => Err("unsupported typed operator"),
+            }
+        }
+        _ => Err("unsupported typed model node"),
+    }
+}
+pub fn verify(
+    f: &ast::Function,
+    args: &[Type],
+    ret: &Type,
+    body: &ir::Expr,
+    post: &ir::Expr,
+    budget: &mut Budget,
+) -> Result<Proof> {
+    validate_signature(f, args, ret)?;
+    let mut locals = args.to_vec();
+    locals.push(ret.clone());
+    let n = shape(body, args)
+        .and_then(|a| shape(post, &locals).map(|b| a + b))
+        .map_err(|e| unsupported(f, e))?;
+    let domains = args.iter().map(domain).collect::<Vec<_>>();
+    let valuations = domains.iter().map(Vec::len).product::<usize>();
+    let required = valuations.checked_mul(n).ok_or_else(|| {
+        Diagnostic::new(
+            "VERIFY-003",
+            "finite model work budget overflow",
+            f.span.clone(),
+        )
+    })?;
+    if budget.obligations >= MAX_OBLIGATIONS
+        || required > MAX_MODEL_NODES.saturating_sub(budget.nodes)
+    {
+        return Err(Diagnostic::new("VERIFY-003",format!("finite model proof budget exhausted (max {MAX_OBLIGATIONS} obligations and {MAX_MODEL_NODES} worst-case evaluated IR nodes)"),f.span.clone()));
+    }
+    budget.obligations += 1;
+    budget.nodes += required;
+    let mut evaluated = 0;
+    let mut steps = 0;
+    for index in 0..valuations {
+        let mut combination = index;
+        let mut values = Vec::with_capacity(args.len() + 1);
+        for d in domains.iter().rev() {
+            values.push(d[combination % d.len()]);
+            combination /= d.len();
+        }
+        values.reverse();
+        let input = |values: &[Value]| {
+            f.args
+                .iter()
+                .zip(values)
+                .map(|(p, v)| format!("{}={v}", p.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let result = eval(body, &values, &mut steps).map_err(|trap| {
+            Diagnostic::new(
+                "VERIFY-002",
+                format!(
+                    "{} counterexample ({}): body traps: {trap}",
+                    f.name,
+                    input(&values)
+                ),
+                f.span.clone(),
+            )
+        })?;
+        values.push(result);
+        let ok = eval(post, &values, &mut steps)
+            .and_then(boolean)
+            .map_err(|trap| {
+                Diagnostic::new(
+                    "VERIFY-002",
+                    format!(
+                        "{} counterexample ({}), result={result}: postcondition traps: {trap}",
+                        f.name,
+                        input(&values)
+                    ),
+                    f.ensures.as_ref().unwrap().span.clone(),
+                )
+            })?;
+        if !ok {
+            return Err(Diagnostic::new(
+                "VERIFY-002",
+                format!(
+                    "{} counterexample ({}), result={result}: postcondition is false",
+                    f.name,
+                    input(&values)
+                ),
+                f.ensures.as_ref().unwrap().span.clone(),
+            ));
+        }
+        evaluated += 1;
+    }
+    debug_assert_eq!(evaluated, valuations);
+    debug_assert!(steps <= required);
+    Ok(Proof {
+        function: f.name.clone(),
+        parameters: f
+            .args
+            .iter()
+            .zip(args)
+            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .collect(),
+        return_type: ret.clone(),
+        valuations: evaluated,
+        expression_nodes: n,
+        evaluated_nodes: steps,
+    })
+}

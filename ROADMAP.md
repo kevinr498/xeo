@@ -22,7 +22,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.14: Strict console capability manifest | **Complete (experimental)** | Immediate-parent deny-by-default manifest, explicit stdout grant and source import, native seccomp, immutable policy fingerprint |
 | 0.15: Exact one-shot loopback TCP listener | **Complete (experimental)** | Manifest one approved port, literal source entry, trusted loopback provisioning, descriptor isolation, exact kernel filter and real TCP denial tests |
 | Broader capability security | Planned | General inbound/outbound destinations, multiple ports, filesystem scopes, package attenuation; fail-closed OS enforcement |
-| Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |
+| 0.20: Exhaustive finite typed-IR postconditions | **Complete (experimental)** | Complete Bool/Int8/UInt8 domain enumeration, exact checked semantics, deterministic counterexamples and source-bound proof evidence |
+| Broader formal verification | Planned | Preconditions/caller obligations, general verification conditions, SMT, refinement types and contracts; no silently unresolved proofs |
 | 0.16: Bounded loopback HTTP root response | **Complete (experimental)** | Strict GET / HTTP/1.1 request subset, exact headers/framing, bounded partial I/O, manifest policy and native kernel tests |
 | 0.17: Single compile-time embedded HTML asset | **Complete (experimental)** | Explicit sibling path, immutable snapshot, SHA-256 and read-only evidence, real bounded 16KiB native HTML response, no runtime filesystem |
 | 0.18: Bounded sequential embedded HTML connections | **Complete (experimental)** | Literal count1–16, exact fd4 closure/reset, failure isolation and actual native multiple-client tests |

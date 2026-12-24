@@ -76,3 +76,5 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.18 adds partial evidence to sections 29, 35 and 39: actual finite sequential HTTP connections with exact approved port, per-connection state cleanup, resource bounds and kernel close restriction. General server/routing/authentication/TLS/full frontend requirements remain incomplete.
 
 0.19 contributes partial evidence for sections 29–31, 35 and 38–39: explicit three-asset native static site with exact MIME and routes, immutable compile-time content manifest and no runtime file access. Full static asset directories/optimizations, API/auth, public HTTPS and general frontend/tooling remain planned.
+
+0.20 gives partial actual evidence for sections 11, 20–23, 25 and 28: restricted explicitly declared postconditions proven under finite checked typed-IR semantics, deterministic complete enumeration, counterexample/budget failure and read-only source-bound proof evidence. General contracts, SMT, compiler proofs and database invariants (53) remain planned.

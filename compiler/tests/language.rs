@@ -1583,3 +1583,109 @@ fn site_validates_every_literal_before_loading_and_orders_routes() {
         m.canonical_policy_with_html_asset_many(8080, 3)
     );
 }
+
+#[test]
+fn finite_postconditions_exhaust_full_domains_and_count_real_nodes() {
+    let src = r#"
+        fn constant()->Bool ensures result {return true}
+        fn flip(x:Bool)->Bool ensures result != x {return !x}
+        fn identity(x:UInt8)->UInt8 ensures result == x {return x}
+        fn signed(x:Int8)->Int8 ensures result == x {return x}
+        fn mixed(x:UInt8,b:Bool)->Bool ensures result == (x==0 && b) {return x==0 && b}
+        fn fits(a:UInt8,b:UInt8)->Bool ensures result == (UInt16(a)+UInt16(b)<=255) {return a<=255-b}
+        fn guarded(x:UInt8)->Bool ensures result {return x==0 || 255/x>0}
+        fn main(){}
+    "#;
+    let ir = xeo_compiler::check(src).unwrap();
+    let counts = ir.proofs.iter().map(|p| p.valuations).collect::<Vec<_>>();
+    assert_eq!(counts, [1, 2, 256, 256, 512, 65536, 256]);
+    for p in &ir.proofs {
+        assert!(p.evaluated_nodes > 0);
+        assert!(p.evaluated_nodes <= p.valuations * p.expression_nodes);
+    }
+    let guard = ir.proofs.last().unwrap();
+    assert!(guard.evaluated_nodes < guard.valuations * guard.expression_nodes); // one zero skips divide
+    assert_eq!(ir.functions[0].locals, 0);
+    assert_eq!(ir.functions[2].locals, 1);
+    assert_eq!(ir.functions[5].locals, 2); // result scope is proof-only
+    assert!(
+        xeo_compiler::check("fn ordinary(result:UInt8)->UInt8{return result} fn main(){}")
+            .unwrap()
+            .proofs
+            .is_empty()
+    );
+}
+#[test]
+fn finite_postconditions_reject_counterexamples_runtime_traps_and_unsupported_paths() {
+    let cases=[
+        ("fn f(x:UInt8)->UInt8 ensures result != 255 {return x} fn main(){}","x=255","postcondition is false"),
+        ("fn f(x:UInt8)->UInt8 ensures true {return x+1} fn main(){}","x=255","body traps"),
+        ("fn f(x:UInt8)->UInt8 ensures result/x >= 0 {return x} fn main(){}","x=0","postcondition traps"),
+        ("fn f(x:Int8)->Int8 ensures true {return x % -1} fn main(){}","x=-128","body traps"),
+        ("fn f(x:Int8)->Int8 ensures true {return x / -1} fn main(){}","x=-128","body traps"),
+        ("fn f(x:Int8)->Int8 ensures true {return -x} fn main(){}","x=-128","body traps"),
+        ("fn f(x:Int8)->UInt8 ensures true {return UInt8(x)} fn main(){}","x=-128","body traps"),
+        ("fn f()->Bool ensures true {return UInt64(18446744073709551615)*UInt64(18446744073709551615)==0} fn main(){}","counterexample","body traps"),
+        ("fn f(a:UInt8,b:UInt8)->Bool ensures result {return a!=255 || b!=255} fn main(){}","a=255, b=255","postcondition is false"),
+    ];
+    for (src, input, reason) in cases {
+        let d = xeo_compiler::check(src).unwrap_err();
+        assert_eq!(d.code, "VERIFY-002", "{src}: {d:?}");
+        assert!(
+            d.message.contains(input) && d.message.contains(reason),
+            "{src}: {d:?}"
+        );
+    }
+    for src in [
+        "fn f(x:Int)->Int ensures true{return x} fn main(){}",
+        "fn f(a:UInt8,b:UInt8,c:UInt8)->UInt8 ensures true{return a} fn main(){}",
+        "fn f(x:&UInt8)->UInt8 ensures true{return *x} fn main(){}",
+        "fn f(result:UInt8)->UInt8 ensures true{return result} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true{return result} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures result{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true ensures true{return x} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true{let y=x return y} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true{if x==0{return 0}else{return x}} fn main(){}",
+        "fn f(x:UInt8)->UInt8 ensures true{while true{} return x} fn main(){}",
+        "fn helper()->Bool{return true} fn f()->Bool ensures true{return true || helper()} fn main(){}",
+        "fn helper()->Bool{return true} fn f()->Bool ensures true || helper(){return true} fn main(){}",
+        "fn g<T>(x:T)->T{return x} fn f(x:UInt8)->UInt8 ensures g::<UInt8>(x)==result{return x} fn main(){}",
+        "fn f<T>(x:T)->T ensures true{return x} fn main(){let y=f::<UInt8>(1)}",
+        "fn main() ensures true{}",
+        "type Err=distinct Int fn f()->Bool throws Err ensures true{return true} fn main(){}",
+        "type ID=distinct UInt8 fn f(x:UInt8)->UInt8 ensures true{return unwrap(ID(x))} fn main(){}",
+        "fn f(x:UInt8)->Bool ensures true{return x < UInt16(255)} fn main(){}",
+        "fn f(x:UInt8)->UInt8 requires x>0 ensures true{return x} fn main(){}",
+    ] {assert!(xeo_compiler::check(src).is_err(),"unsupported accepted: {src}");}
+    let m = xeo_compiler::manifest::Manifest::parse(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]",
+    )
+    .unwrap();
+    assert!(xeo_compiler::check_with_manifest(
+        "import std.net fn main() ensures true{net.serve(8080,\"x\")}",
+        Some(&m)
+    )
+    .is_err());
+}
+#[test]
+fn finite_postcondition_budget_is_conservative_and_fail_closed() {
+    let make = |n| {
+        (0..n)
+            .map(|i| format!("fn f{i}()->Bool ensures result{{return true}} "))
+            .collect::<String>()
+            + "fn main(){}"
+    };
+    assert_eq!(xeo_compiler::check(&make(32)).unwrap().proofs.len(), 32);
+    assert_eq!(
+        xeo_compiler::check(&make(33)).unwrap_err().code,
+        "VERIFY-003"
+    );
+    let dead = vec!["true"; 60].join(" && ");
+    let src = (0..3)
+        .map(|i| {
+            format!("fn f{i}(a:UInt8,b:UInt8)->Bool ensures true || ({dead}) {{return true}} ")
+        })
+        .collect::<String>()
+        + "fn main(){}";
+    assert_eq!(xeo_compiler::check(&src).unwrap_err().code, "VERIFY-003");
+}
