@@ -16,10 +16,11 @@ use std::{
 };
 use xeo_compiler::{
     db::{self, LogicalType, Scalar},
-    db_child, db_write_child,
+    db_child, db_rollback_child, db_write_child,
 };
 use xeo_postgres::{
-    ApprovedLoopback, ApprovedWritePair, Password, TypedValue, Value, WriteError, WriteStage,
+    ApprovedLoopback, ApprovedWritePair, Password, TypedValue, Value, WriteError, WriteReason,
+    WriteStage,
 };
 type Result<T> = std::result::Result<T, String>;
 fn fail(msg: &str) -> String {
@@ -634,6 +635,47 @@ fn receipt_failure(outcome: db_write_child::Outcome, receipt: Result<i32>) -> Op
         _=>Some(format!("error[DB-012]: database outcome: {}; native receipt failed; do not retry automatically",outcome.description())),
     }
 }
+fn rollback_reason(error: WriteError) -> Option<db_rollback_child::Reason> {
+    use db_rollback_child::Reason as R;
+    let WriteError::Statement {
+        stage: WriteStage::First | WriteStage::Second,
+        reason,
+    } = error
+    else {
+        return None;
+    };
+    Some(match reason {
+        WriteReason::Unique => R::Unique,
+        WriteReason::ForeignKey => R::ForeignKey,
+        WriteReason::Check => R::Check,
+        WriteReason::NotNull => R::NotNull,
+        WriteReason::PermissionDenied => R::PermissionDenied,
+        WriteReason::Other => R::Other,
+        WriteReason::AffectedRows => R::AffectedRows,
+    })
+}
+/// Handler can acknowledge confirmed rollback only. It cannot change actual
+/// database outcome or disguise a failed/unknown commit as success.
+fn checked_rollback_receipt(
+    outcome: db_write_child::Outcome,
+    reason: Option<db_rollback_child::Reason>,
+    receipt: Result<i32>,
+) -> std::result::Result<i32, String> {
+    use db_write_child::Outcome as O;
+    let rolled = matches!(outcome, O::FirstRolledBack | O::SecondRolledBack);
+    if let Ok(code) = receipt {
+        if rolled && reason.is_some() && matches!(code, 70 | 90) {
+            return Ok(code);
+        }
+        if code == outcome.exit_code() && rolled == reason.is_some() {
+            return Ok(code);
+        }
+    }
+    let reason = reason
+        .map(|r| format!("; reason {}", r.name()))
+        .unwrap_or_default();
+    Err(format!("error[DB-012]: database outcome: {}{reason}; native receipt failed; do not retry automatically",outcome.description()))
+}
 fn run_write(
     source: &Path,
     parent: &Path,
@@ -700,7 +742,12 @@ fn run_write(
     let args_file = stage.0.join("arguments.input");
     fs::write(&args_file, app.canonical_arguments())
         .map_err(|_| fail("cannot stage checked write arguments identity"))?;
-    let canonical=format!("xeo-db-broker-v3\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?);
+    let canonical = if let Some(handler) = app.rollback_handler() {
+        format!("xeo-db-broker-v4\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nhandler={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,handler.name())
+    } else {
+        format!("xeo-db-broker-v3\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?)
+    };
+
     let plan_file = stage.0.join("plan");
     fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage write plan"))?;
     let h = digest(&plan_file)?;
@@ -712,8 +759,15 @@ fn run_write(
     let a = stage.0.join("child.S");
     let o = stage.0.join("child.o");
     let exe = stage.0.join("child");
-    fs::write(&a, db_write_child::generate(&app, &fp))
-        .map_err(|_| fail("cannot stage write child assembly"))?;
+    fs::write(
+        &a,
+        if app.rollback_handler().is_some() {
+            db_rollback_child::generate(&app, &fp)
+        } else {
+            db_write_child::generate(&app, &fp)
+        },
+    )
+    .map_err(|_| fail("cannot stage write child assembly"))?;
     tool(
         Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
         "GNU assembler",
@@ -745,7 +799,12 @@ fn run_write(
             .spawn()
             .map_err(|_| fail("cannot start native write child"))?,
     );
-    request_from(&mut child, &db_write_child::request(&fp))?;
+    let request = if app.rollback_handler().is_some() {
+        db_rollback_child::request(&fp)
+    } else {
+        db_write_child::request(&fp)
+    };
+    request_from(&mut child, &request)?;
     if child
         .0
         .try_wait()
@@ -755,13 +814,42 @@ fn run_write(
         return Err(fail("native child exited before write transaction"));
     }
     // Exactly one invocation of the sealed transaction API, never a retry.
-    let outcome = match xeo_postgres::write_pair(&approved, &pass, &first, &second) {
-        Ok(_receipt) => db_write_child::Outcome::Committed,
+    let (outcome, reason) = match xeo_postgres::write_pair(&approved, &pass, &first, &second) {
+        Ok(_receipt) => (db_write_child::Outcome::Committed, None),
         Err(error) => {
             eprintln!("error[DB-012]: {error}");
-            write_outcome(error)
+            (write_outcome(error), rollback_reason(error))
         }
     };
+    if app.rollback_handler().is_some() {
+        let exit = match checked_rollback_receipt(
+            outcome,
+            reason,
+            finish(
+                &mut child,
+                &db_rollback_child::response(&fp, outcome, reason),
+            ),
+        ) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(89);
+            }
+        };
+        if let Some(r) = reason {
+            let handler = match exit {
+                90 => "typed rollback handler accepted",
+                70 => "typed rollback handler arithmetic failure",
+                _ => "typed rollback handler declined",
+            };
+            eprintln!("error[DB-013]: database outcome: {}; reason {}; {} (native status {exit}; no automatic retry)",outcome.description(),r.name(),handler);
+        } else if outcome == db_write_child::Outcome::Committed {
+            println!("Native DB transaction confirmed committed (plan SHA-256 {h}; affected rows [1, 1]).");
+        } else {
+            eprintln!("error[DB-012]: database outcome: {} (native status {exit}; rollback handler not invoked; no automatic retry)",outcome.description());
+        }
+        return Ok(exit);
+    }
     if let Some(message) = receipt_failure(
         outcome,
         finish(&mut child, &db_write_child::response(&fp, outcome)),
@@ -925,5 +1013,80 @@ mod tests {
             );
             assert!(request_from(&mut child, &db_write_child::request(&[0; 32])).is_err());
         }
+    }
+    #[test]
+    fn rollback_reason_closed_mapping_and_receipt_cannot_override_database_outcome() {
+        use db_rollback_child::Reason as R;
+        use db_write_child::Outcome as O;
+        for (why, tag) in [
+            (WriteReason::Unique, R::Unique),
+            (WriteReason::ForeignKey, R::ForeignKey),
+            (WriteReason::Check, R::Check),
+            (WriteReason::NotNull, R::NotNull),
+            (WriteReason::PermissionDenied, R::PermissionDenied),
+            (WriteReason::Other, R::Other),
+            (WriteReason::AffectedRows, R::AffectedRows),
+        ] {
+            for (stage, outcome) in [
+                (WriteStage::First, O::FirstRolledBack),
+                (WriteStage::Second, O::SecondRolledBack),
+            ] {
+                let e = WriteError::Statement { stage, reason: why };
+                assert_eq!(write_outcome(e), outcome);
+                assert_eq!(rollback_reason(e), Some(tag));
+                for code in [outcome.exit_code(), 70, 90] {
+                    assert_eq!(
+                        checked_rollback_receipt(outcome, Some(tag), Ok(code)),
+                        Ok(code)
+                    );
+                }
+                for invalid in [0, 81, 88] {
+                    let msg =
+                        checked_rollback_receipt(outcome, Some(tag), Ok(invalid)).unwrap_err();
+                    assert!(
+                        msg.contains(outcome.description())
+                            && msg.contains(tag.name())
+                            && msg.contains("do not retry automatically")
+                    );
+                }
+                assert!(
+                    checked_rollback_receipt(outcome, Some(tag), Err("lost".into()))
+                        .unwrap_err()
+                        .contains("rollback confirmed")
+                );
+            }
+        }
+        for (error, outcome) in [
+            (WriteError::Approval, O::NoDispatch),
+            (WriteError::Begin, O::BeginFailed),
+            (
+                WriteError::RollbackFailed {
+                    stage: WriteStage::Second,
+                },
+                O::RollbackUnconfirmed,
+            ),
+            (WriteError::CommitUnknown, O::CommitUnknown),
+        ] {
+            assert_eq!(rollback_reason(error), None);
+            assert_eq!(write_outcome(error), outcome);
+            assert_eq!(
+                checked_rollback_receipt(outcome, None, Ok(outcome.exit_code())),
+                Ok(outcome.exit_code())
+            );
+            for invalid in [70, 90] {
+                assert!(checked_rollback_receipt(outcome, None, Ok(invalid))
+                    .unwrap_err()
+                    .contains(outcome.description()));
+            }
+        }
+        assert_eq!(checked_rollback_receipt(O::Committed, None, Ok(0)), Ok(0));
+        assert!(checked_rollback_receipt(O::Committed, None, Ok(90))
+            .unwrap_err()
+            .contains("confirmed committed"));
+        assert!(
+            checked_rollback_receipt(O::CommitUnknown, None, Err("lost".into()))
+                .unwrap_err()
+                .contains("commit outcome unknown")
+        );
     }
 }

@@ -521,3 +521,295 @@ fn actual_native_write_child_exact_outcomes_protocol_and_kernel_denial() {
     assert_eq!(c.wait().unwrap().code(), Some(81));
     drop(input);
 }
+
+const ROLLBACK: &str = include_str!("../../examples/postgresql_native_rollback/catch.xeo");
+#[test]
+fn rollback_handler_ordinary_nested_enum_checks_and_closed_effects() {
+    let app = db::parse_write_application(ROLLBACK).unwrap();
+    assert!(db::is_write_application(ROLLBACK).unwrap());
+    assert_eq!(app.rollback_handler().unwrap().name(), "onRollback");
+    assert!(db::parse_write_application(WRITE)
+        .unwrap()
+        .rollback_handler()
+        .is_none());
+    assert!(db::parse_schema(ROLLBACK).is_err());
+    for (old, new) in [
+        ("failure: DbRollback", "failure: DbWriteReason"),
+        ("failure: DbRollback", "failure: &DbRollback"),
+        ("-> Bool", "-> UInt8"),
+        ("fn onRollback(", "fn onRollback<T>("),
+        ("-> Bool {", "-> Bool ensures true {"),
+        (
+            "catch DbRollback => onRollback",
+            "catch DbWriteReason => onRollback",
+        ),
+        (
+            "catch DbRollback => onRollback",
+            "catch DbRollback => missing",
+        ),
+        (
+            "catch DbRollback => onRollback",
+            "catch DbRollback as e => onRollback",
+        ),
+        (
+            "catch DbRollback => onRollback",
+            "catch DbRollback => onRollback catch DbRollback => onRollback",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { return onRollback(failure) }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { return true || onRollback(failure) }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let v=allocate(1) return extract(v)==1 }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let v=own(1) return take(v)==1 }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let v=DbWriteReason.Unique() return true }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let s=\"x\" return true }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let x=Optional<Int>.None() return true }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { io.println(true) return true }",
+        ),
+        ("Unique => { return true }", "Unique => { return 1 }"),
+        (
+            "Unique => { return true }",
+            "Unique => { if false { let v=DbWriteReason.Unique() return false } return true }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { try { return true } finally {} }",
+        ),
+        (
+            "Unique => { return true }",
+            "Unique => { let v=DbRollback.First(reason) return true }",
+        ),
+        ("Unique => { return true }", ""),
+        (
+            "type CustomerId = distinct UUID",
+            "type DbRollback = distinct Int type CustomerId = distinct UUID",
+        ),
+        (
+            "type CustomerId = distinct UUID",
+            "type DbWriteReason = distinct Int type CustomerId = distinct UUID",
+        ),
+        (
+            "fn main() {\n    try {",
+            "fn main() {\n    transaction db {",
+        ),
+    ] {
+        let changed = ROLLBACK.replace(old, new);
+        assert_ne!(changed, ROLLBACK, "test fixture missed {old}");
+        assert!(
+            db::parse_write_application(&changed).is_err(),
+            "accepted {old}->{new}"
+        );
+    }
+    // Old v3 accepts only no handler; removing catch still leaves invalid try.
+    assert!(
+        db::parse_write_application(&ROLLBACK.replace("catch DbRollback => onRollback", ""))
+            .is_err()
+    );
+}
+#[test]
+fn actual_native_rollback_handler_stage_reason_and_nonrollback_bypass() {
+    use xeo_compiler::{db_rollback_child as r, db_write_child::Outcome as O};
+    let app = db::parse_write_application(ROLLBACK).unwrap();
+    let plan = [0x29; 32];
+    let asm = r::generate(&app, &plan);
+    let (_d, x) = compile(&asm);
+    let mut cases = Vec::new();
+    for (i, reason) in [
+        r::Reason::Unique,
+        r::Reason::ForeignKey,
+        r::Reason::Check,
+        r::Reason::NotNull,
+        r::Reason::PermissionDenied,
+        r::Reason::Other,
+        r::Reason::AffectedRows,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases.push((
+            r::response(&plan, O::FirstRolledBack, Some(reason)).to_vec(),
+            if i == 0 { 90 } else { 85 },
+        ));
+        cases.push((
+            r::response(&plan, O::SecondRolledBack, Some(reason)).to_vec(),
+            if i == 1 { 90 } else { 86 },
+        ));
+    }
+    for outcome in [
+        O::Committed,
+        O::NoDispatch,
+        O::BeginFailed,
+        O::RollbackUnconfirmed,
+        O::CommitUnknown,
+    ] {
+        cases.push((
+            r::response(&plan, outcome, None).to_vec(),
+            outcome.exit_code(),
+        ));
+    }
+    let mut bad = r::response(&plan, O::FirstRolledBack, Some(r::Reason::Unique)).to_vec();
+    bad[48] = 7;
+    cases.push((bad, 81));
+    let mut bad = r::response(&plan, O::SecondRolledBack, Some(r::Reason::Unique)).to_vec();
+    bad[55] = 1;
+    cases.push((bad, 81));
+    let mut bad = r::response(&plan, O::CommitUnknown, None).to_vec();
+    bad[48] = 1;
+    cases.push((bad, 81));
+    let mut bad = r::response(&plan, O::Committed, None).to_vec();
+    bad[40] = 7;
+    cases.push((bad, 81));
+    let mut bad = r::response(&plan, O::Committed, None).to_vec();
+    bad.push(1);
+    cases.push((bad, 81));
+    cases.push((r::response(&[0; 32], O::Committed, None).to_vec(), 81));
+    cases.push((
+        xeo_compiler::db_write_child::response(&plan, O::Committed).to_vec(),
+        81,
+    ));
+    cases.push((vec![0; 10], 81));
+    for (reply, want) in cases {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut req = Vec::new();
+        c.stdout.take().unwrap().read_to_end(&mut req).unwrap();
+        assert_eq!(req, r::request(&plan));
+        c.stdin.take().unwrap().write_all(&reply).unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    }
+    let trap = ROLLBACK.replace(
+        "Unique => { return true }",
+        "Unique => { let a:UInt8=255 let b:UInt8=a+1 return b>0 }",
+    );
+    let t = db::parse_write_application(&trap).unwrap();
+    let (_d, x) = compile(&r::generate(&t, &plan));
+    for (outcome, why, want) in [
+        (O::FirstRolledBack, Some(r::Reason::Unique), 70),
+        (O::Committed, None, 0),
+        (O::CommitUnknown, None, 88),
+        (O::RollbackUnconfirmed, None, 87),
+        (O::NoDispatch, None, 83),
+    ] {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut req = Vec::new();
+        c.stdout.take().unwrap().read_to_end(&mut req).unwrap();
+        assert_eq!(req, r::request(&plan));
+        c.stdin
+            .take()
+            .unwrap()
+            .write_all(&r::response(&plan, outcome, why))
+            .unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    }
+    // Real kernel enforcement on the exact v4 profile.
+    for probe in [
+        "mov eax,41\n mov edi,2\n mov esi,1\n xor edx,edx",
+        "mov eax,257\n xor edi,edi",
+        "mov eax,59\n xor edi,edi",
+        "mov eax,39",
+        "mov eax,0x40000001",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest]\n mov edx,40",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest+1]\n mov edx,40",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest]\n mov edx,48",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest]\n mov edx,40",
+        "mov eax,0\n mov edi,1\n lea rsi,[rip+.Lresponse]\n mov edx,56",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,56",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse]\n mov edx,48",
+        "mov eax,3\n xor edi,edi",
+        "mov eax,3\n movabs rdi,4294967297",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd+1]\n mov esi,1\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,2\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,1\n mov edx,1",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n movabs rsi,4294967297\n mov edx,30000",
+    ] {
+        let modified = asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        );
+        let (_d, x) = compile(&modified);
+        let c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        );
+    }
+    let (_d, x) = compile(&asm.replace("30000", "10"));
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = c.stdin.take().unwrap();
+    let mut req = Vec::new();
+    c.stdout.take().unwrap().read_to_end(&mut req).unwrap();
+    assert_eq!(req, r::request(&plan));
+    assert_eq!(c.wait().unwrap().code(), Some(81));
+    drop(input);
+    let copied = ROLLBACK
+        .replace(
+            "match failure {",
+            "let copy:DbRollback=failure match copy {",
+        )
+        .replace(
+            "Unique => { return true }",
+            "Unique => { var n:UInt8=0 while n<3 {n+=1} return n==3 }",
+        );
+    let copied = db::parse_write_application(&copied).unwrap();
+    let (_d, x) = compile(&r::generate(&copied, &plan));
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut req = Vec::new();
+    c.stdout.take().unwrap().read_to_end(&mut req).unwrap();
+    assert_eq!(req, r::request(&plan));
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(&r::response(
+            &plan,
+            O::FirstRolledBack,
+            Some(r::Reason::Unique),
+        ))
+        .unwrap();
+    assert_eq!(c.wait().unwrap().code(), Some(90));
+}

@@ -141,17 +141,18 @@ second="{second}"
         # survive native acknowledgement failure. Only the exact disposable
         # writer session and its own native child may be terminated.
         record("deferred-COMMIT-pause-installed",pg(db,"CREATE FUNCTION public.test_commit_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NULL; END; $$; CREATE CONSTRAINT TRIGGER test_commit_pause AFTER INSERT ON public.invoices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_commit_pause()").returncode==0)
-        def during_commit(text,kill_db=False,kill_child=False):
+        def during_commit(text,kill_db=False,kill_child=False,statement=False,case="v3"):
             proc=subprocess.Popen([str(x) for x in prepare(text)],cwd=root,env=clean,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
                 deadline=time.monotonic()+15
                 pid=""
                 while time.monotonic()<deadline and proc.poll() is None:
-                    v=pg(db,"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer' AND application_name='xeo-experimental-write-pair' AND query='COMMIT' AND wait_event='PgSleep'")
+                    phase="query LIKE 'INSERT INTO %'" if statement else "query='COMMIT'"
+                    v=pg(db,"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer' AND application_name='xeo-experimental-write-pair' AND "+phase+" AND wait_event='PgSleep'")
                     pid=v.stdout.decode().strip()
                     if v.returncode==0 and re.fullmatch(r"[0-9]+",pid):break
                     time.sleep(.05)
-                record("writer-in-COMMIT-"+str(kill_db)+"-"+str(kill_child),re.fullmatch(r"[0-9]+",pid) is not None)
+                record(case+"-writer-in-"+("statement" if statement else "COMMIT")+"-"+str(kill_db)+"-"+str(kill_child),re.fullmatch(r"[0-9]+",pid) is not None)
                 if kill_child:
                     # Some Linux kernels do not expose task/*/children. Use the
                     # process table and check exact parent plus executable path.
@@ -165,11 +166,11 @@ second="{second}"
                             if path.name=="child" and path.parent.name.startswith(".xeo-db-stage-") and path.parent.parent==app:
                                 exact.append(int(child))
                         except (OSError,ValueError):pass
-                    record("exact-own-native-child-identified-"+str(kill_db),len(exact)==1)
+                    record(case+"-exact-own-native-child-identified-"+str(kill_db),len(exact)==1)
                     os.kill(exact[0],signal.SIGKILL)
                 if kill_db:
                     t=pg(db,f"SELECT pg_terminate_backend({int(pid)}) FROM pg_stat_activity WHERE pid={int(pid)} AND datname=current_database() AND usename='xeo_test_writer' AND query='COMMIT' AND wait_event='PgSleep'")
-                    record("controlled-write-commit-killed-"+str(kill_child),t.returncode==0 and t.stdout.strip()==b"t")
+                    record(case+"-controlled-write-commit-killed-"+str(kill_child),t.returncode==0 and t.stdout.strip()==b"t")
                 out,err=proc.communicate(timeout=20)
                 return proc.returncode,out,err
             finally:
@@ -192,7 +193,111 @@ second="{second}"
             intact("server-aborted-disconnected-write",2)
         finally:
             record("test-disconnect-trigger-removed",pg(db,"DROP TRIGGER test_disconnect ON public.invoices; DROP FUNCTION public.test_disconnect()").returncode==0)
+        # 0.29: the typed handler is invoked only after the host confirms
+        # rollback. Both stage and exact allowlisted reason originate in PG.
+        reasons=("Unique","ForeignKey","Check","NotNull","PermissionDenied","Other","AffectedRows")
+        def catch_source(c,i,fk,want_stage,want_reason,email="catch",installments=42,handler_body=None):
+            if handler_body is None:
+                stages=[]
+                for stage_name in ("First","Second"):
+                    arms=" ".join(f"{r} => {{ return {'true' if stage_name==want_stage and r==want_reason else 'false'} }}" for r in reasons)
+                    stages.append(f"{stage_name}(reason) => {{ match reason {{ {arms} }} }}")
+                handler_body="match failure { "+" ".join(stages)+" }"
+            plain=source(c,i,fk,email,installments)
+            invocation=plain[len(defs):].strip().replace("fn main(){transaction db {","fn main(){try {transaction db {",1)
+            assert invocation.endswith("}}")
+            invocation=invocation[:-1]+"} catch DbRollback => onRollback }"
+            return defs+"\nfn onRollback(failure:DbRollback)->Bool {"+handler_body+"}\n"+invocation+"\n"
+        exact_catch=(root/"examples/postgresql_native_rollback/catch.xeo").read_text()
+        r=expect("catch-exact-tracked-example-with-real-unique",exact_catch,90)
+        record("catch-exact-reason-diagnostic",b"rollback confirmed; reason Unique; typed rollback handler accepted" in r.stderr)
+        true_first=catch_source(1,21,1,"First","Unique","first-expected")
+        expect("catch-actual-first-unique-handled-nonzero",true_first,90)
+        expect("catch-first-unique-wrong-stage-not-handled",catch_source(1,21,1,"Second","Unique","first-wrong"),85)
+        expect("catch-second-fk-handled-nonzero",catch_source(21,22,99,"Second","ForeignKey","fk-expected"),90)
+        expect("catch-second-fk-wrong-reason-not-handled",catch_source(21,22,99,"Second","Unique","fk-wrong"),86)
+        expect("catch-second-unique-exact-reason",catch_source(23,2,23,"Second","Unique","unique-expected"),90)
+        expect("catch-second-check-exact-reason",catch_source(24,25,24,"Second","Check","check-expected",200),90)
+        intact("typed-handled-rollback-is-not-commit-no-partial-data",2)
+        record("catch-revoke-second-table",pg(db,"REVOKE INSERT ON public.invoices FROM xeo_test_writer").returncode==0)
+        try:
+            expect("catch-second-permission-exact-reason",catch_source(26,27,26,"Second","PermissionDenied","permission-expected"),90)
+            intact("catch-permission-no-partial-data",2)
+        finally:
+            record("catch-restore-second-table",pg(db,"GRANT INSERT ON public.invoices TO xeo_test_writer").returncode==0)
+        record("catch-extra-required-field-drift",pg(db,"ALTER TABLE public.invoices ADD COLUMN required_extra int NOT NULL DEFAULT 0; ALTER TABLE public.invoices ALTER COLUMN required_extra DROP DEFAULT").returncode==0)
+        try:
+            expect("catch-second-not-null-exact-reason",catch_source(28,29,28,"Second","NotNull","not-null-expected"),90)
+            intact("catch-not-null-no-partial-data",2)
+        finally:
+            record("catch-extra-field-removed",pg(db,"ALTER TABLE public.invoices DROP COLUMN required_extra").returncode==0)
+        record("catch-test-other-error-trigger-installed",pg(db,"CREATE FUNCTION public.test_other() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture error'; END; $$; CREATE TRIGGER test_other BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_other()").returncode==0)
+        try:
+            expect("catch-second-other-exact-reason",catch_source(30,31,30,"Second","Other","other-expected"),90)
+            intact("catch-other-no-partial-data",2)
+        finally:
+            record("catch-test-other-error-trigger-removed",pg(db,"DROP TRIGGER test_other ON public.invoices; DROP FUNCTION public.test_other()").returncode==0)
+        record("catch-test-zero-row-trigger-installed",pg(db,"CREATE FUNCTION public.test_suppress() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$; CREATE TRIGGER test_suppress BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_suppress()").returncode==0)
+        try:
+            expect("catch-second-affected-rows-exact-reason",catch_source(32,33,32,"Second","AffectedRows","zero-expected"),90)
+            intact("catch-affected-rows-no-partial-data",2)
+        finally:
+            record("catch-test-zero-row-trigger-removed",pg(db,"DROP TRIGGER test_suppress ON public.invoices; DROP FUNCTION public.test_suppress()").returncode==0)
+        trap="let n:UInt8=255 let bad:UInt8=n+1 return bad>0"
+        expect("catch-native-arithmetic-trap-after-confirmed-rollback",catch_source(34,35,99,"Second","ForeignKey","trap",handler_body=trap),70)
+        intact("catch-arithmetic-failure-does-not-undo-rollback",2)
+        stalled=expect("catch-nonterminating-watchdog-preserves-rollback",catch_source(34,35,99,"Second","ForeignKey","catch-loop",handler_body="while true { } return true"),89)
+        record("catch-watchdog-authoritative-confirmed-rollback",b"rollback confirmed" in stalled.stderr and b"do not retry" in stalled.stderr)
+        intact("catch-watchdog-no-partial-data",2)
+        expect("catch-handler-bypassed-on-confirmed-commit",catch_source(34,35,34,"Second","ForeignKey","commit-bypass",handler_body=trap),0)
+        intact("commit-not-caught",3)
+        expect("catch-handler-bypassed-on-preflight-connect-error",catch_source(36,37,36,"Second","ForeignKey",handler_body=trap),83,pol=policy(wrong_ca),cert=wrong_ca)
+        intact("connect-failure-not-caught",3)
+        record("catch-isolated-writer-role-elevation",pg("postgres","ALTER ROLE xeo_test_writer CREATEDB").returncode==0)
+        try:
+            expect("catch-handler-bypassed-on-begin-role-rejection",catch_source(36,37,36,"Second","ForeignKey","begin-role",handler_body=trap),84)
+            intact("begin-failure-not-caught",3)
+        finally:
+            record("catch-isolated-writer-role-restored",pg("postgres","ALTER ROLE xeo_test_writer NOCREATEDB").returncode==0)
+        record("catch-test-disconnect-trigger-installed",pg(db,"CREATE FUNCTION public.test_disconnect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()); RETURN NEW; END; $$; CREATE TRIGGER test_disconnect BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_disconnect()").returncode==0)
+        try:
+            expect("catch-handler-bypassed-on-unconfirmed-rollback",catch_source(36,37,36,"Second","ForeignKey","rollback-unknown",handler_body=trap),87)
+            intact("unconfirmed-rollback-not-caught",3)
+        finally:
+            record("catch-test-disconnect-trigger-removed",pg(db,"DROP TRIGGER test_disconnect ON public.invoices; DROP FUNCTION public.test_disconnect()").returncode==0)
+        record("catch-deferred-COMMIT-pause-installed",pg(db,"CREATE FUNCTION public.test_commit_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NULL; END; $$; CREATE CONSTRAINT TRIGGER test_commit_pause AFTER INSERT ON public.invoices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_commit_pause()").returncode==0)
+        try:
+            status,out,err=during_commit(catch_source(38,39,38,"Second","ForeignKey","commit-unknown",handler_body=trap),kill_db=True,case="v4")
+            record("catch-handler-bypassed-on-actual-unknown-commit",status==88)
+            intact("unknown-commit-not-caught",3)
+            status,out,err=during_commit(catch_source(40,41,40,"Second","ForeignKey","commit-receipt-loss",handler_body=trap),kill_child=True,case="v4")
+            record("catch-mode-confirmed-commit-receipt-loss-safe-outcome",status==89 and b"confirmed committed" in err and b"do not retry" in err)
+            intact("catch-mode-confirmed-commit-retained",4)
+        finally:
+            record("catch-deferred-COMMIT-pause-removed",pg(db,"DROP TRIGGER test_commit_pause ON public.invoices; DROP FUNCTION public.test_commit_pause()").returncode==0)
+        # Lose the *native* receipt while second statement sleeps and then
+        # fails; broker still knows confirmed rollback, not commit.
+        record("catch-deferred-failing-statement-installed",pg(db,"CREATE FUNCTION public.test_slow_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RAISE EXCEPTION 'fixture error'; END; $$; CREATE TRIGGER test_slow_fail BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_slow_fail()").returncode==0)
+        try:
+            status,out,err=during_commit(catch_source(42,43,42,"Second","Other","receipt-loss-rollback"),kill_child=True,statement=True,case="v4-statement")
+            record("catch-mode-rollback-receipt-loss-preserves-rollback",status==89 and b"rollback confirmed" in err and b"do not retry" in err)
+            intact("catch-mode-rollback-receipt-loss-no-partial-data",4)
+        finally:
+            record("catch-deferred-failing-statement-removed",pg(db,"DROP TRIGGER test_slow_fail ON public.invoices; DROP FUNCTION public.test_slow_fail()").returncode==0)
+        invalid=catch_source(44,45,44,"Second","Other")
+        reject("catch-reserved-type-collision",invalid.replace("type CustomerId", "type DbRollback = distinct UInt8\ntype CustomerId",1))
+        reject("catch-handler-wrong-typed-argument",invalid.replace("failure:DbRollback","failure:UInt8",1))
+        reject("catch-handler-constructor-forgery",catch_source(44,45,44,"Second","Other",handler_body="let forged=DbWriteReason.Unique return true"))
+        reject("catch-handler-effect-denied",catch_source(44,45,44,"Second","Other",handler_body="io.println(1) return true"))
+        reject("catch-handler-db-operation-denied",catch_source(44,45,44,"Second","Other",handler_body="db.insert(add_customer,CustomerId(1),String(1)) return true"))
+        reject("catch-handler-recursion",catch_source(44,45,44,"Second","Other",handler_body="return onRollback(failure)"))
+        reject("catch-handler-dead-branch-recursion",catch_source(44,45,44,"Second","Other",handler_body="return true || onRollback(failure)"))
+        reject("catch-handler-nonexhaustive",catch_source(44,45,44,"Second","Other",handler_body="match failure {First(reason)=>{return true}}"))
+        reject("catch-handler-wrong-name",invalid.replace("catch DbRollback => onRollback","catch DbRollback => noSuch"))
+        reject("catch-ordinary-inner-catch-not-supported",invalid.replace("try {transaction db {","transaction db {try {",1))
+        intact("catch-invalid-sources-no-inserts",4)
         record("no-persistent-stage-or-credential-copy",sorted(p.name for p in app.iterdir())==["atomic.xeo","xeo.toml"])
+
 finally:
     record("native-write-disposable-db-dropped",pg("postgres","DROP DATABASE "+db).returncode==0)
 summary=dict(total=len(results),passed=sum(x["passed"] for x in results),results=results)

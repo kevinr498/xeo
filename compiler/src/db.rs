@@ -492,10 +492,37 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
-            } else if write && self.eat(&T::Fn) {
-                write_invocation = Some(self.write_invocation()?);
-                self.expect(&T::Eof, "end of source after sole transaction entry")?;
-                break;
+            } else if write && self.current().kind == T::Fn {
+                if matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
+                {
+                    self.eat(&T::Fn);
+                    let mut entry = self.write_invocation()?;
+                    entry.handler = handler.take();
+                    write_invocation = Some(entry);
+                    self.expect(&T::Eof, "end of source after sole transaction entry")?;
+                    break;
+                }
+                if handler.is_some() {
+                    return Err(err(
+                        "DB-013",
+                        "only one rollback handler is supported",
+                        self.current().span.clone(),
+                    ));
+                }
+                let (f, instances, end) =
+                    crate::parser::parse_function_at(self.tokens.clone(), self.i)?;
+                handler = Some((f, instances));
+                self.i = end;
+                self.eat(&T::Semi);
+                if self.current().kind != T::Fn
+                    || !matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
+                {
+                    return Err(err(
+                        "DB-013",
+                        "rollback handler must be immediately followed by terminal fn main",
+                        self.current().span.clone(),
+                    ));
+                }
             } else if application && self.current().kind == T::Fn {
                 if matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
                 {
@@ -542,6 +569,10 @@ impl Parser {
         self.expect(&T::LParen, "'('")?;
         self.expect(&T::RParen, "')'")?;
         self.expect(&T::LBrace, "'{'")?;
+        let caught = self.eat(&T::Try);
+        if caught {
+            self.expect(&T::LBrace, "'{' after try")?;
+        }
         self.keyword("transaction")?;
         self.keyword("db")?;
         self.expect(&T::LBrace, "'{'")?;
@@ -550,11 +581,22 @@ impl Parser {
         let second = self.write_call()?;
         self.eat(&T::Semi);
         self.expect(&T::RBrace, "'}' after exactly two INSERT calls")?;
+        let catch_name = if caught {
+            self.expect(&T::RBrace, "'}' after try transaction")?;
+            self.expect(&T::Catch, "'catch' after try transaction")?;
+            self.keyword("DbRollback")?;
+            self.expect(&T::FatArrow, "'=>' before rollback handler")?;
+            Some(self.ident()?.0)
+        } else {
+            None
+        };
         self.expect(&T::RBrace, "'}' after transaction")?;
         Ok(RawWriteInvocation {
             first,
             second,
             span,
+            catch_name,
+            handler: None,
         })
     }
     fn write_call(&mut self) -> Result<RawWriteCall> {
@@ -1688,6 +1730,8 @@ struct RawWriteInvocation {
     first: RawWriteCall,
     second: RawWriteCall,
     span: Span,
+    catch_name: Option<String>,
+    handler: Option<(crate::ast::Function, Vec<crate::ast::GenericInstance>)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteValue {
@@ -1702,6 +1746,7 @@ pub struct WriteApplication {
     schema: Schema,
     names: [String; 2],
     values: [Vec<WriteValue>; 2],
+    rollback_handler: Option<CheckedHandler>,
 }
 impl WriteApplication {
     pub fn schema(&self) -> &Schema {
@@ -1715,6 +1760,9 @@ impl WriteApplication {
                 .find(|p| p.name() == name)
                 .expect("checked plan")
         })
+    }
+    pub fn rollback_handler(&self) -> Option<&CheckedHandler> {
+        self.rollback_handler.as_ref()
     }
     pub fn values(&self) -> [&[WriteValue]; 2] {
         [&self.values[0], &self.values[1]]
@@ -1759,7 +1807,9 @@ impl WriteApplication {
 /// by retrying another grammar or inspecting executable SQL strings.
 pub fn is_write_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
-    Ok(schema_tokens(&tokens)&&tokens.windows(7).any(|w|matches!(w,[Token{kind:T::Fn,..},Token{kind:T::Ident(a),..},Token{kind:T::LParen,..},Token{kind:T::RParen,..},Token{kind:T::LBrace,..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="main"&&b=="transaction"&&c=="db")))
+    let direct=tokens.windows(7).any(|w|matches!(w,[Token{kind:T::Fn,..},Token{kind:T::Ident(a),..},Token{kind:T::LParen,..},Token{kind:T::RParen,..},Token{kind:T::LBrace,..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="main"&&b=="transaction"&&c=="db"));
+    let caught=tokens.windows(9).any(|w|matches!(w,[Token{kind:T::Fn,..},Token{kind:T::Ident(a),..},Token{kind:T::LParen,..},Token{kind:T::RParen,..},Token{kind:T::LBrace,..},Token{kind:T::Try,..},Token{kind:T::LBrace,..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="main"&&b=="transaction"&&c=="db"));
+    Ok(schema_tokens(&tokens) && (direct || caught))
 }
 fn canonical_uuid(s: &str) -> Option<[u8; 16]> {
     let b = s.as_bytes();
@@ -1806,6 +1856,19 @@ pub fn parse_write_application(source: &str) -> Result<WriteApplication> {
             raw.span,
         ));
     }
+    let rollback_handler = match (raw.catch_name.as_deref(), raw.handler) {
+        (None, None) => None,
+        (Some(name), Some((f, instances))) if f.name == name => {
+            Some(check_rollback_handler(&schema, f, instances)?)
+        }
+        _ => {
+            return Err(err(
+                "DB-013",
+                "closed catch DbRollback requires exactly its sole declared rollback handler",
+                raw.span.clone(),
+            ))
+        }
+    };
     let mut total = 0usize;
     let mut checked = [Vec::new(), Vec::new()];
     let names = [raw.first.name.clone(), raw.second.name.clone()];
@@ -1866,5 +1929,223 @@ pub fn parse_write_application(source: &str) -> Result<WriteApplication> {
         schema,
         names,
         values: checked,
+        rollback_handler,
+    })
+}
+
+/// Exact compiler-owned reason variant order shared with the v4 wire profile.
+pub const DB_WRITE_REASONS: [&str; 7] = [
+    "Unique",
+    "ForeignKey",
+    "Check",
+    "NotNull",
+    "PermissionDenied",
+    "Other",
+    "AffectedRows",
+];
+fn check_rollback_handler(
+    schema: &Schema,
+    f: crate::ast::Function,
+    instances: Vec<crate::ast::GenericInstance>,
+) -> Result<CheckedHandler> {
+    use crate::{
+        ast, ir,
+        types::{Primitive, Type},
+    };
+    let fail = |msg: &str| err("DB-013", msg, f.span.clone());
+    let reserved = |name: &str| matches!(name, "DbRollback" | "DbWriteReason");
+    if schema.nominals.keys().any(|n| reserved(n))
+        || schema.models.iter().any(|m| reserved(&m.name))
+        || schema.inserts.iter().any(|p| reserved(p.name()))
+    {
+        return Err(fail(
+            "DbRollback and DbWriteReason are reserved compiler-owned catch types",
+        ));
+    }
+    if !logical_name(&f.name)
+        || reserved(&f.name)
+        || schema.nominals.contains_key(&f.name)
+        || schema.models.iter().any(|m| m.name == f.name)
+        || schema.inserts.iter().any(|p| p.name() == f.name)
+        || f.args.len() != 1
+        || f.args[0].borrow.is_some()
+        || f.args[0].ty.name != "DbRollback"
+        || f.result.name != "Bool"
+        || !f.type_params.is_empty()
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || f.ensures.is_some()
+    {
+        return Err(fail("rollback handler must be sole by-value DbRollback -> Bool function without generics, effects or contracts"));
+    }
+    let span = f.span.clone();
+    let reason = Type::Enum {
+        name: "DbWriteReason".into(),
+        words: 1,
+    };
+    let rollback = Type::Enum {
+        name: "DbRollback".into(),
+        words: 2,
+    };
+    let distinct = schema
+        .nominals
+        .iter()
+        .filter_map(|(name, s)| {
+            if let Scalar::Integer(i) = s {
+                Some(ast::DistinctDecl {
+                    name: name.clone(),
+                    base: ast::TypeRef {
+                        name: i.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let reason_enum = ast::EnumDecl {
+        name: "DbWriteReason".into(),
+        type_params: vec![],
+        variants: DB_WRITE_REASONS
+            .iter()
+            .map(|n| ast::VariantDecl {
+                name: (*n).into(),
+                fields: vec![],
+                span: span.clone(),
+            })
+            .collect(),
+        span: span.clone(),
+    };
+    let rollback_enum = ast::EnumDecl {
+        name: "DbRollback".into(),
+        type_params: vec![],
+        variants: ["First", "Second"]
+            .iter()
+            .map(|n| ast::VariantDecl {
+                name: (*n).into(),
+                fields: vec![ast::FieldDecl {
+                    name: "reason".into(),
+                    ty: ast::TypeRef {
+                        name: "DbWriteReason".into(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                }],
+                span: span.clone(),
+            })
+            .collect(),
+        span: span.clone(),
+    };
+    let ast = ast::Program {
+        stdout: false,
+        network: false,
+        web: false,
+        distinct,
+        structs: vec![],
+        enums: vec![reason_enum, rollback_enum],
+        generic_instances: instances,
+        functions: vec![
+            f,
+            ast::Function {
+                name: "main".into(),
+                type_params: vec![],
+                args: vec![],
+                result: ast::TypeRef {
+                    name: "Unit".into(),
+                    span: span.clone(),
+                },
+                throws: vec![],
+                requires: None,
+                ensures: None,
+                body: vec![],
+                span: span.clone(),
+            },
+        ],
+    };
+    let program = crate::sema::lower(&crate::specialize::expand(ast)?)?;
+    let invalid = || {
+        err(
+            "DB-013",
+            "unsupported effect, type or operation in rollback handler",
+            span.clone(),
+        )
+    };
+    if program.stdout
+        || program.listener.is_some()
+        || !program.proofs.is_empty()
+        || program.functions.len() != 2
+        || program.main != 1
+    {
+        return Err(invalid());
+    }
+    let f = &program.functions[0];
+    if f.args != [rollback.clone()]
+        || f.result != Type::BOOL
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || !f.arena_slots.is_empty()
+    {
+        return Err(invalid());
+    }
+    fn ty(t: &Type, rollback: &Type, reason: &Type) -> bool {
+        matches!(
+            t,
+            Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                | Type::Nominal {
+                    repr: Primitive::Integer(_),
+                    ..
+                }
+        ) || t == rollback
+            || t == reason
+    }
+    fn expr(e: &ir::Expr, rollback: &Type, reason: &Type) -> bool {
+        use ir::ExprKind as E;
+        if !ty(&e.ty, rollback, reason) {
+            return false;
+        }
+        match &e.kind {
+            E::Int(_) | E::Bool(_) | E::Local(_) => true,
+            E::Convert { value, .. }
+            | E::NominalWrap(value)
+            | E::NominalUnwrap(value)
+            | E::Unary(_, value) => expr(value, rollback, reason),
+            E::Binary(_, a, b) => expr(a, rollback, reason) && expr(b, rollback, reason),
+            // No synthetic rollback/reason construction in user handler;
+            // only broker-provided typed values can be matched or copied.
+            _ => false,
+        }
+    }
+    fn body(stmts: &[ir::Stmt], rollback: &Type, reason: &Type) -> bool {
+        use ir::Stmt as S;
+        stmts.iter().all(|s| match s {
+            S::Store(_, e) | S::Return(Some(e)) => expr(e, rollback, reason),
+            S::If(c, a, b) => {
+                expr(c, rollback, reason) && body(a, rollback, reason) && body(b, rollback, reason)
+            }
+            S::While(c, b) => expr(c, rollback, reason) && body(b, rollback, reason),
+            S::Match(e, arms) => {
+                expr(e, rollback, reason)
+                    && arms.iter().all(|arm| {
+                        let shape = if e.ty == *rollback {
+                            arm.tag <= 1
+                                && arm.binds.iter().all(|b| b.ty == *reason && b.offset == 1)
+                        } else if e.ty == *reason {
+                            arm.tag < DB_WRITE_REASONS.len() && arm.binds.is_empty()
+                        } else {
+                            false
+                        };
+                        shape && body(&arm.body, rollback, reason)
+                    })
+            }
+            _ => false,
+        })
+    }
+    if !body(&f.body, &rollback, &reason) {
+        return Err(invalid());
+    }
+    Ok(CheckedHandler {
+        function: f.clone(),
     })
 }
