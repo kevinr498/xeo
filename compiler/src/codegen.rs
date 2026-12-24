@@ -128,6 +128,35 @@ pub fn generate(program: &ir::Program) -> String {
     g.out
 }
 
+/// Emit only a database handler already checked against the closed IR
+/// whitelist, using the ordinary native function ABI and checked operations.
+/// The broker child provides startup, sandbox and arithmetic failure labels.
+pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String {
+    let mut g = Generator {
+        out: String::from("\n.section .text\n"),
+        strings: vec![],
+        label: 0,
+        depth: 0,
+        exit: String::new(),
+        scratch_next: 0,
+        scratch_end: 0,
+        hidden_return: None,
+        arena_used: false,
+        throwing: vec![false],
+        exception_target: None,
+        exception_exit: None,
+        current_throws: false,
+        return_target: None,
+        frame_arena_slots: vec![],
+    };
+    g.function(0, handler.function());
+    assert!(
+        g.strings.is_empty() && !g.arena_used,
+        "validated handler cannot use native runtime authority"
+    );
+    g.out
+}
+
 #[derive(Clone)]
 struct UnwindTarget {
     label: String,

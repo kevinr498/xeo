@@ -139,6 +139,59 @@ query="{query}"
         failure("nonliteral-parameter",text=source.replace("RowId(7)","RowId(3+4)"))
         failure("arbitrary-sql-string-not-a-query",text=source.replace("expectOne(find", 'expectOne("SELECT rating FROM native_rows"'))
         failure("many-query-not-allowed",text=source.replace("WHERE id=:id", "WHERE rating=:id").replace("query find(id:RowId)", "query find(id:UInt8)").replace("RowId(7)","UInt8(42)"))
+        # 0.26: real committed results cross the same private pipe boundary;
+        # the ordinary typed native handler evaluates Some/None, not the host.
+        handle = """import std.db
+type RowId=distinct Int32
+@table("native_rows") model Row{@primary id:RowId rating:UInt8}
+query find(id:RowId){SELECT rating FROM Row WHERE id=:id}
+fn handle(row:Optional<UInt8>)->Bool {
+    match row {
+        None => { return false }
+        Some(v) => { let a:UInt16 = UInt16(v)+10 return a>50 }
+    }
+}
+fn main(){db.applyOne(find,RowId(7),handle)}
+"""
+        example_handler = (root / "examples/postgresql_native_handler/apply.xeo").read_text()
+        def handler_success(name, text, row="present"):
+            v=execute(text=text)
+            pattern=rb"Native DB handler accepted "+row.encode()+rb" row \(plan SHA-256 [a-f0-9]{64}; one committed read-only transaction\)\.\n"
+            record(name,v.returncode==0 and re.fullmatch(pattern,v.stdout) is not None)
+            return v.stdout
+        def handler_fail(name,text,status=None):
+            v=execute(text=text)
+            record(name,(v.returncode==status if status is not None else v.returncode!=0) and b"Native DB handler accepted" not in v.stdout)
+        h=handler_success("native-handler-exact-tracked-example",example_handler)
+        record("native-handler-deterministic-exact-source",h==handler_success("native-handler-repeat",example_handler))
+        base=handler_success("native-handler-arithmetic",handle)
+        changed=handler_success("native-handler-changed-source-still-true",handle.replace("a>50","a>49"))
+        record("native-handler-changed-plan-digest",changed!=base)
+        handler_fail("native-handler-present-false",handle.replace("a>50","a>55"),82)
+        handler_fail("native-handler-none-false",handle.replace("RowId(7)","RowId(9)"),82)
+        handler_success("native-handler-none-true",handle.replace("return false","return true").replace("RowId(7)","RowId(9)"),row="absent")
+        handler_fail("native-handler-width-drift-no-handler",handle.replace("RowId(7)","RowId(8)").replace("return false","return true"),80)
+        handler_fail("native-handler-cardinality-drift-no-handler",handle.replace('"native_rows"','"native_drift"').replace("return false","return true"),80)
+        handler_fail("native-handler-query-error-no-handler",handle.replace('"native_rows"','"missing_table"').replace("return false","return true"),80)
+        handler_fail("native-handler-checked-arithmetic-trap",handle.replace("let a:UInt16 = UInt16(v)+10 return a>50","let a:UInt8=v+255 return a>0"),70)
+        handler_success("native-handler-loop-and-branch",handle.replace("let a:UInt16 = UInt16(v)+10 return a>50","var x:UInt16=UInt16(v) var n:UInt16=0 while n<10 { x+=1 n+=1 } if x>50 {return true} else{return false}"))
+        handler_success("native-handler-copy-optional",handle.replace("match row {","let copied:Optional<UInt8>=row match copied {"))
+        nominal=handle.replace("type RowId=distinct Int32","type RowId=distinct Int32 type Rating=distinct UInt8").replace("rating:UInt8","rating:Rating").replace("Optional<UInt8>","Optional<Rating>").replace("UInt16(v)","UInt16(unwrap(v))")
+        handler_success("native-handler-nominal-result",nominal)
+        handler_fail("native-handler-wrong-nominal-result",nominal.replace("Optional<Rating>","Optional<UInt8>"))
+        handler_fail("native-handler-wrong-result-scalar",handle.replace("Optional<UInt8>","Optional<UInt16>"))
+        handler_fail("native-handler-nonbool-return",handle.replace("->Bool","->UInt8"))
+        handler_fail("native-handler-nonexhaustive-match",handle.replace("None => { return false }",""))
+        handler_fail("native-handler-io-denied",handle.replace("return a>50","io.println(v) return true"))
+        handler_fail("native-handler-recursion-denied",handle.replace("return a>50","return handle(row)"))
+        handler_fail("native-handler-dead-branch-call-denied",handle.replace("return a>50","return true || handle(row)"))
+        handler_fail("native-handler-affine-operation-denied",handle.replace("let a:UInt16 = UInt16(v)+10","let x=own(v) let a:UInt16=UInt16(take(x))+10"))
+        handler_fail("native-handler-contract-unsupported",handle.replace("->Bool {","->Bool ensures true {"))
+        handler_fail("native-handler-unknown-name",handle.replace("RowId(7),handle","RowId(7),wrong"))
+        # A loop is typed, but not proven to terminate. Parent must fail and
+        # reap the native process rather than misreport a successful assertion.
+        watch=execute(text=handle.replace("return a>50","while true { } return a>50"))
+        record("native-handler-nonterminating-watchdog",watch.returncode!=0 and b"native child did not finish" in watch.stderr and not watch.stdout)
         failure("default-CLI-feature-disabled",binary=default_cli)
         src.write_text(source)
         manifest.write_text(policy())

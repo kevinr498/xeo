@@ -6,7 +6,11 @@ pub const REQUEST_BYTES: usize = 48;
 pub const RESPONSE_BYTES: usize = 56;
 pub fn request(app: &Application, plan: &[u8; 32]) -> [u8; REQUEST_BYTES] {
     let mut out = [0; REQUEST_BYTES];
-    out[..8].copy_from_slice(b"XEOQ0001");
+    out[..8].copy_from_slice(if app.handler().is_some() {
+        b"XEOQ0002"
+    } else {
+        b"XEOQ0001"
+    });
     out[8..40].copy_from_slice(plan);
     out[40..].copy_from_slice(&app.parameter_word().to_le_bytes());
     out
@@ -17,6 +21,18 @@ pub fn response(plan: &[u8; 32], status: u64, value: u64) -> [u8; RESPONSE_BYTES
     out[8..40].copy_from_slice(plan);
     out[40..48].copy_from_slice(&status.to_le_bytes());
     out[48..].copy_from_slice(&value.to_le_bytes());
+    out
+}
+pub fn response_for(
+    app: &Application,
+    plan: &[u8; 32],
+    status: u64,
+    value: u64,
+) -> [u8; RESPONSE_BYTES] {
+    let mut out = response(plan, status, value);
+    if app.handler().is_some() {
+        out[..8].copy_from_slice(b"XEOR0002");
+    }
     out
 }
 pub fn generate(app: &Application, plan: &[u8; 32]) -> String {
@@ -129,12 +145,37 @@ _start:
             writeln!(s, "  {ins}\n  cmp rax,r13\n  jne .Lprotocol_fail").unwrap();
         }
     }
-    writeln!(
-        s,
-        "  movabs rax,{}\n  cmp r13,rax\n  jne .Lmismatch\n  xor edi,edi\n  jmp .Lexit",
-        app.expected_word()
-    )
-    .unwrap();
+    if app.handler().is_some() {
+        s.push_str(
+            r#"  mov r12d,1
+.Lhandler_call:
+  sub rsp,16
+  mov [rsp],r12
+  mov [rsp+8],r13
+  mov rdi,rsp
+  call .Lfn0
+  add rsp,16
+  cmp rax,1
+  je .Lhandler_true
+  test rax,rax
+  jne .Lprotocol_fail
+  jmp .Lmismatch
+.Lhandler_true:
+  xor edi,edi
+  jmp .Lexit
+.Larithmetic_fail:
+  mov edi,70
+  jmp .Lexit
+"#,
+        );
+    } else {
+        writeln!(
+            s,
+            "  movabs rax,{}\n  cmp r13,rax\n  jne .Lmismatch\n  xor edi,edi\n  jmp .Lexit",
+            app.expected_word().expect("checked assertion")
+        )
+        .unwrap();
+    }
     s.push_str(
         r#".Lwait_response:
   mov WORD PTR [rip+.Lpollfd+6],0
@@ -169,9 +210,15 @@ _start:
   jne .Lstartup_fail
   ret
 .Labsent:
-  mov edi,79
-  jmp .Lexit
-.Ldb_fail:
+"#,
+    );
+    if app.handler().is_some() {
+        s.push_str("  xor r12d,r12d\n  jmp .Lhandler_call\n");
+    } else {
+        s.push_str("  mov edi,79\n  jmp .Lexit\n");
+    }
+    s.push_str(
+        r#".Ldb_fail:
   mov edi,80
   jmp .Lexit
 .Lprotocol_fail:
@@ -201,7 +248,7 @@ _start:
     }
     bytes(&mut s, &request(app, plan));
     s.push_str(".balign 8\n.Lreply_prefix:\n");
-    bytes(&mut s, &response(plan, 0, 0)[..40]);
+    bytes(&mut s, &response_for(app, plan, 0, 0)[..40]);
     s.push_str(".balign 8\n.Lfilter:\n");
     let mut n = 0;
     fn emit(s: &mut String, n: &mut usize, code: u16, jt: u8, jf: u8, k: &str) {
@@ -234,5 +281,8 @@ _start:
     allow(&mut s, &mut n, 60, &[]);
     emit(&mut s, &mut n, 6, 0, 0, "0x80000000");
     writeln!(s,".balign 8\n.Lfilter_program:\n  .short {n}\n  .zero 6\n  .quad .Lfilter\n.section .data\n.balign 8\n.Lpollfd: .long 0\n.short 1,0\n.section .bss\n.balign 8\n.Lresponse: .zero 56\n.Lstat: .zero 144\n.section .note.GNU-stack,\"\",@progbits").unwrap();
+    if let Some(handler) = app.handler() {
+        s.push_str(&crate::codegen::db_handler_fragment(handler));
+    }
     s
 }

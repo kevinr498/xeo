@@ -13,6 +13,21 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     }
     .program()
 }
+/// Parse one ordinary function at its original source token position. Used by
+/// the closed database profile; no alternate function grammar or evaluator.
+pub(crate) fn parse_function_at(
+    tokens: Vec<Token>,
+    i: usize,
+) -> Result<(Function, Vec<GenericInstance>, usize)> {
+    let mut p = Parser {
+        tokens,
+        i,
+        depth: 0,
+        generic_instances: BTreeMap::new(),
+    };
+    let f = p.function()?;
+    Ok((f, p.generic_instances.into_values().collect(), p.i))
+}
 struct Parser {
     tokens: Vec<Token>,
     i: usize,

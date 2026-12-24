@@ -1,0 +1,27 @@
+import std.db
+
+type RowId = distinct Int32
+@table("native_rows")
+model Row {
+    @primary id: RowId
+    rating: UInt8
+}
+query find(id: RowId) {
+    SELECT rating FROM Row WHERE id = :id
+}
+
+fn handle(row: Optional<UInt8>) -> Bool {
+    match row {
+        None => {
+            return false
+        }
+        Some(v) => {
+            let adjusted: UInt16 = UInt16(v) + 10
+            return adjusted > 50
+        }
+    }
+}
+
+fn main() {
+    db.applyOne(find, RowId(7), handle)
+}

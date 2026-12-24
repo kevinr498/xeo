@@ -12,7 +12,7 @@ const SOURCE:&str="import std.db type RowId=distinct Int32 @table(\"native_rows\
 fn checked_application_exact_literal_types_and_shape() {
     let a = db::parse_application(SOURCE).unwrap();
     assert_eq!(a.parameter(), 7);
-    assert_eq!(a.expected(), 42);
+    assert_eq!(a.expected(), Some(42));
     assert!(db::parse_schema(SOURCE).is_err());
     for (from, to) in [
         ("RowId(7)", "Int32(7)"),
@@ -46,7 +46,7 @@ fn checked_application_exact_literal_types_and_shape() {
         .replace("UInt8(42)", "UInt64(18446744073709551615)");
     assert_eq!(
         db::parse_application(&max).unwrap().expected_word(),
-        u64::MAX
+        Some(u64::MAX)
     );
     assert!(db::parse_application(&format!("{SOURCE} fn extra(){{}}")).is_err());
 }
@@ -201,4 +201,147 @@ fn native_child_wait_is_bounded_test_only_short_timeout() {
     assert_eq!(request, db_child::request(&a, &[0; 32]));
     assert_eq!(child.wait().unwrap().code(), Some(81));
     drop(input);
+}
+
+const APPLY: &str = r#"import std.db
+type RowId=distinct Int32
+@table("native_rows") model Row{@primary id:RowId rating:UInt8}
+query find(id:RowId){SELECT rating FROM Row WHERE id=:id}
+fn handle(row:Optional<UInt8>)->Bool {
+    match row {
+        None => { return false }
+        Some(v) => { let a:UInt16 = UInt16(v)+10 return a>50 }
+    }
+}
+fn main(){db.applyOne(find,RowId(7),handle)}
+"#;
+#[test]
+fn handler_ordinary_type_checks_and_closed_ir() {
+    let a = db::parse_application(APPLY).unwrap();
+    assert_eq!(a.handler().unwrap().name(), "handle");
+    assert_eq!(a.expected(), None);
+    for (old, new) in [
+        ("Optional<UInt8>", "Optional<UInt16>"),
+        ("->Bool", "->UInt8"),
+        ("fn handle(", "fn handle<T>("),
+        ("row:Optional", "row:&Optional"),
+        ("None => { return false }", "None => { return 0 }"),
+        ("None => { return false }", ""),
+        ("let a:UInt16 = UInt16(v)+10", "let a:UInt16 = v+10"),
+        (
+            "let a:UInt16 = UInt16(v)+10",
+            "let x=own(v) let a:UInt16=UInt16(take(x))+10",
+        ),
+        (
+            "let a:UInt16 = UInt16(v)+10",
+            "let x=allocate(v) let a:UInt16=UInt16(extract(x))+10",
+        ),
+        (
+            "let a:UInt16 = UInt16(v)+10",
+            "let x=\"secret\" let a:UInt16=UInt16(v)+10",
+        ),
+        (
+            "let a:UInt16 = UInt16(v)+10",
+            "let x=Result<UInt8,UInt8>.Ok(v) let a:UInt16=UInt16(v)+10",
+        ),
+        ("return a>50", "return handle(row)"),
+        ("return a>50", "return true || handle(row)"),
+        ("return a>50", "io.println(v) return true"),
+        ("->Bool {", "->Bool ensures true {"),
+        (
+            "db.applyOne(find,RowId(7),handle)",
+            "db.applyOne(find,RowId(7),wrong)",
+        ),
+        (
+            "db.applyOne(find,RowId(7),handle)",
+            "db.expectOne(find,RowId(7),UInt8(42))",
+        ),
+    ] {
+        assert!(
+            db::parse_application(&APPLY.replace(old, new)).is_err(),
+            "accepted {old}->{new}"
+        );
+    }
+}
+fn run_handler(src: &str, reply_status: u64, value: u64) -> i32 {
+    let app = db::parse_application(src).unwrap();
+    let digest = [3; 32];
+    let (_d, x) = compile(&db_child::generate(&app, &digest));
+    let mut child = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut request = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut request)
+        .unwrap();
+    assert_eq!(request, db_child::request(&app, &digest));
+    assert_eq!(&request[..8], b"XEOQ0002");
+    let response = db_child::response_for(&app, &digest, reply_status, value);
+    assert_eq!(&response[..8], b"XEOR0002");
+    child.stdin.take().unwrap().write_all(&response).unwrap();
+    child.wait().unwrap().code().unwrap()
+}
+#[test]
+fn actual_native_optional_handler_result_branches_arithmetic_and_nominal() {
+    assert_eq!(run_handler(APPLY, 0, 42), 0);
+    assert_eq!(run_handler(APPLY, 0, 40), 82);
+    assert_eq!(run_handler(APPLY, 1, 0), 82);
+    assert_eq!(run_handler(APPLY, 0, 256), 81);
+    assert_eq!(run_handler(APPLY, 2, 0), 80);
+    assert_eq!(
+        run_handler(&APPLY.replace("return false", "return true"), 1, 0),
+        0
+    );
+    // Ordinary checked UInt8 overflow, not a host evaluation.
+    let trap = APPLY.replace(
+        "let a:UInt16 = UInt16(v)+10 return a>50",
+        "let a:UInt8=v+1 return a>0",
+    );
+    assert_eq!(run_handler(&trap, 0, 255), 70);
+    assert_eq!(run_handler(&trap, 2, 0), 80);
+    let loops=APPLY.replace("let a:UInt16 = UInt16(v)+10 return a>50","var x:UInt16=UInt16(v) var n:UInt16=0 while n<10 { x+=1 n+=1 } if x>50 {return true} else{return false}");
+    assert_eq!(run_handler(&loops, 0, 42), 0);
+    // Exact nominal payload remapped through the ordinary unwrap operation.
+    let nominal = APPLY
+        .replace(
+            "type RowId=distinct Int32",
+            "type RowId=distinct Int32 type Rating=distinct UInt8",
+        )
+        .replace("rating:UInt8", "rating:Rating")
+        .replace("Optional<UInt8>", "Optional<Rating>")
+        .replace("UInt16(v)", "UInt16(unwrap(v))");
+    assert_eq!(run_handler(&nominal, 0, 42), 0);
+    assert!(
+        db::parse_application(&nominal.replace("Optional<Rating>", "Optional<UInt8>")).is_err()
+    );
+    let copy = APPLY.replace(
+        "match row {",
+        "let copied:Optional<UInt8>=row match copied {",
+    );
+    assert_eq!(run_handler(&copy, 0, 42), 0);
+    let short = APPLY.replace(
+        "let a:UInt16 = UInt16(v)+10 return a>50",
+        "return true || (v+1)>0",
+    );
+    assert_eq!(run_handler(&short, 0, 255), 0);
+    let signed = APPLY
+        .replace("rating:UInt8", "rating:Int8")
+        .replace("Optional<UInt8>", "Optional<Int8>")
+        .replace(
+            "let a:UInt16 = UInt16(v)+10 return a>50",
+            "return v == -128",
+        );
+    assert_eq!(run_handler(&signed, 0, (-128i64) as u64), 0);
+    assert_eq!(run_handler(&signed, 0, 128), 81);
+    let ctor = APPLY.replace(
+        "match row {",
+        "let v:Optional<UInt8>=Optional<UInt8>.Some(value:42) match v {",
+    );
+    assert_eq!(run_handler(&ctor, 0, 0), 0);
 }

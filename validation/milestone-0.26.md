@@ -1,0 +1,9 @@
+# Xeo 0.26 — ordinary native typed Optional database handler
+
+A real committed single-row integer result or missing row enters a strictly compiler-checked ordinary native Xeo Optional handler. No second host evaluator. Existing v1 literal assertion profile remains usable; v2 semantic plan includes exact source identity, handler and checked query. Actual scoped TLS read-only transactions, mandatory native seccomp/pipes, strict compiler IR whitelist.
+
+**Initial independent real PostgreSQL17.12 TLS acceptance: 66/66**, including 39 prior native assertion/regression checks and 27 new handler checks: exact source example, deterministic plan and changed handler digest, Some/None accepted/rejected, typed arithmetic and loop/branch, Optional copy, nominal payload identity, actual range/cardinality/query error cannot invoke handler, checked arithmetic trap70, rejected invalid signature, nonexhaustive match, recursion/dead branch calls, effects/ownership and contracts, actual nonterminating handler watchdog. Restricted role, unchanged tables, no residual reader connection or staging. Independent suite operates only in explicitly disposable isolated local fixture, not production. See [0.26 spec](../specification/postgresql-native-handler.md).
+
+The package gate reexecutes the existing standalone examples and offline schema artifacts; both native DB examples are source only, explicitly executed by the independent optional-broker TLS harness in pristine rebuild. No general DB deployment or production qualification.
+
+Frozen-source developer tests: 128/128 default Rust tests, including six parser/native DB child tests and prior regression/security tests. Actual native tests signed/narrow integer result canonicalization, malformed frame, Option construction and copy, short-circuit avoids overflow, loops/nominal identity, DB failure not reaching handler. Full release package also verifies optional broker and libpq tests and both actual PostgreSQL fixtures.

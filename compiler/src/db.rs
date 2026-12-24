@@ -339,6 +339,7 @@ impl Parser {
         let mut nominals = Vec::new();
         let mut queries = Vec::new();
         let mut invocation = None;
+        let mut handler = None;
         while self.current().kind != T::Eof {
             if self.eat(&T::Type) {
                 let (name, span) = self.ident()?;
@@ -408,10 +409,37 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
-            } else if application && self.eat(&T::Fn) {
-                invocation = Some(self.invocation()?);
-                self.expect(&T::Eof, "end of source after sole database entry")?;
-                break;
+            } else if application && self.current().kind == T::Fn {
+                if matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
+                {
+                    self.eat(&T::Fn);
+                    let mut entry = self.invocation()?;
+                    entry.handler = handler.take();
+                    invocation = Some(entry);
+                    self.expect(&T::Eof, "end of source after sole database entry")?;
+                    break;
+                }
+                if handler.is_some() {
+                    return Err(err(
+                        "DB-010",
+                        "only one ordinary handler is supported",
+                        self.current().span.clone(),
+                    ));
+                }
+                let (f, instances, end) =
+                    crate::parser::parse_function_at(self.tokens.clone(), self.i)?;
+                handler = Some((f, instances));
+                self.i = end;
+                self.eat(&T::Semi);
+                if self.current().kind != T::Fn
+                    || !matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
+                {
+                    return Err(err(
+                        "DB-010",
+                        "handler must be immediately followed by terminal fn main",
+                        self.current().span.clone(),
+                    ));
+                }
             } else {
                 return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query declarations; no executable code or other imports",self.current().span.clone()));
             }
@@ -444,13 +472,24 @@ impl Parser {
         self.expect(&T::LBrace, "'{'")?;
         self.keyword("db")?;
         self.expect(&T::Dot, "'.'")?;
-        self.keyword("expectOne")?;
+        let (method, method_span) = self.ident()?;
+        if !matches!(method.as_str(), "expectOne" | "applyOne") {
+            return Err(err(
+                "DB-008",
+                "unsupported database entry method",
+                method_span,
+            ));
+        }
         self.expect(&T::LParen, "'('")?;
         let (query, _) = self.ident()?;
         self.expect(&T::Comma, "','")?;
         let param = self.literal()?;
         self.expect(&T::Comma, "','")?;
-        let expected = self.literal()?;
+        let (expected, handler_name) = if method == "expectOne" {
+            (Some(self.literal()?), None)
+        } else {
+            (None, Some(self.ident()?.0))
+        };
         self.expect(&T::RParen, "')'")?;
         self.eat(&T::Semi);
         self.expect(&T::RBrace, "'}'")?;
@@ -458,6 +497,8 @@ impl Parser {
             query,
             param,
             expected,
+            handler_name,
+            handler: None,
             span,
         })
     }
@@ -995,14 +1036,28 @@ impl Schema {
 struct RawInvocation {
     query: String,
     param: (String, i128),
-    expected: (String, i128),
+    expected: Option<(String, i128)>,
+    handler_name: Option<String>,
+    handler: Option<(crate::ast::Function, Vec<crate::ast::GenericInstance>)>,
     span: Span,
+}
+pub struct CheckedHandler {
+    function: crate::ir::Function,
+}
+impl CheckedHandler {
+    pub fn name(&self) -> &str {
+        &self.function.name
+    }
+    pub(crate) fn function(&self) -> &crate::ir::Function {
+        &self.function
+    }
 }
 pub struct Application {
     schema: Schema,
     query: String,
     parameter: i128,
-    expected: i128,
+    expected: Option<i128>,
+    handler: Option<CheckedHandler>,
 }
 impl Application {
     pub fn schema(&self) -> &Schema {
@@ -1018,14 +1073,17 @@ impl Application {
     pub fn parameter(&self) -> i128 {
         self.parameter
     }
-    pub fn expected(&self) -> i128 {
+    pub fn expected(&self) -> Option<i128> {
         self.expected
+    }
+    pub fn handler(&self) -> Option<&CheckedHandler> {
+        self.handler.as_ref()
     }
     pub fn parameter_word(&self) -> u64 {
         self.parameter as u64
     }
-    pub fn expected_word(&self) -> u64 {
-        self.expected as u64
+    pub fn expected_word(&self) -> Option<u64> {
+        self.expected.map(|v| v as u64)
     }
 }
 pub fn parse_application(source: &str) -> Result<Application> {
@@ -1041,7 +1099,7 @@ pub fn parse_application(source: &str) -> Result<Application> {
     let raw = invocation.ok_or_else(|| {
         err(
             "DB-008",
-            "database application requires one terminal fn main db.expectOne entry",
+            "database application requires one terminal fn main db.expectOne or db.applyOne entry",
             0..0,
         )
     })?;
@@ -1056,7 +1114,7 @@ pub fn parse_application(source: &str) -> Result<Application> {
         || q.projection[0].nullable
         || !q.at_most_one
     {
-        return Err(fail("db.expectOne requires one parameter, one nonnullable projection, and an at_most_one query"));
+        return Err(fail("database entry requires one parameter, one nonnullable projection, and an at_most_one query"));
     }
     let validate = |(name, value): &(String, i128), ty: &LogicalType| {
         let Scalar::Integer(i) = ty.scalar else {
@@ -1077,11 +1135,206 @@ pub fn parse_application(source: &str) -> Result<Application> {
         Ok(*value)
     };
     let parameter = validate(&raw.param, &q.parameters[0].ty)?;
-    let expected = validate(&raw.expected, &q.projection[0].ty)?;
+    let (expected, handler) =
+        match (
+            raw.expected.as_ref(),
+            raw.handler_name.as_deref(),
+            raw.handler,
+        ) {
+            (Some(expected), None, None) => (Some(validate(expected, &q.projection[0].ty)?), None),
+            (None, Some(name), Some((f, instances))) => {
+                if f.name != name {
+                    return Err(fail("db.applyOne names the sole declared handler"));
+                }
+                (
+                    None,
+                    Some(check_handler(&schema, &q.projection[0].ty, f, instances)?),
+                )
+            }
+            _ => return Err(fail(
+                "db.expectOne forbids handlers; db.applyOne requires exactly one ordinary handler",
+            )),
+        };
     Ok(Application {
         schema,
         query: raw.query,
         parameter,
         expected,
+        handler,
+    })
+}
+
+fn check_handler(
+    schema: &Schema,
+    projection: &LogicalType,
+    f: crate::ast::Function,
+    instances: Vec<crate::ast::GenericInstance>,
+) -> Result<CheckedHandler> {
+    use crate::{
+        ast, ir,
+        types::{Primitive, Type},
+    };
+    let fail = |msg: &str| err("DB-010", msg, f.span.clone());
+    let Scalar::Integer(integer) = projection.scalar else {
+        return Err(fail("handler projection must be integer"));
+    };
+    let payload = if let Some(name) = &projection.nominal {
+        Type::Nominal {
+            name: name.clone(),
+            repr: Primitive::Integer(integer),
+        }
+    } else {
+        Type::Primitive(Primitive::Integer(integer))
+    };
+    let optional = Type::Enum {
+        name: format!("Optional<{}>", payload),
+        words: 2,
+    };
+    if !logical_name(&f.name)
+        || schema.nominals.contains_key(&f.name)
+        || schema.models.iter().any(|m| m.name == f.name)
+        || schema.queries.iter().any(|q| q.name == f.name)
+        || f.args.len() != 1
+        || f.args[0].borrow.is_some()
+        || f.args[0].ty.name != optional.to_string()
+        || f.result.name != "Bool"
+        || !f.type_params.is_empty()
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || f.ensures.is_some()
+    {
+        return Err(fail("db.applyOne requires a non-generic by-value Optional<exact projection type> -> Bool handler, without exceptions/contracts"));
+    }
+    let span = f.span.clone();
+    let distinct = schema
+        .nominals
+        .iter()
+        .filter_map(|(name, s)| {
+            if let Scalar::Integer(i) = s {
+                Some(ast::DistinctDecl {
+                    name: name.clone(),
+                    base: ast::TypeRef {
+                        name: i.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let ast = ast::Program {
+        stdout: false,
+        network: false,
+        web: false,
+        distinct,
+        structs: vec![],
+        enums: vec![],
+        generic_instances: instances,
+        functions: vec![
+            f,
+            ast::Function {
+                name: "main".into(),
+                type_params: vec![],
+                args: vec![],
+                result: ast::TypeRef {
+                    name: "Unit".into(),
+                    span: span.clone(),
+                },
+                throws: vec![],
+                requires: None,
+                ensures: None,
+                body: vec![],
+                span: span.clone(),
+            },
+        ],
+    };
+    let program = crate::sema::lower(&crate::specialize::expand(ast)?)?;
+    let invalid = || {
+        err(
+            "DB-010",
+            "unsupported effect, type or operation in native database handler",
+            span.clone(),
+        )
+    };
+    if program.stdout
+        || program.listener.is_some()
+        || !program.proofs.is_empty()
+        || program.functions.len() != 2
+        || program.main != 1
+    {
+        return Err(invalid());
+    }
+    let f = &program.functions[0];
+    if f.args != [optional.clone()]
+        || f.result != Type::BOOL
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || !f.arena_slots.is_empty()
+    {
+        return Err(invalid());
+    }
+    fn ty(t: &Type, opt: &Type) -> bool {
+        matches!(
+            t,
+            Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                | Type::Nominal {
+                    repr: Primitive::Integer(_),
+                    ..
+                }
+        ) || t == opt
+    }
+    fn expr(e: &ir::Expr, opt: &Type, payload: &Type) -> bool {
+        use ir::ExprKind as E;
+        if !ty(&e.ty, opt) {
+            return false;
+        }
+        match &e.kind {
+            E::Int(_) | E::Bool(_) | E::Local(_) => true,
+            E::Convert { value, .. }
+            | E::NominalWrap(value)
+            | E::NominalUnwrap(value)
+            | E::Unary(_, value) => expr(value, opt, payload),
+            E::Binary(_, a, b) => expr(a, opt, payload) && expr(b, opt, payload),
+            E::EnumConstruct { tag, fields } => {
+                e.ty == *opt
+                    && match (*tag, fields.as_slice()) {
+                        (0, []) => true,
+                        (1, [(1, v)]) => v.ty == *payload && expr(v, opt, payload),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+    fn body(stmts: &[ir::Stmt], opt: &Type, payload: &Type) -> bool {
+        use ir::Stmt as S;
+        stmts.iter().all(|s| match s {
+            S::Store(_, e) | S::Return(Some(e)) => expr(e, opt, payload),
+            S::If(c, a, b) => {
+                expr(c, opt, payload) && body(a, opt, payload) && body(b, opt, payload)
+            }
+            S::While(c, b) => expr(c, opt, payload) && body(b, opt, payload),
+            S::Match(e, arms) => {
+                e.ty == *opt
+                    && expr(e, opt, payload)
+                    && arms.iter().all(|arm| match arm.tag {
+                        0 => arm.binds.is_empty() && body(&arm.body, opt, payload),
+                        1 => {
+                            arm.binds.iter().all(|b| b.ty == *payload && b.offset == 1)
+                                && body(&arm.body, opt, payload)
+                        }
+                        _ => false,
+                    })
+            }
+            _ => false,
+        })
+    }
+    if !body(&f.body, &optional, &payload) {
+        return Err(invalid());
+    }
+    Ok(CheckedHandler {
+        function: f.clone(),
     })
 }

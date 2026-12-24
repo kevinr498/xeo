@@ -337,7 +337,15 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let pass = pass.map_err(|_| fail("invalid password secret"))?;
     // Bind effective policy, schema and exactly one checked invocation, not a
     // filename or mutable adjacent report. Password/path never enter the plan.
-    let canonical=format!("xeo-db-broker-v1\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nquery={}\nparameter={}\nexpected={}\n{}",policy.port,policy.database,policy.role,policy.ca_sha256,policy.query,app.parameter(),app.expected(),app.schema().snapshot_json());
+    let canonical = if let Some(handler) = app.handler() {
+        let source_file = stage.0.join("source.input");
+        fs::write(&source_file, text.as_bytes())
+            .map_err(|_| fail("cannot stage source identity"))?;
+        let source_sha = digest(&source_file)?;
+        format!("xeo-db-broker-v2\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nquery={}\nparameter={}\nhandler={}\nsource_sha256={}\n{}",policy.port,policy.database,policy.role,policy.ca_sha256,policy.query,app.parameter(),handler.name(),source_sha,app.schema().snapshot_json())
+    } else {
+        format!("xeo-db-broker-v1\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nquery={}\nparameter={}\nexpected={}\n{}",policy.port,policy.database,policy.role,policy.ca_sha256,policy.query,app.parameter(),app.expected().expect("checked assertion"),app.schema().snapshot_json())
+    };
     let plan_file = stage.0.join("plan");
     fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage plan"))?;
     let h = digest(&plan_file)?;
@@ -417,18 +425,39 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             (2, 0)
         }
     };
-    let exit = finish(&mut child, &db_child::response(&fp, status, result))?;
-    let wanted = match status {
-        1 => 79,
-        2 => 80,
-        0 if result == app.expected_word() => 0,
-        0 => 82,
-        _ => 81,
+    let exit = finish(
+        &mut child,
+        &db_child::response_for(&app, &fp, status, result),
+    )?;
+    let valid = if app.handler().is_some() {
+        // The ordinary compiled handler alone decides true/false/trap, not
+        // a second host evaluator. No handler executes for DB failure.
+        match status {
+            0 | 1 => matches!(exit, 0 | 70 | 82),
+            2 => exit == 80,
+            _ => false,
+        }
+    } else {
+        let wanted = match status {
+            1 => 79,
+            2 => 80,
+            0 if Some(result) == app.expected_word() => 0,
+            0 => 82,
+            _ => 81,
+        };
+        exit == wanted
     };
-    if exit != wanted {
+    if !valid {
         return Err(fail("unexpected native child status"));
     }
-    if exit == 0 {
+    if app.handler().is_some() && status != 2 {
+        let row = if status == 0 { "present" } else { "absent" };
+        if exit == 0 {
+            println!("Native DB handler accepted {row} row (plan SHA-256 {h}; one committed read-only transaction).");
+        } else {
+            eprintln!("error[DB-009]: native DB handler failed (row {row}, status {exit}; read-only transaction already committed)");
+        }
+    } else if exit == 0 {
         println!(
             "Native DB assertion passed (plan SHA-256 {h}; one committed read-only transaction)."
         );
