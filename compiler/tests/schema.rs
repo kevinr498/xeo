@@ -278,3 +278,124 @@ fn query_limits_and_snapshot_determinism() {
         .join(",");
     assert!(db::parse_schema(&format!("{base}query q({params}){{SELECT id FROM Row}}")).is_err());
 }
+
+#[test]
+fn sealed_insert_plan_exact_types_order_and_offline_snapshot() {
+    let source = include_str!("../../examples/postgresql_atomic_writes/billing.xeo");
+    let schema = db::parse_schema(source).unwrap();
+    assert_eq!(schema.inserts().len(), 2);
+    let insert = &schema.inserts()[1];
+    assert_eq!(insert.name(), "add_invoice");
+    assert_eq!(
+        insert.sql(),
+        r#"INSERT INTO "public"."invoices" ("id", "customer_id", "amount_cents", "installments") VALUES ($1, $2, $3, $4)"#
+    );
+    assert_eq!(insert.parameters()[0].ty.name(), "InvoiceId");
+    assert_eq!(insert.parameters()[1].ty.name(), "CustomerId");
+    assert_eq!(insert.parameters()[2].ty.scalar.postgres_oid(), 1700);
+    assert_eq!(insert.parameters()[3].ty.scalar.postgres_oid(), 21);
+    let json = schema.snapshot_json();
+    assert!(json.contains("xeo-postgresql-schema-v3"));
+    assert!(json.contains("\"read_write_transaction_required\": true"));
+    assert!(json.contains("\"required_capability\": \"Insert\""));
+    assert!(json.contains("\"expected_affected_rows\": 1"));
+    assert!(!schema.ddl().contains("INSERT INTO"));
+    let base = source.split("insert add_customer").next().unwrap();
+    assert_eq!(schema.ddl(), db::parse_schema(base).unwrap().ddl());
+    let reordered=format!("{base} insert q(email:String,id:CustomerId){{INSERT INTO Customer (id,email) VALUES (:id,:email)}}");
+    let q = db::parse_schema(&reordered).unwrap();
+    assert_eq!(
+        q.inserts()[0].sql(),
+        r#"INSERT INTO "public"."customers" ("id", "email") VALUES ($2, $1)"#
+    );
+    let mixed =
+        format!("{reordered} query get(id:CustomerId){{SELECT email FROM Customer WHERE id=:id}}");
+    let q = db::parse_schema(&mixed).unwrap();
+    assert!(q.snapshot_json().contains("\"queries\":"));
+    assert!(q.snapshot_json().contains("\"inserts\":"));
+}
+#[test]
+fn insert_rejects_untyped_wrong_shape_and_unsupported_mutations() {
+    let source = include_str!("../../examples/postgresql_atomic_writes/billing.xeo");
+    let base = source.split("insert add_customer").next().unwrap();
+    for tail in [
+        "insert add(id:UUID,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "insert add(id:InvoiceId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,email:Optional<String>){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,email:String,unused:String){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,id:String){INSERT INTO Customer (id,email) VALUES (:id,:id)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,id) VALUES (:id,:id)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,unknown) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:missing)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email,:email)}",
+        "insert add(id:CustomerId){INSERT INTO Customer (id) VALUES (:id)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email,note) VALUES (:id,:email,:email)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO customers (id,email) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,\"x\")}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,NULL)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,DEFAULT)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email) RETURNING id}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email) ON CONFLICT DO NOTHING}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email),(:id,:email)}",
+        "insert add(id:CustomerId,email:String){UPDATE Customer SET email=:email WHERE id=:id}",
+        "insert Customer(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "query add(id:CustomerId){SELECT id FROM Customer WHERE id=:id} insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email)}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email); DELETE FROM Customer}",
+        "insert add(id:CustomerId,email:String){INSERT INTO Customer (id,email) VALUES (:id,:email)} fn main(){}",
+    ] {assert!(db::parse_schema(&format!("{base}{tail}")).is_err(),"accepted {tail}");}
+    assert!(db::parse_application(&format!(
+        "{source} fn main(){{db.expectOne(add_customer,Int(1),Int(1))}}"
+    ))
+    .is_err());
+}
+
+#[test]
+fn insert_combined_plan_and_exact_target_limits() {
+    let fields = (0..15).map(|i| format!(" f{i}:Int")).collect::<String>();
+    let base = format!("import std.db @table(\"wide\") model Wide{{@primary id:Int {fields}}}");
+    let names = std::iter::once("id".to_string())
+        .chain((0..15).map(|i| format!("f{i}")))
+        .collect::<Vec<_>>();
+    let params = names
+        .iter()
+        .map(|n| format!("{n}:Int"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let values = names
+        .iter()
+        .map(|n| format!(":{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let fields = names.join(",");
+    let good =
+        format!("{base} insert add({params}){{INSERT INTO Wide ({fields}) VALUES ({values})}}");
+    assert_eq!(
+        db::parse_schema(&good).unwrap().inserts()[0]
+            .bindings()
+            .len(),
+        16
+    );
+    assert!(db::parse_schema(&format!(
+        "{base} insert add({params},extra:Int){{INSERT INTO Wide ({fields}) VALUES ({values})}}"
+    ))
+    .is_err());
+    let base = "import std.db @table(\"t\") model T{@primary id:Int x:Int}";
+    let repeated = db::parse_schema(&format!(
+        "{base} insert a(p:Int){{INSERT INTO T (id,x) VALUES (:p,:p)}}"
+    ))
+    .unwrap();
+    assert_eq!(
+        repeated.inserts()[0].sql(),
+        r#"INSERT INTO "public"."t" ("id", "x") VALUES ($1, $1)"#
+    );
+    let plans = (0..63)
+        .map(|i| format!("query q{i}(){{SELECT id FROM T}} "))
+        .collect::<String>();
+    let mixed = format!("{base} {plans} insert a(p:Int){{INSERT INTO T (id,x) VALUES (:p,:p)}}");
+    assert!(db::parse_schema(&mixed).is_ok());
+    assert!(db::parse_schema(&format!(
+        "{mixed} insert b(p:Int){{INSERT INTO T (id,x) VALUES (:p,:p)}}"
+    ))
+    .is_err());
+}

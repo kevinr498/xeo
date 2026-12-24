@@ -1597,3 +1597,46 @@ fn query_schema_cli_preserves_v1_and_rejects_invalid_queries_before_output() {
     assert_eq!(fs::read(&schema).unwrap(), v1);
     assert_eq!(fs::read(&ddl).unwrap(), sql);
 }
+
+#[test]
+fn insert_schema_artifact_v3_transition_and_invalid_source_no_overwrite() {
+    let d = Dir::new();
+    let src = d.0.join("writes.xeo");
+    let base = "import std.db @table(\"rows\") model Row{@primary id:Int note:Optional<String>}";
+    let query = "query get(p:Int){SELECT id FROM Row WHERE id=:p}";
+    let insert = "insert add(p:Int){INSERT INTO Row (id) VALUES (:p)}";
+    let generate = || cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    let schema = d.0.join("build/writes.schema.json");
+    let ddl = d.0.join("build/writes.schema.sql");
+    let report = d.0.join("build/writes.database.json");
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    let v1 = fs::read(&schema).unwrap();
+    let sql = fs::read(&ddl).unwrap();
+    fs::write(&src, format!("{base} {query}")).unwrap();
+    assert!(generate().status.success());
+    let v2 = fs::read(&schema).unwrap();
+    assert_ne!(v1, v2);
+    fs::write(&src, format!("{base} {query} {insert}")).unwrap();
+    assert!(generate().status.success());
+    let v3 = fs::read(&schema).unwrap();
+    assert!(String::from_utf8_lossy(&v3).contains("xeo-postgresql-schema-v3"));
+    let evidence = fs::read_to_string(&report).unwrap();
+    assert_eq!(field(&evidence, "schema_sha256"), hash(&schema));
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    fs::write(
+        &src,
+        format!("{base} insert wrong(p:Int){{INSERT INTO Row (id,note) VALUES (:p,:p)}}"),
+    )
+    .unwrap();
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v3);
+    assert_eq!(fs::read_to_string(&report).unwrap(), evidence);
+    fs::write(&src, format!("{base} {query}")).unwrap();
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v2);
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v1);
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+}

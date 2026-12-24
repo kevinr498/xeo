@@ -43,3 +43,5 @@ The broker requires exact request and EOF, and living child, before invoking 0.2
 ## Remaining
 
 Only one typed integer query, one literal parameter, one nonnull projected scalar and one native Bool callback; ordinary source check/build/run not DB app modes, no arbitrary helpers or general result return/variable binding from main. This profile advances real typed values from DB to ordinary Xeo computation. Next general typed read expressions, explicit typed DB effects, write transaction scope and ownership/rollback-only semantics, then pooling/RLS/outbox under actual adversarial tests. No universal SQL injection or database integrity proof; supported path separates SQL and bound values, and all production role/schema/invariants remain under explicit assumptions. See [actual 0.26 validation](../validation/milestone-0.26.md).
+
+**0.27 status:** [Compiler-typed INSERT and atomic trusted-host write pair](postgresql-write-pair.md) supports exact approved two-INSERT transactions with tested rollback/uncertain outcomes. Native Xeo application write dispatch and general transaction capability remain unsupported. Existing read-only profiles unchanged.

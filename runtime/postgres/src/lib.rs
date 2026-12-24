@@ -69,6 +69,101 @@ impl ApprovedLoopback {
         })
     }
 }
+/// Explicit trusted-host approval of two already checked immutable INSERT
+/// plans. Read approvals cannot be converted; no later schema/name substitution.
+///
+/// ```compile_fail
+/// use xeo_postgres::{ApprovedLoopback,ApprovedWritePair};
+/// fn escalate(read:ApprovedLoopback)->ApprovedWritePair { read.into() }
+/// ```
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedWritePair {
+    endpoint: ApprovedLoopback,
+    first: xeo_compiler::db::Insert,
+    second: xeo_compiler::db::Insert,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStage {
+    Begin,
+    First,
+    Second,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteReason {
+    Unique,
+    ForeignKey,
+    Check,
+    NotNull,
+    PermissionDenied,
+    AffectedRows,
+    Other,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    Approval,
+    Preflight {
+        stage: WriteStage,
+        error: Error,
+    },
+    Connect(Error),
+    Begin,
+    Statement {
+        stage: WriteStage,
+        reason: WriteReason,
+    },
+    RollbackFailed {
+        stage: WriteStage,
+    },
+    CommitUnknown,
+}
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL atomic write failed: {:?}", self)
+    }
+}
+impl std::error::Error for WriteError {}
+pub struct WriteReceipt {
+    affected_rows: [u64; 2],
+}
+impl WriteReceipt {
+    pub fn affected_rows(&self) -> [u64; 2] {
+        self.affected_rows
+    }
+}
+impl ApprovedWritePair {
+    pub fn new(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        first: &str,
+        second: &str,
+    ) -> std::result::Result<Self, WriteError> {
+        if first == second {
+            return Err(WriteError::Approval);
+        }
+        let first = schema
+            .inserts()
+            .iter()
+            .find(|p| p.name() == first)
+            .ok_or(WriteError::Approval)?
+            .clone();
+        let second = schema
+            .inserts()
+            .iter()
+            .find(|p| p.name() == second)
+            .ok_or(WriteError::Approval)?
+            .clone();
+        let endpoint =
+            ApprovedLoopback::new(port, database, role, ca).map_err(|_| WriteError::Approval)?;
+        Ok(Self {
+            endpoint,
+            first,
+            second,
+        })
+    }
+}
 /// No Debug/Display or plaintext getter. Host must supply an approved secret.
 pub struct Password(Vec<u8>);
 impl Password {
@@ -270,7 +365,7 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 #[cfg(feature = "libpq")]
 mod native;
 #[cfg(feature = "libpq")]
-pub use native::read;
+pub use native::{read, write_pair};
 
 #[cfg(test)]
 mod tests {

@@ -6,7 +6,7 @@ use std::{
     ptr::{self, NonNull},
     time::{Duration, Instant},
 };
-use xeo_compiler::db::{Query, Schema};
+use xeo_compiler::db::{Insert, Query, Schema};
 
 #[repr(C)]
 struct PgConn {
@@ -58,6 +58,8 @@ extern "C" {
     ) -> *mut PgResult;
     fn PQresultStatus(r: *const PgResult) -> c_int;
     fn PQcmdStatus(r: *mut PgResult) -> *const c_char;
+    fn PQcmdTuples(r: *mut PgResult) -> *const c_char;
+    fn PQresultErrorField(r: *const PgResult, code: c_int) -> *const c_char;
     fn PQntuples(r: *const PgResult) -> c_int;
     fn PQnfields(r: *const PgResult) -> c_int;
     fn PQfname(r: *const PgResult, col: c_int) -> *const c_char;
@@ -106,6 +108,13 @@ impl Connection {
         unsafe { PQtransactionStatus(self.ptr()) }
     }
     fn connect(approved: &ApprovedLoopback, password: &Password) -> Result<Self> {
+        Self::connect_mode(approved, password, "xeo-experimental-read")
+    }
+    fn connect_mode(
+        approved: &ApprovedLoopback,
+        password: &Password,
+        app_name: &str,
+    ) -> Result<Self> {
         // Fixed settings, no ambient PG* variables or service file selection.
         // Host process configuration must remain stable throughout this call.
         if unsafe { PQlibVersion() } < 170000
@@ -121,7 +130,7 @@ impl Connection {
             ("sslmode","verify-full"),("sslrootcert",ca),("ssl_min_protocol_version","TLSv1.2"),
             ("sslcertmode","disable"),("gssencmode","disable"),("channel_binding","require"),("require_auth","scram-sha-256"),
             ("passfile","/dev/null"),("client_encoding","UTF8"),("target_session_attrs","any"),
-            ("application_name","xeo-experimental-read"),
+            ("application_name",app_name),
             ("options","-c search_path=pg_catalog,pg_temp -c statement_timeout=5000 -c lock_timeout=2000 -c idle_in_transaction_session_timeout=10000"),
             ("connect_timeout","3"),("replication","false"),
         ];
@@ -228,6 +237,9 @@ impl Connection {
         Ok(())
     }
     fn read_only(&self) -> Result<()> {
+        self.transaction_mode(b"on")
+    }
+    fn transaction_mode(&self, expected: &[u8]) -> Result<()> {
         // Fixed private query inside the transaction, not arbitrary application SQL.
         let r = Reply(
             NonNull::new(unsafe {
@@ -240,8 +252,8 @@ impl Connection {
             || unsafe { PQntuples(p) } != 1
             || unsafe { PQnfields(p) } != 1
             || unsafe { PQgetisnull(p, 0, 0) } != 0
-            || unsafe { PQgetlength(p, 0, 0) } != 2
-            || !equal(unsafe { PQgetvalue(p, 0, 0) }, b"on")
+            || unsafe { PQgetlength(p, 0, 0) } != expected.len() as c_int
+            || !equal(unsafe { PQgetvalue(p, 0, 0) }, expected)
             || self.status() != PQTRANS_INTRANS
         {
             return Err(Error::Begin);
@@ -278,6 +290,42 @@ impl Connection {
         }
         if self.status() != PQTRANS_INTRANS {
             return Err(Error::Begin);
+        }
+        Ok(())
+    }
+    fn insert(&self, bound: &BoundInsert) -> std::result::Result<(), WriteReason> {
+        if self.status() != PQTRANS_INTRANS {
+            return Err(WriteReason::Other);
+        }
+        let vals = bound.values.iter().map(|v| v.as_ptr()).collect::<Vec<_>>();
+        let r = Reply(
+            NonNull::new(unsafe {
+                PQexecParams(
+                    self.ptr(),
+                    bound.sql.as_ptr(),
+                    bound.oids.len() as c_int,
+                    bound.oids.as_ptr(),
+                    vals.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            })
+            .ok_or(WriteReason::Other)?,
+        );
+        let p = r.0.as_ptr();
+        if unsafe { PQresultStatus(p) } != PGRES_COMMAND_OK {
+            // Never expose server error messages, details or data values.
+            let sqlstate = unsafe { PQresultErrorField(p, b'C' as c_int) };
+            return Err(classify_sqlstate(sqlstate));
+        }
+        if !equal(unsafe { PQcmdStatus(p) }, b"INSERT 0 1")
+            || !equal(unsafe { PQcmdTuples(p) }, b"1")
+        {
+            return Err(WriteReason::AffectedRows);
+        }
+        if self.status() != PQTRANS_INTRANS {
+            return Err(WriteReason::Other);
         }
         Ok(())
     }
@@ -430,5 +478,242 @@ pub fn read(
             }
             Ok(rows)
         }
+    }
+}
+
+// Only fixed allowlisted SQLSTATE categories cross the trusted-host boundary.
+fn classify_sqlstate(p: *const c_char) -> WriteReason {
+    for (code, reason) in [
+        (b"23505", WriteReason::Unique),
+        (b"23503", WriteReason::ForeignKey),
+        (b"23514", WriteReason::Check),
+        (b"23502", WriteReason::NotNull),
+        (b"42501", WriteReason::PermissionDenied),
+    ] {
+        if equal(p, code) {
+            return reason;
+        }
+    }
+    WriteReason::Other
+}
+struct BoundInsert {
+    sql: CString,
+    oids: Vec<c_uint>,
+    values: Vec<CString>,
+}
+fn bind_insert(plan: &Insert, params: &[TypedValue]) -> Result<BoundInsert> {
+    if params.len() != plan.parameters().len() {
+        return Err(Error::ParameterCount);
+    }
+    let mut values = Vec::with_capacity(params.len());
+    let mut oids = Vec::with_capacity(params.len());
+    for (p, want) in params.iter().zip(plan.parameters()) {
+        if p.ty != want.ty {
+            return Err(Error::ParameterType);
+        }
+        if !p.value.fits(&want.ty) {
+            return Err(Error::ParameterValue);
+        }
+        values.push(CString::new(p.value.encoded()).map_err(|_| Error::ParameterValue)?);
+        oids.push(want.ty.scalar.postgres_oid());
+    }
+    let sql = cstr(&plan.sql()).map_err(|_| Error::ParameterValue)?;
+    Ok(BoundInsert { sql, oids, values })
+}
+/// Exactly two approved INSERTs, no raw SQL or later plan selection. Both
+/// parameter lists fully prepared before any network access. One owned
+/// read-write transaction; failure is returned only after confirmed rollback
+/// or a distinct cleanup/unknown-commit error. No retry or connection reuse.
+pub fn write_pair(
+    approved: &ApprovedWritePair,
+    password: &Password,
+    first: &[TypedValue],
+    second: &[TypedValue],
+) -> std::result::Result<WriteReceipt, WriteError> {
+    let first = bind_insert(&approved.first, first).map_err(|error| WriteError::Preflight {
+        stage: WriteStage::First,
+        error,
+    })?;
+    let second = bind_insert(&approved.second, second).map_err(|error| WriteError::Preflight {
+        stage: WriteStage::Second,
+        error,
+    })?;
+    let c = Connection::connect_mode(&approved.endpoint, password, "xeo-experimental-write-pair")
+        .map_err(WriteError::Connect)?;
+    let mut begun = false;
+    let mut stage = WriteStage::Begin;
+    let work = (|| {
+        c.command(
+            b"BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\0",
+            b"BEGIN",
+        )
+        .map_err(|_| WriteError::Begin)?;
+        begun = true;
+        if c.status() != PQTRANS_INTRANS {
+            return Err(WriteError::Begin);
+        }
+        c.transaction_mode(b"off").map_err(|_| WriteError::Begin)?;
+        c.restricted_role(&approved.endpoint)
+            .map_err(|_| WriteError::Begin)?;
+        stage = WriteStage::First;
+        c.insert(&first)
+            .map_err(|reason| WriteError::Statement { stage, reason })?;
+        stage = WriteStage::Second;
+        c.insert(&second)
+            .map_err(|reason| WriteError::Statement { stage, reason })?;
+        Ok(())
+    })();
+    if let Err(error) = work {
+        c.rollback(begun)
+            .map_err(|_| WriteError::RollbackFailed { stage })?;
+        return Err(error);
+    }
+    if c.status() != PQTRANS_INTRANS
+        || c.command(b"COMMIT\0", b"COMMIT").is_err()
+        || c.status() != PQTRANS_IDLE
+    {
+        let _ = c.rollback(false);
+        return Err(WriteError::CommitUnknown);
+    }
+    Ok(WriteReceipt {
+        affected_rows: [1, 1],
+    })
+}
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    fn ca() -> Temp {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "xeo-write-ca-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Deliberately NOT a certificate: any connection attempted would fail.
+        fs::write(&p, "not a certificate").unwrap();
+        Temp(p.canonicalize().unwrap())
+    }
+    #[test]
+    fn immutable_approval_and_full_preflight_before_network() {
+        let schema = xeo_compiler::db::parse_schema(include_str!(
+            "../../../examples/postgresql_atomic_writes/billing.xeo"
+        ))
+        .unwrap();
+        let ca = ca();
+        let pass = Password::new(b"not a fixture secret").unwrap();
+        assert!(matches!(
+            ApprovedWritePair::new(
+                1,
+                "db",
+                "postgres",
+                &ca.0,
+                &schema,
+                "add_customer",
+                "add_invoice"
+            ),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedWritePair::new(
+                1,
+                "db",
+                "reader",
+                &ca.0,
+                &schema,
+                "add_customer",
+                "add_customer"
+            ),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedWritePair::new(1, "db", "reader", &ca.0, &schema, "add_customer", "missing"),
+            Err(WriteError::Approval)
+        ));
+        let approved = ApprovedWritePair::new(
+            1,
+            "db",
+            "reader",
+            &ca.0,
+            &schema,
+            "add_customer",
+            "add_invoice",
+        )
+        .unwrap();
+        let a = schema.inserts()[0].parameters();
+        let b = schema.inserts()[1].parameters();
+        let first = vec![
+            TypedValue::new(&a[0].ty, Value::Uuid([1; 16])).unwrap(),
+            TypedValue::new(&a[1].ty, Value::Text("x'; --".into())).unwrap(),
+        ];
+        let second = vec![
+            TypedValue::new(&b[0].ty, Value::Uuid([2; 16])).unwrap(),
+            TypedValue::new(&b[1].ty, Value::Uuid([1; 16])).unwrap(),
+            TypedValue::new(&b[2].ty, Value::U64(u64::MAX)).unwrap(),
+            TypedValue::new(&b[3].ty, Value::U8(255)).unwrap(),
+        ];
+        assert!(matches!(
+            write_pair(&approved, &pass, &[], &second),
+            Err(WriteError::Preflight {
+                stage: WriteStage::First,
+                error: Error::ParameterCount
+            })
+        ));
+        assert!(matches!(
+            write_pair(&approved, &pass, &first, &[]),
+            Err(WriteError::Preflight {
+                stage: WriteStage::Second,
+                error: Error::ParameterCount
+            })
+        ));
+        let wrong = vec![
+            TypedValue::new(&a[0].ty, Value::Uuid([2; 16])).unwrap(),
+            TypedValue::new(&b[1].ty, Value::Uuid([1; 16])).unwrap(),
+            TypedValue::new(&b[2].ty, Value::U64(1)).unwrap(),
+            TypedValue::new(&b[3].ty, Value::U8(1)).unwrap(),
+        ];
+        assert!(matches!(
+            write_pair(&approved, &pass, &first, &wrong),
+            Err(WriteError::Preflight {
+                stage: WriteStage::Second,
+                error: Error::ParameterType
+            })
+        ));
+        let bound = bind_insert(&approved.first, &first).unwrap();
+        assert_eq!(bound.oids, [2950, 25]);
+        assert_eq!(bound.values[1].to_bytes(), b"x'; --");
+        assert!(!bound.sql.to_bytes().windows(6).any(|w| w == b"x'; --"));
+        let replacement = xeo_compiler::db::parse_schema(
+            &include_str!("../../../examples/postgresql_atomic_writes/billing.xeo")
+                .replace("\"customers\"", "\"different\""),
+        )
+        .unwrap();
+        assert_eq!(replacement.inserts()[0].table(), "different");
+        assert_eq!(approved.first.table(), "customers");
+        assert_eq!(approved.second.table(), "invoices");
+    }
+    #[test]
+    fn sqlstate_classification_never_exposes_server_text() {
+        for (state, reason) in [
+            (b"23505\0", WriteReason::Unique),
+            (b"23503\0", WriteReason::ForeignKey),
+            (b"23514\0", WriteReason::Check),
+            (b"23502\0", WriteReason::NotNull),
+            (b"42501\0", WriteReason::PermissionDenied),
+            (b"XXXXX\0", WriteReason::Other),
+        ] {
+            assert_eq!(classify_sqlstate(state.as_ptr().cast()), reason);
+        }
+        assert_eq!(classify_sqlstate(ptr::null()), WriteReason::Other);
     }
 }

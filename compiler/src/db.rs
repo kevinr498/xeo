@@ -148,6 +148,59 @@ pub struct Schema {
     nominals: BTreeMap<String, Scalar>,
     models: Vec<Model>,
     queries: Vec<Query>,
+    inserts: Vec<Insert>,
+}
+/// Immutable, compiler-validated INSERT plan. No public constructor or
+/// mutation of approved names, fields, parameters or SQL.
+#[derive(Debug, Clone)]
+pub struct Insert {
+    name: String,
+    model: String,
+    table: String,
+    parameters: Vec<QueryParameter>,
+    bindings: Vec<(String, usize)>,
+}
+impl Insert {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+    pub fn parameters(&self) -> &[QueryParameter] {
+        &self.parameters
+    }
+    pub fn bindings(&self) -> &[(String, usize)] {
+        &self.bindings
+    }
+    pub fn sql(&self) -> String {
+        format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            qtable(&self.table),
+            self.bindings
+                .iter()
+                .map(|(f, _)| quote(f))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.bindings
+                .iter()
+                .map(|(_, p)| format!("${p}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+#[derive(Debug)]
+struct RawInsert {
+    name: String,
+    params: Vec<(String, String)>,
+    model: String,
+    fields: Vec<String>,
+    values: Vec<String>,
+    span: Span,
 }
 #[derive(Debug, Clone)]
 pub struct QueryParameter {
@@ -338,6 +391,7 @@ impl Parser {
         let mut models = Vec::new();
         let mut nominals = Vec::new();
         let mut queries = Vec::new();
+        let mut inserts = Vec::new();
         let mut invocation = None;
         let mut handler = None;
         while self.current().kind != T::Eof {
@@ -401,10 +455,23 @@ impl Parser {
                 self.eat(&T::Semi);
             } else if matches!(&self.current().kind, T::Ident(n) if n == "query") {
                 queries.push(self.query()?);
-                if queries.len() > MAX_QUERIES {
+                if queries.len() + inserts.len() > MAX_QUERIES {
                     return Err(err(
                         "DB-007",
                         "schema exceeds 64 queries",
+                        self.current().span.clone(),
+                    ));
+                }
+                self.eat(&T::Semi);
+            } else if matches!(&self.current().kind,T::Ident(n) if n=="insert") {
+                if application {
+                    return Err(err("DB-011","INSERT declarations are offline/host-only; native application write execution unsupported",self.current().span.clone()));
+                }
+                inserts.push(self.insert()?);
+                if queries.len() + inserts.len() > MAX_QUERIES {
+                    return Err(err(
+                        "DB-011",
+                        "schema exceeds 64 combined query/insert plans",
                         self.current().span.clone(),
                     ));
                 }
@@ -441,10 +508,10 @@ impl Parser {
                     ));
                 }
             } else {
-                return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query declarations; no executable code or other imports",self.current().span.clone()));
+                return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query and INSERT declarations; no executable code or other imports",self.current().span.clone()));
             }
         }
-        Ok((resolve(nominals, models, queries)?, invocation))
+        Ok((resolve(nominals, models, queries, inserts)?, invocation))
     }
     fn literal(&mut self) -> Result<(String, i128)> {
         let (ty, span) = self.ident()?;
@@ -499,6 +566,64 @@ impl Parser {
             expected,
             handler_name,
             handler: None,
+            span,
+        })
+    }
+    fn insert(&mut self) -> Result<RawInsert> {
+        let span = self.keyword("insert")?;
+        let name = self.ident()?.0;
+        self.expect(&T::LParen, "'('")?;
+        let mut params = Vec::new();
+        loop {
+            let p = self.ident()?.0;
+            self.expect(&T::Colon, "':'")?;
+            let ty = self.ident()?.0;
+            params.push((p, ty));
+            if params.len() > MAX_PARAMS {
+                return Err(err("DB-011", "INSERT exceeds 16 parameters", span));
+            }
+            if self.eat(&T::RParen) {
+                break;
+            }
+            self.expect(&T::Comma, "','")?;
+        }
+        self.expect(&T::LBrace, "'{'")?;
+        self.keyword("INSERT")?;
+        self.keyword("INTO")?;
+        let model = self.ident()?.0;
+        self.expect(&T::LParen, "'('")?;
+        let mut fields = Vec::new();
+        loop {
+            fields.push(self.ident()?.0);
+            if fields.len() > MAX_PARAMS {
+                return Err(err("DB-011", "INSERT exceeds 16 target fields", span));
+            }
+            if self.eat(&T::RParen) {
+                break;
+            }
+            self.expect(&T::Comma, "','")?;
+        }
+        self.keyword("VALUES")?;
+        self.expect(&T::LParen, "'('")?;
+        let mut values = Vec::new();
+        loop {
+            self.expect(&T::Colon, "':'")?;
+            values.push(self.ident()?.0);
+            if values.len() > MAX_PARAMS {
+                return Err(err("DB-011", "INSERT exceeds 16 values", span));
+            }
+            if self.eat(&T::RParen) {
+                break;
+            }
+            self.expect(&T::Comma, "','")?;
+        }
+        self.expect(&T::RBrace, "'}'")?;
+        Ok(RawInsert {
+            name,
+            params,
+            model,
+            fields,
+            values,
             span,
         })
     }
@@ -618,6 +743,7 @@ fn resolve(
     nominal_decls: Vec<RawNominal>,
     raw: Vec<RawModel>,
     raw_queries: Vec<RawQuery>,
+    raw_inserts: Vec<RawInsert>,
 ) -> Result<Schema> {
     let mut nominals = BTreeMap::new();
     let mut names = BTreeSet::new();
@@ -878,10 +1004,104 @@ fn resolve(
         });
     }
     queries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut inserts = Vec::new();
+    for raw in raw_inserts {
+        let fail = |message: String| err("DB-011", message, raw.span.clone());
+        if !logical_name(&raw.name) || !names.insert(raw.name.clone()) {
+            return Err(fail(format!(
+                "invalid or duplicate INSERT name '{}'",
+                raw.name
+            )));
+        }
+        let model = models
+            .iter()
+            .find(|m| m.name == raw.model)
+            .ok_or_else(|| fail(format!("unknown INSERT model '{}'", raw.model)))?;
+        let mut parameters = Vec::new();
+        let mut param_names = BTreeSet::new();
+        for (name, ty) in &raw.params {
+            if !logical_name(name) || !param_names.insert(name.clone()) {
+                return Err(fail(format!(
+                    "invalid or duplicate INSERT parameter '{name}'"
+                )));
+            }
+            let ty = if let Some(scalar) = Scalar::from_name(ty) {
+                LogicalType {
+                    nominal: None,
+                    scalar,
+                }
+            } else if let Some(scalar) = nominals.get(ty) {
+                LogicalType {
+                    nominal: Some(ty.clone()),
+                    scalar: scalar.clone(),
+                }
+            } else {
+                return Err(fail(format!(
+                    "unknown or unsupported nonnullable INSERT parameter type '{ty}'"
+                )));
+            };
+            parameters.push(QueryParameter {
+                name: name.clone(),
+                ty,
+            });
+        }
+        if raw.fields.len() != raw.values.len() {
+            return Err(fail("INSERT target and value counts differ".into()));
+        }
+        let mut columns = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        let mut bindings = Vec::new();
+        for (name, param) in raw.fields.iter().zip(&raw.values) {
+            if !columns.insert(name.clone()) {
+                return Err(fail(format!("duplicate INSERT target '{name}'")));
+            }
+            let f = model
+                .fields
+                .iter()
+                .find(|f| f.name == *name)
+                .ok_or_else(|| fail(format!("unknown INSERT field '{}.{name}'", model.name)))?;
+            if f.nullable {
+                return Err(fail(format!(
+                    "nullable INSERT field '{name}' must be omitted in this profile"
+                )));
+            }
+            let p = parameters
+                .iter()
+                .position(|p| p.name == *param)
+                .ok_or_else(|| fail(format!("unknown INSERT parameter '{param}'")))?;
+            if f.ty != parameters[p].ty {
+                return Err(fail(format!("INSERT field '{name}' requires exact nonnullable logical type of parameter '{param}'")));
+            }
+            used.insert(p);
+            bindings.push((name.clone(), p + 1));
+        }
+        if used.len() != parameters.len() {
+            return Err(fail("every INSERT parameter must be used".into()));
+        }
+        if model
+            .fields
+            .iter()
+            .any(|f| !f.nullable && !columns.contains(&f.name))
+        {
+            return Err(fail(
+                "every nonnullable model field must appear exactly once in INSERT".into(),
+            ));
+        }
+        inserts.push(Insert {
+            name: raw.name,
+            model: model.name.clone(),
+            table: model.table.clone(),
+            parameters,
+            bindings,
+        });
+    }
+    inserts.sort_by(|a, b| a.name.cmp(&b.name));
+
     Ok(Schema {
         nominals,
         models,
         queries,
+        inserts,
     })
 }
 fn quote(name: &str) -> String {
@@ -902,6 +1122,9 @@ impl Schema {
     }
     pub fn queries(&self) -> &[Query] {
         &self.queries
+    }
+    pub fn inserts(&self) -> &[Insert] {
+        &self.inserts
     }
     pub fn ddl(&self) -> String {
         let mut sql = String::from(
@@ -1022,6 +1245,30 @@ impl Schema {
                 let predicates = q.predicates.iter().map(|(f,p)|format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}")).collect::<Vec<_>>().join(", ");
                 let sql = q.sql().replace('\\', "\\\\").replace('"', "\\\"");
                 format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"projection\": [{projection}], \"predicates\": [{predicates}], \"cardinality\": \"{}\", \"requires_transaction\": true, \"read_only_transaction_required\": true, \"required_capability\": \"Read\", \"execution_supported\": false}}",q.name,q.model,q.table,if q.at_most_one {"at_most_one"} else {"many"})
+            }).collect::<Vec<_>>();
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n  ]");
+        }
+        if !self.inserts.is_empty() {
+            json = json.replacen(
+                if self.queries.is_empty() {
+                    "xeo-postgresql-schema-v1"
+                } else {
+                    "xeo-postgresql-schema-v2"
+                },
+                "xeo-postgresql-schema-v3",
+                1,
+            );
+            json.push_str(",\n  \"inserts\": [\n");
+            let rows=self.inserts.iter().map(|q|{
+                let params=q.parameters.iter().enumerate().map(|(i,p)|{
+                    let nominal=p.ty.nominal.as_ref().map(|n|format!("\"{n}\"")).unwrap_or("null".into());
+                    let bounds=if let Scalar::Integer(n)=p.ty.scalar{format!("{{\"min\": \"{}\", \"max\": \"{}\", \"integral\": true}}",n.min(),n.max())}else{"null".into()};
+                    format!("{{\"name\": \"{}\", \"position\": {}, \"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"postgres_oid\": {}, \"integer_bounds\": {bounds}, \"nullable\": false}}",p.name,i+1,p.ty.name(),p.ty.scalar.logical_name(),p.ty.scalar.postgres_type(),p.ty.scalar.postgres_oid())
+                }).collect::<Vec<_>>().join(", ");
+                let bindings=q.bindings.iter().map(|(f,p)|format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}")).collect::<Vec<_>>().join(", ");
+                let sql=q.sql().replace('\\',"\\\\").replace('"',"\\\"");
+                format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"bindings\": [{bindings}], \"expected_affected_rows\": 1, \"requires_transaction\": true, \"read_write_transaction_required\": true, \"required_capability\": \"Insert\", \"execution_supported\": false}}",q.name,q.model,q.table)
             }).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
