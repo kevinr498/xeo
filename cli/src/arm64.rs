@@ -24,6 +24,7 @@ pub(crate) fn link(
     exe: &Path,
     stdout: bool,
     arena: bool,
+    listener: Option<&xeo_compiler::ir::Listener>,
 ) -> Result<(), String> {
     let (assembler, linker) = if native_host() {
         ("as", "ld")
@@ -48,7 +49,7 @@ pub(crate) fn link(
         "-z",
         "noexecstack",
     ]);
-    if arena {
+    if arena || listener.is_some() {
         // The zero-file-byte BSS must start on a boundary valid on every
         // admitted 4K/16K/64K ARM kernel. Pure-console command is unchanged.
         ld.args(["-z", "max-page-size=0x10000"]);
@@ -58,8 +59,15 @@ pub(crate) fn link(
         "GNU AArch64 linker (no fallback)",
     )?;
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
-    validate_elf_bytes(&bytes, arena)?;
-    validate_embedded_policy(&bytes, stdout)
+    if let Some(l)=listener {
+        if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
+        let state=validate_elf_region(&bytes,Some(xeo_compiler::aarch64_listener::STATE_BYTES))?
+            .ok_or("error[BUILD-004]: missing ARM listener state")?;
+        validate_listener_evidence(&bytes,l,state)
+    } else {
+        validate_elf_bytes(&bytes, arena)?;
+        validate_embedded_policy(&bytes, stdout)
+    }
 }
 
 /// Only ET_EXEC, ELF64 LE EM_AARCH64, actual entry within an executable
@@ -67,6 +75,10 @@ pub(crate) fn link(
 /// explicit non-executable GNU_STACK. Validate program-header ranges before
 /// indexing. This checks the output, not an assumption about executable names.
 fn validate_elf_bytes(b: &[u8], arena: bool) -> Result<(), String> {
+    validate_elf_region(b,arena.then_some(xeo_compiler::aarch64::ARENA_BYTES as u64)).map(|_|())
+}
+fn validate_elf_region(b: &[u8], writable_bytes:Option<u64>) -> Result<Option<u64>, String> {
+    let arena = writable_bytes.is_some();
     fn bad() -> String {
         "error[BUILD-004]: generated image is not a valid static little-endian AArch64 ELF".into()
     }
@@ -139,7 +151,7 @@ fn validate_elf_bytes(b: &[u8], arena: bool) -> Result<(), String> {
                     || arena_region.is_some()
                     || flags != 6
                     || filesz != 0
-                    || memsz != xeo_compiler::aarch64::ARENA_BYTES as u64
+                    || Some(memsz) != writable_bytes
                     || vaddr % PAGE != 0
                     || fileoff % PAGE != 0
                     || get64(b, off + 48) != PAGE
@@ -221,20 +233,22 @@ fn validate_elf_bytes(b: &[u8], arena: bool) -> Result<(), String> {
             return Err(bad());
         }
     }
-    Ok(())
+    Ok(arena_region.map(|(va,_)|va))
 }
 
 /// Confirm the exact filter and its native sock_fprog descriptor are actually
 /// loaded into a non-writable segment, and the pointer resolves to the filter.
 /// Called only after the architecture/program-header validation succeeded.
 fn validate_embedded_policy(b: &[u8], stdout: bool) -> Result<(), String> {
+    validate_filter_bytes(b,&xeo_compiler::aarch64::expected_filter_bytes(stdout))
+}
+fn validate_filter_bytes(b: &[u8], filter:&[u8]) -> Result<(), String> {
     let bad = || {
         "error[BUILD-004]: exact AArch64 seccomp filter or read-only sock_fprog missing from executable".to_owned()
     };
     let get64 = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
     let phoff = get64(32) as usize;
     let n = u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
-    let filter = xeo_compiler::aarch64::expected_filter_bytes(stdout);
     let mut matches = 0;
     for j in 0..n {
         let h = phoff + 56 * j;
@@ -248,7 +262,7 @@ fn validate_embedded_policy(b: &[u8], stdout: bool) -> Result<(), String> {
         let va = get64(h + 16);
         let segment = &b[file_start..file_start + len];
         for (i, candidate) in segment.windows(filter.len() + 16).enumerate() {
-            if candidate[..filter.len()] != filter {
+            if &candidate[..filter.len()] != filter {
                 continue;
             }
             let descriptor = &candidate[filter.len()..];
@@ -270,6 +284,108 @@ fn validate_embedded_policy(b: &[u8], stdout: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)->Result<(),String>{
+    use xeo_compiler::aarch64_listener as net;
+    let bad=||"error[BUILD-004]: exact ARM listener metadata, endpoint, payload or filter is invalid".to_owned();
+    let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
+    let phoff=get64(32) as usize;
+    let count=u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
+    let mut segments=Vec::new();
+    let mut metadata=None;
+    for j in 0..count {
+        let h=phoff+56*j;
+        let kind=u32::from_le_bytes(b[h..h+4].try_into().unwrap());
+        let flags=u32::from_le_bytes(b[h+4..h+8].try_into().unwrap());
+        if kind!=1 || flags&2!=0 || flags&4==0 {continue;}
+        let start=get64(h+8) as usize;let size=get64(h+32) as usize;let va=get64(h+16);
+        let bytes=&b[start..start+size];
+        segments.push((va,bytes));
+        for (i,candidate) in bytes.windows(32).enumerate() {
+            if candidate[..16]!=net::METADATA_MAGIC {continue;}
+            if metadata.is_some() || (va.checked_add(i as u64).ok_or_else(bad)? & 7)!=0 {return Err(bad());}
+            let address=u64::from_le_bytes(candidate[16..24].try_into().unwrap());
+            let payload=u64::from_le_bytes(candidate[24..32].try_into().unwrap());
+            metadata=Some((address,payload));
+        }
+    }
+    let (address,payload)=metadata.ok_or_else(bad)?;
+    let read=|ptr:u64,len:usize|->Option<&[u8]>{
+        let mut result=None;
+        for (va,bytes) in &segments {
+            if let Some(off)=ptr.checked_sub(*va).and_then(|v|usize::try_from(v).ok()) {
+                if let Some(slice)=off.checked_add(len).and_then(|end|bytes.get(off..end)) {
+                    if result.is_some(){return None;}
+                    result=Some(slice);
+                }
+            }
+        }
+        result
+    };
+    if address&7!=0 || payload&7!=0 || read(address,16)!=Some(net::sockaddr(l.port).as_slice())
+        || read(payload,l.payload.len())!=Some(l.payload.as_bytes()) {return Err(bad());}
+    let filter=net::expected_filter_bytes(l.payload.len(),state,payload).ok_or_else(bad)?;
+    validate_filter_bytes(b,&filter)
+}
+
+pub(crate) fn listener_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize)->String {
+    format!(r#"{{
+  "profile": "loopback-listener-v1",
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "manifest_mode": "{mode}",
+  "manifest_stdout_approved": {approved_json},
+  "manifest_source_sha256": {raw_hash_json},
+  "effective_manifest_sha256": {canonical_hash_json},
+  "manifest_fingerprint_embedded": {embedded},
+  "stdout_authorized": false,
+  "policy": "deny_by_default",
+  "manifest_inbound_tcp_approved": [{port}],
+  "inbound_tcp_ports": [{port}],
+  "inbound_bind_address": "127.0.0.1",
+  "connection_budget": 1,
+  "payload_bytes": {len},
+  "listener_state_bytes": 24,
+  "listener_state_executable": false,
+  "listener_startup_personality_query": true,
+  "outbound": [],
+  "filesystem_read": [],
+  "filesystem_write": [],
+  "environment_access": [],
+  "subprocesses": false,
+  "post_startup_syscalls": ["ppoll(fixed state,1,5s,null mask)", "accept4(fd=3,null address,nonblock/cloexec)", "sendto(fd=4,exact readonly payload,null destination)", "exit"],
+  "enforcement": "Linux no_new_privs and seccomp-BPF, AUDIT_ARCH_AARCH64, full-width exact syscall argument comparisons",
+  "startup_failure_exit": 125,
+  "listener_wait_failure_exit": 75,
+  "listener_send_failure_exit": 74,
+  "policy_embedded_in_executable": true,
+  "native_kernel_validation": "requires separate real Linux AArch64 acceptance",
+  "limitations": ["Trusted one-shot loopback only, no general network or application code", "One 5-second readiness request, no hard wall-clock schedule guarantee", "One nonblocking literal send, partial send fails", "No separate runtime self-verification of sidecar integrity"]
+}}
+"#)
+}
+pub(crate) fn listener_verification(sha:&str)->String{
+    format!(r#"{{
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "static_checks_performed": ["exact approved port and raw literal entry", "exact immutable sockaddr and payload bytes", "bounded RW nonexec listener state and exact readonly seccomp filter", "static ELF architecture and segment validation"],
+  "runtime_checks": ["no_new_privs", "startup personality query rejects READ_IMPLIES_EXEC and failure", "stdio descriptor existence and close_range", "exact listener fd3, loopback bind and listen", "seccomp startup success", "one bounded ppoll readiness", "exact accepted fd4", "complete single nonblocking literal send"],
+  "formal_verification": "unsupported in AArch64 subset",
+  "proven_properties": [],
+  "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
+}}
+"#)
+}
+pub(crate) fn listener_sbom(sha:&str)->String{
+    format!(r#"{{
+  "format": "xeo-bootstrap-inventory-v1",
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "components": [{{"name":"Xeo generated AArch64 static raw listener runtime","version":"{}"}}],
+  "dynamically_linked_libraries": [],
+  "note": "minimal native component inventory, not a full SPDX/CycloneDX package SBOM"
+}}
+"#,env!("CARGO_PKG_VERSION"))
+}
 pub(crate) fn security_report(
     sha: &str,
     mode: &str,
@@ -520,6 +636,45 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn raw_listener_exact_state_endpoint_payload_filter_and_descriptor() {
+        use xeo_compiler::aarch64_listener as net;
+        let mut b=sample();
+        b.resize(2304,0);
+        put16(&mut b,56,3);
+        put64(&mut b,96,2048);put64(&mut b,104,2048);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);
+        put64(&mut b,128,0);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,152,0);put64(&mut b,160,24);put64(&mut b,168,65536);
+        put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,2048);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=2112;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);
+        put64(&mut b,sh+32,24);put64(&mut b,sh+48,65536);
+        let l=xeo_compiler::ir::Listener{port:18080,payload:"literal".into(),http:false,asset_name:None,connection_budget:None,site_assets:vec![]};
+        b[256..272].copy_from_slice(&net::sockaddr(l.port));b[272..279].copy_from_slice(l.payload.as_bytes());
+        b[288..304].copy_from_slice(&net::METADATA_MAGIC);put64(&mut b,304,0x400100);put64(&mut b,312,0x400110);
+        let filter=net::expected_filter_bytes(l.payload.len(),0x420000,0x400110).unwrap();
+        let desc=320+filter.len();b[320..desc].copy_from_slice(&filter);put16(&mut b,desc,(filter.len()/8) as u16);put64(&mut b,desc+8,0x400140);
+        assert_eq!(validate_elf_region(&b,Some(24)),Ok(Some(0x420000)));
+        assert!(validate_listener_evidence(&b,&l,0x420000).is_ok());
+        assert!(validate_elf_bytes(&b,false).is_err());assert!(validate_elf_bytes(&b,true).is_err());
+        for off in [256,258,260,263,264,272,288,304,312,320,desc,desc+8] {
+            let mut broken=b.clone();broken[off]^=1;
+            assert!(validate_listener_evidence(&broken,&l,0x420000).is_err(),"offset {off}");
+        }
+        for off in [124,136,152,160,168,sh+4,sh+8,sh+16,sh+32,sh+48] {
+            let mut broken=b.clone();broken[off]^=1;
+            assert!(validate_elf_region(&broken,Some(24)).is_err(),"offset {off}");
+        }
+        let mut duplicate=b.clone();duplicate[1800..1832].copy_from_slice(&b[288..320]);
+        assert!(validate_listener_evidence(&duplicate,&l,0x420000).is_err());
+        let mut other=l.clone();other.port+=1;
+        assert!(validate_listener_evidence(&b,&other,0x420000).is_err());
+        other=l.clone();other.payload="changed".into();
+        assert!(validate_listener_evidence(&b,&other,0x420000).is_err());
+        assert!(validate_listener_evidence(&b,&l,0x430000).is_err());
+    }
+
     #[test]
     fn arena_elf_accepts_only_exact_page_aligned_nobits_region() {
         let mut b = sample();

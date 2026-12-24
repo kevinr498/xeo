@@ -539,6 +539,7 @@ fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
 /// plan, and definite local availability before native lowering. Uncalled
 /// functions are not exempt. No unsupported type or effect is admitted.
 pub fn validate(p: &ir::Program) -> Result<()> {
+    if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     require(
         p.heap_pages.is_none(),
         "owned heap allocation is unsupported",
@@ -1242,6 +1243,7 @@ pub fn expected_filter_bytes(stdout: bool) -> Vec<u8> {
 
 pub fn generate(p: &ir::Program) -> Result<String> {
     validate(p)?;
+    if let Some(l)=&p.listener {return Ok(crate::aarch64_listener::generate(l));}
     let arena = uses_arena(p);
     let mut startup = String::from(STARTUP_HEAD);
     if arena {

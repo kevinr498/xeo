@@ -403,3 +403,93 @@ fn real_kernel_exceptional_arena_release_and_status_guard() {
     assert_eq!(denied.status.signal(),Some(31));
     assert!(denied.stdout.is_empty());
 }
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_raw_listener_exact_syscall_arguments_and_startup() {
+    use std::net::{TcpListener,TcpStream};
+    use std::io::Read;
+    use std::time::{Duration,Instant};
+    fn fixture()->(u16,String) {
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port=listener.local_addr().unwrap().port();
+        drop(listener);
+        let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]\n")).unwrap();
+        let p=xeo_compiler::check_with_manifest(&format!("import std.net fn main(){{net.serve({port},\"payload\")}}"),Some(&m)).unwrap();
+        (port,aarch64::generate(&p).unwrap())
+    }
+    let sealed=".Llistener_sealed:\n";
+    for nr in [25,56,57,63,64,92,198,200,201,203,221,222,436] {
+        let (_,asm)=fixture();
+        let injected=asm.replace(sealed,&format!("{sealed}  mov x0, xzr\n  mov x1, xzr\n  mov x2, xzr\n  mov x3, xzr\n  mov x4, xzr\n  mov x5, xzr\n  mov x8, #{nr}\n  svc #0\n  b .Lexit\n"));
+        let r=run_asm(&injected);
+        assert_eq!(r.status.signal(),Some(31),"syscall {nr}: {:?}",r.status);
+        assert!(r.stdout.is_empty());
+    }
+    // Inject only argument mismatches into the trusted exact call setup.
+    // No harmful arguments or arbitrary network destinations.
+    for (marker,wrong) in [
+        ("  mov x8, #73\n  svc #0","  movk x0, #1, lsl #32"),
+        ("  mov x8, #73\n  svc #0","  mov x1, #2"),
+        ("  mov x8, #73\n  svc #0","  movk x1, #1, lsl #32"),
+        ("  mov x8, #73\n  svc #0","  add x2, x2, #8"),
+        ("  mov x8, #73\n  svc #0","  movk x3, #1, lsl #32"),
+        ("  mov x8, #73\n  svc #0","  mov x4, #8"),
+    ] {
+        let (_,asm)=fixture();
+        assert_eq!(asm.matches(marker).count(),1);
+        let r=run_asm(&asm.replace(marker,&format!("{wrong}\n{marker}")));
+        assert_eq!(r.status.signal(),Some(31),"{wrong}: {:?}",r.status);
+    }
+    let accept="  mov x0, #3\n  mov x1, xzr\n  mov x2, xzr\n  movz x3, #0x0800\n  movk x3, #8, lsl #16\n";
+    for wrong in ["mov x0, #4","movk x0, #1, lsl #32","mov x1, #1","movk x2, #1, lsl #32","mov x3, #0","movk x3, #1, lsl #32"] {
+        let (_,asm)=fixture();
+        let snippet=format!("{accept}  {wrong}\n  mov x8, #242\n  svc #0\n  b .Lexit\n");
+        let r=run_asm(&asm.replace(sealed,&format!("{sealed}{snippet}")));
+        assert_eq!(r.status.signal(),Some(31),"{wrong}: {:?}",r.status);
+    }
+    let send="  mov x0, #4\n  adrp x1, .Lpayload\n  add x1, x1, :lo12:.Lpayload\n  mov x2, #7\n  mov x3, #0x4000\n  mov x4, xzr\n  mov x5, xzr\n";
+    for wrong in ["mov x0, #3","movk x0, #1, lsl #32","add x1, x1, #1","movk x1, #1, lsl #32","mov x2, #6","movk x2, #1, lsl #32","mov x3, #0","movk x3, #1, lsl #32","mov x4, #1","movk x5, #1, lsl #32"] {
+        let (_,asm)=fixture();
+        let snippet=format!("{send}  {wrong}\n  mov x8, #206\n  svc #0\n  b .Lexit\n");
+        let r=run_asm(&asm.replace(sealed,&format!("{sealed}{snippet}")));
+        assert_eq!(r.status.signal(),Some(31),"{wrong}: {:?}",r.status);
+    }
+    for (old,new) in [
+        ("mov x8, #92","mov x8, #4095"),
+        ("tbnz x0, #63, .Lstartup_fail\n  tbnz x0, #22, .Lstartup_fail","tbnz x0, #63, .Lstartup_fail\n  orr x0, x0, #0x400000\n  tbnz x0, #22, .Lstartup_fail"),
+        ("mov x8, #436","mov x8, #4095"),
+        ("svc #0\n  cmp x0, #3","svc #0\n  mov x0, #4\n  cmp x0, #3"),
+        ("mov x0, #22\n  mov x1, #2","mov x0, #22\n  mov x1, #99"),
+    ] {
+        let (_,asm)=fixture();assert_eq!(asm.matches(old).count(),1);
+        let r=run_asm(&asm.replace(old,new));assert_eq!(r.status.code(),Some(125),"{old}: {:?}",r.status);
+    }
+    let (_,asm)=fixture();
+    let arch="  .long 3221225655"; // AUDIT_ARCH_AARCH64
+    assert_eq!(asm.matches(arch).count(),1);
+    let r=run_asm(&asm.replace(arch,"  .long 3221225534")); // AUDIT_ARCH_X86_64
+    assert_eq!(r.status.signal(),Some(31));
+
+    // Exercise actual kernel accept/send; force the observed return to be
+    // short using test-only code after the real send, not a claimed failure
+    // induced from an arbitrary external destination.
+    let (port,asm)=fixture();
+    let client=std::thread::spawn(move || {
+        let deadline=Instant::now()+Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(("127.0.0.1",port)) {
+                Ok(mut c)=>{c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();let mut buf=vec![];c.read_to_end(&mut buf).unwrap();return buf;},
+                Err(_)=>{assert!(Instant::now()<deadline,"no listener readiness");std::thread::sleep(Duration::from_millis(10));}
+            }
+        }
+    });
+    let marker="  mov x8, #206\n  svc #0\n  cmp x0, #7";
+    assert_eq!(asm.matches(marker).count(),1);
+    let r=run_asm(&asm.replace(marker,"  mov x8, #206\n  svc #0\n  mov x0, #6\n  cmp x0, #7"));
+    assert_eq!(r.status.code(),Some(74));
+    assert_eq!(client.join().unwrap(),b"payload");
+}

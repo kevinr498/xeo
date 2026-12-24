@@ -13,6 +13,9 @@ import random
 from pathlib import Path
 import shutil
 import selectors
+import socket
+import time
+import fcntl
 import struct
 import subprocess
 import tempfile
@@ -23,7 +26,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -1339,6 +1342,178 @@ def unwind_corpus(f):
     f.program("fn main(){try{let a=allocate(1)}finally{drop(allocate(2))}}",stdout=False,arena=True,exceptions=True,finalizers=True,repeat=True)
     STATS["unwind_value_programs"]+=1
 
+def inspect_listener(exe,source,manifest,port,payload):
+    b=exe.read_bytes(); payload=payload.encode()
+    assert b[:7]==b"\x7fELF\x02\x01\x01"
+    typ,machine,ver,entry,phoff,_,flags,ehsize,phsize,phnum=struct.unpack_from("<HHIQQQIHHH",b,16)
+    assert (typ,machine,ver,ehsize,phsize,phnum)==(2,183,1,64,56,3) and not entry%4
+    regions=[];state=None;ro=[];stack=False;entry_ok=False
+    for i in range(phnum):
+        k,fl,off,va,pa,fs,ms,align=struct.unpack_from("<IIQQQQQQ",b,phoff+i*56)
+        if k==0x6474e551:
+            assert not stack and not fl&1;stack=True;continue
+        assert k==1 and fs<=ms and off+fs<=len(b) and fl&4 and fl<=7 and align==65536 and off%align==va%align
+        a,z=va&~65535,(va+ms+65535)&~65535
+        assert all(not(a<end and lo<z) for lo,end in regions);regions.append((a,z))
+        if fl&2:
+            assert state is None and (fl,fs,ms)==(6,0,24) and va%65536==0 and off%65536==0
+            state=va
+        else:
+            ro.append((va,b[off:off+fs]))
+            if fl&1 and va<=entry and entry+4<=va+fs:entry_ok=True
+    assert stack and entry_ok and state is not None
+    shoff=struct.unpack_from("<Q",b,40)[0];entsize,shnum=struct.unpack_from("<HH",b,58)
+    assert entsize==64 and shoff+entsize*shnum<=len(b)
+    rw=[]
+    for i in range(shnum):
+        name,k,fl,va,off,size,link,info,align,ent=struct.unpack_from("<IIQQQQIIQQ",b,shoff+64*i)
+        if fl&3==3:
+            assert (k,fl,align)==(8,3,65536);rw.append((va,size))
+    assert rw==[(state,24)]
+    magic=bytes([255,0,88,69,79,45,65,54,52,45,78,69,84,0,254,1])
+    found=[]
+    for va,seg in ro:
+        pos=seg.find(magic)
+        while pos>=0:
+            assert (va+pos)%8==0
+            found.append(struct.unpack_from("<QQ",seg,pos+16));pos=seg.find(magic,pos+1)
+    assert len(found)==1
+    addr,ptr=found[0]
+    def read(p,n):
+        matches=[seg[p-va:p-va+n] for va,seg in ro if va<=p and p+n<=va+len(seg)]
+        assert len(matches)==1;return matches[0]
+    assert read(addr,16)==b"\x02\x00"+port.to_bytes(2,"big")+bytes([127,0,0,1])+bytes(8)
+    assert read(ptr,len(payload))==payload and ptr<2**32 and state+8<2**32
+    code=[(0x20,0,0,4),(0x15,1,0,AUDIT_AARCH64),(0x06,0,0,KILL),(0x20,0,0,0)]
+    for nr,args in [(93,[]),(73,[state,1,state+8,0,0]),(242,[3,0,0,0x80800]),(206,[4,ptr,len(payload),0x4000,0,0])]:
+        code.append((0x15,0,6*len(args)+1,nr))
+        for j,arg in enumerate(args):
+            off=16+8*j
+            code.extend([(0x20,0,0,off+4),(0x15,1,0,0),(0x06,0,0,KILL),(0x20,0,0,off),(0x15,1,0,arg),(0x06,0,0,KILL)])
+        code.append((0x06,0,0,ALLOW))
+    code.append((0x06,0,0,KILL))
+    fb=b"".join(struct.pack("<HBBI",*i) for i in code)
+    found=0
+    for va,seg in ro:
+        pos=seg.find(fb)
+        while pos>=0:
+            descriptor=seg[pos+len(fb):pos+len(fb)+16]
+            if descriptor==struct.pack("<H6xQ",len(code),va+pos):found+=1
+            pos=seg.find(fb,pos+1)
+    assert found==1
+    results={}
+    for suffix in ("security","verification","sbom","provenance"):
+        doc=json.loads(Path(f"{exe}.{suffix}.json").read_text())
+        assert doc["target"]=="linux-aarch64" and doc["executable_sha256"]==sha(b);results[suffix]=doc
+    r=results["security"]
+    assert r["profile"]=="loopback-listener-v1" and r["manifest_inbound_tcp_approved"]==r["inbound_tcp_ports"]==[port]
+    assert r["inbound_bind_address"]=="127.0.0.1" and r["connection_budget"]==1 and r["payload_bytes"]==len(payload)
+    assert r["listener_state_bytes"]==24 and not r["listener_state_executable"] and r["listener_startup_personality_query"]
+    assert r["startup_failure_exit"]==125 and r["listener_wait_failure_exit"]==75 and r["listener_send_failure_exit"]==74
+    assert r["policy"]=="deny_by_default" and not r["stdout_authorized"] and not r["subprocesses"]
+    assert r["outbound"]==r["filesystem_read"]==r["filesystem_write"]==r["environment_access"]==[]
+    assert r["manifest_source_sha256"]==sha(manifest.read_bytes()) and r["effective_manifest_sha256"].encode() in b
+    assert r["manifest_fingerprint_embedded"] and results["provenance"]["source_sha256"]==sha(source.read_bytes())
+    assert results["sbom"]["dynamically_linked_libraries"]==[]
+    STATS["arm_elf_built_and_inspected"]+=1;STATS["listener_elf_regions_verified"]+=1
+    return state
+
+def listener_corpus(f):
+    def reserve():
+        s=socket.socket(socket.AF_INET,socket.SOCK_STREAM);s.bind(("127.0.0.1",0));return s
+    def fixture(port,payload,compiler=False):
+        d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml"
+        src.write_text("import std.net fn main(){net.serve("+str(port)+","+json.dumps(payload,ensure_ascii=False)+")}")
+        mf.write_text('[security]\ndefault="deny"\n[network.inbound]\ntcp=['+str(port)+']\n')
+        ok([f.xeoc,"--target","linux-aarch64",src] if compiler else [f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/serve";state=inspect_listener(exe,src,mf,port,payload)
+        ok([f.xeo,"check","--target","linux-aarch64",src])
+        return exe,state
+    for i,payload in enumerate(["x","hello café 🌊","A"*1024,"é"*512]):
+        if f.native:
+            s=reserve();port=s.getsockname()[1];s.close()
+        else:port=[1,18080,65535,49152][i]
+        exe,state=fixture(port,payload,compiler=i==1)
+        STATS["listener_value_programs"]+=1
+        if not f.native:continue
+        # Preserve an intentionally inherited descriptor well above 4.
+        fd0=os.open("/dev/null",os.O_RDONLY)
+        inherited=fcntl.fcntl(fd0,fcntl.F_DUPFD,20);os.close(fd0)
+        child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,pass_fds=(inherited,))
+        os.close(inherited)
+        try:
+            deadline=time.monotonic()+3
+            while True:
+                assert child.poll() is None,"listener exited before readiness"
+                try:
+                    link=os.readlink(f"/proc/{child.pid}/fd/3")
+                    status=Path(f"/proc/{child.pid}/status").read_text()
+                    inode=link.removeprefix("socket:[").removesuffix("]")
+                    rows=Path("/proc/net/tcp").read_text().splitlines()[1:]
+                    listening=[r.split() for r in rows if r.split()[9]==inode and r.split()[3]=="0A"]
+                    if listening and "NoNewPrivs:\t1" in status and "Seccomp:\t2" in status:
+                        assert len(listening)==1 and listening[0][1]==f"0100007F:{port:04X}"
+                        assert not Path(f"/proc/{child.pid}/fd/{inherited}").exists()
+                        assert sorted(os.listdir(f"/proc/{child.pid}/fd"))==["0","1","2","3"]
+                        break
+                except FileNotFoundError:pass
+                assert time.monotonic()<deadline,"listener not ready";time.sleep(.01)
+            maps=Path(f"/proc/{child.pid}/maps").read_text()
+            matches=[]
+            for line in maps.splitlines():
+                region,perms,*rest=line.split();lo,hi=(int(x,16) for x in region.split("-"))
+                if lo<=state and hi>=state+24:matches.append(perms)
+            assert matches==["rw-p"],maps
+            STATS["listener_live_mapping_checks"]+=1
+            with socket.create_connection(("127.0.0.1",port),timeout=3) as conn:
+                chunks=[]
+                while True:
+                    data=conn.recv(2048)
+                    if not data:break
+                    chunks.append(data)
+                assert b"".join(chunks)==payload.encode()
+            stdout,stderr=child.communicate(timeout=5)
+            assert child.returncode==0 and not stdout and not stderr
+            # Child exited; no reused listener or additional connection.
+            with socket.socket() as probe:
+                probe.settimeout(.5)
+                assert probe.connect_ex(("127.0.0.1",port))!=0
+            STATS["native_programs_executed"]+=1
+        finally:
+            if child.poll() is None:child.kill();child.communicate()
+    if f.native:
+        s=reserve();port=s.getsockname()[1];s.listen(1)
+        exe,_=fixture(port,"conflict")
+        try:
+            r=proc([exe]);assert r.returncode==125 and not r.stdout
+            STATS["listener_runtime_failures"]+=1;STATS["native_programs_executed"]+=1
+        finally:s.close()
+        s=reserve();port=s.getsockname()[1];s.close()
+        exe,_=fixture(port,"timeout")
+        r=proc([exe]);assert r.returncode==75 and not r.stdout
+        STATS["listener_runtime_failures"]+=1;STATS["native_programs_executed"]+=1
+        r=proc([exe],preexec_fn=lambda:os.close(0));assert r.returncode==125 and not r.stdout
+        STATS["listener_runtime_failures"]+=1;STATS["native_programs_executed"]+=1
+    else:
+        fixture(18081,"conflict")
+        fixture(18082,"timeout")
+    mf='[security]\ndefault="deny"\n[network.inbound]\ntcp=[18080]\n'
+    for src,manifest in [
+        ('import std.net fn main(){net.serve(18080,"x")}',None),
+        ('import std.net fn main(){net.serve(18081,"x")}',mf),
+        ('import std.net fn main(){net.serve(18080,"")}',mf),
+        ('import std.net fn main(){net.serve(18080,"'+("x"*1025)+'")}',mf),
+        ('import std.web fn main(){web.serve(18080,"x")}',mf),
+        ('import std.web fn main(){web.serveAsset(18080,"index.html")}',mf),
+        ('import std.net import std.io fn main(){net.serve(18080,"x")}',mf),
+        ('import std.net fn main(){let n=18080 net.serve(n,"x")}',mf),
+        ('import std.net fn main(){net.serve(18080,"x") net.serve(18080,"y")}',mf),
+        ('import std.net fn helper(){} fn main(){net.serve(18080,"x")}',mf),
+        ('import std.net fn main(){net.serve(0,"x")}',mf),
+        ('import std.net fn main(){net.serve(18080,"x")}',mf.replace("[18080]","[18080,18081]")),
+    ]:
+        f.reject(src,manifest=manifest);STATS["listener_rejections"]+=1
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -1385,6 +1560,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     finally_corpus(f)
     unwind_corpus(f)
     arena_map_probe(f,combined=True)
+    listener_corpus(f)
     for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -1436,7 +1612,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1448,9 +1624,10 @@ def x86_compare(f,baseline):
             a=Path(str(old)+suffix).read_bytes()
             assert a==Path(str(new)+suffix).read_bytes()==Path(str(explicit)+suffix).read_bytes(),(name,suffix)
         STATS["x86_exact_artifacts"]+=1
+        if name=="loopback/serve.xeo":STATS["prior_x86_listener_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","manifest_console/hello.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1461,7 +1638,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()
