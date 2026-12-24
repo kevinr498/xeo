@@ -1,0 +1,19 @@
+import std.io
+
+type CustomerId = distinct UInt64
+
+fn handoff(box: ArenaBox<CustomerId>) -> ArenaBox<CustomerId> {
+    let temporary = allocate("Released automatically")
+    return box
+}
+
+fn main() {
+    let customer = handoff(allocate(CustomerId(42)))
+    io.println(unwrap(extract(customer)))
+    var n = 0
+    while n < 1000 {
+        let temporary = allocate(n)
+        n += 1
+    }
+    io.println(n)
+}

@@ -93,6 +93,7 @@ pub enum Type {
     Enum { name: String, words: usize },
     Reference { mutable: bool, pointee: Box<Type> },
     Owned(Box<Type>),
+    ArenaBox(Box<Type>),
 }
 impl Type {
     pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
@@ -115,6 +116,12 @@ impl Type {
     pub fn aggregate(&self) -> bool {
         matches!(self, Self::Struct { .. } | Self::Enum { .. })
     }
+    pub fn affine(&self) -> bool {
+        matches!(self, Self::Owned(_) | Self::ArenaBox(_))
+    }
+    pub fn arena(&self) -> bool {
+        matches!(self, Self::ArenaBox(_))
+    }
     pub fn comparable(&self) -> bool {
         match self {
             Self::Primitive(p) => p.comparable(),
@@ -123,7 +130,8 @@ impl Type {
             | Self::Struct { .. }
             | Self::Enum { .. }
             | Self::Reference { .. }
-            | Self::Owned(_) => false,
+            | Self::Owned(_)
+            | Self::ArenaBox(_) => false,
         }
     }
 }
@@ -133,6 +141,7 @@ impl std::fmt::Display for Type {
             Self::Unit => write!(f, "Unit"),
             Self::Primitive(p) => write!(f, "{p}"),
             Self::Owned(inner) => write!(f, "Owned<{inner}>"),
+            Self::ArenaBox(inner) => write!(f, "ArenaBox<{inner}>"),
             Self::Reference { mutable, pointee } => {
                 write!(f, "&{}{pointee}", if *mutable { "mut " } else { "" })
             }

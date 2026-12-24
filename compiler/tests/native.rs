@@ -916,3 +916,96 @@ fn native_move_clears_the_source_slot() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"42\n");
 }
+
+#[test]
+fn arena_scope_cleanup_reassignment_returns_and_temporary_transfers() {
+    let src = r#"import std.io
+        type Id=distinct UInt64
+        struct P{x:Int}
+        enum Choice{A B}
+        fn pass<T>(a:ArenaBox<T>)->ArenaBox<T>{
+            let extra=allocate(0)
+            return a
+        }
+        fn recurse(n:Int,a:ArenaBox<Int>)->ArenaBox<Int>{
+            let extra=allocate(n)
+            if n==0{return a}
+            return recurse(n-1,a)
+        }
+        fn consume(a:ArenaBox<Int>){let extra=allocate(1)}
+        fn early(flag:Bool)->Int{
+            let a=allocate(7)
+            if flag{return extract(a)}
+            return 2
+        }
+        fn aggregate()->P{let a=allocate(42) return P(x:10)}
+        fn main(){
+            let a=pass::<Id>(allocate(Id(18446744073709551615)))
+            io.println(unwrap(extract(a)))
+            let b=recurse(10,allocate(55))
+            io.println(extract(b))
+            var i=0
+            var value=allocate(0)
+            while i<4000{
+                let local=allocate(i)
+                if i%2==0{let n=extract(local)}else{let other=allocate(i)}
+                match Choice.B(){A=>{let x=allocate(1)} B=>{let y=allocate(2)}}
+                consume(allocate(i))
+                let n=early(i%2==0)
+                let p=aggregate()
+                value=allocate(n+p.x)
+                value=value
+                i+=1
+            }
+            io.println(extract(value))
+            io.println(extract(allocate("Ada")))
+            drop(allocate(99))
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"18446744073709551615\n55\n12\nAda\n");
+}
+
+#[test]
+fn arena_capacity_exact_exhaustion_and_live_reassignment_policy() {
+    let mut src = "import std.io fn main(){".to_owned();
+    for i in 0..128 {
+        src.push_str(&format!("var x{i}=allocate({i}) "));
+    }
+    let mut ok = src.clone();
+    ok.push_str("drop(x0) let x128=allocate(128) io.println(extract(x128))}");
+    let out = run(&ok);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"128\n");
+    let mut exhausted = src.clone();
+    exhausted.push_str("let x128=allocate(128)}");
+    assert_eq!(run(&exhausted).status.code(), Some(72));
+    let mut replacement = src;
+    replacement.push_str("x0=allocate(999)}");
+    assert_eq!(run(&replacement).status.code(), Some(72));
+}
+
+#[test]
+fn private_arena_integrity_and_payload_clear_are_native() {
+    let src = "import std.io fn main(){io.println(extract(allocate(42)))}";
+    let (_, asm) = assembly(src).unwrap();
+    assert!(asm.contains(".Larena_data:"));
+    assert!(!assembly("fn main(){}").unwrap().1.contains(".Larena_data:"));
+    // Trusted test-only machine-code mutations; no source handle access.
+    let call = "  call .Larena_extract";
+    assert_eq!(asm.matches(call).count(), 1);
+    for invalid in ["0", "129", "-1"] {
+        let changed = asm.replacen(call, &format!("  mov rdi, {invalid}\n{call}"), 1);
+        assert_eq!(run_asm(&changed).status.code(), Some(71));
+    }
+    let duplicate = asm.replacen(
+        call,
+        "  push rdi\n  call .Larena_extract\n  pop rdi\n  call .Larena_extract",
+        1,
+    );
+    assert_eq!(run_asm(&duplicate).status.code(), Some(71));
+    let clear=asm.replacen(call,"  call .Larena_extract\n  lea rdx, [rip + .Larena_data]\n  cmp QWORD PTR [rdx], 0\n  jne .Larithmetic_fail\n  lea rdx, [rip + .Larena_occupied]\n  cmp BYTE PTR [rdx], 0\n  jne .Larithmetic_fail",1);
+    let out = run_asm(&clear);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n");
+}

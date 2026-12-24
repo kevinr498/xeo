@@ -19,6 +19,7 @@ pub struct Function {
     // Total qword count, not variable count.
     pub locals: usize,
     pub scratch: usize,
+    pub arena_slots: Vec<usize>,
     pub body: Vec<Stmt>,
 }
 #[derive(Debug, Clone)]
@@ -33,6 +34,9 @@ pub enum ExprKind {
     String(String),
     Local(usize),
     MoveLocal(usize),
+    ArenaAllocate(Box<Expr>),
+    ArenaExtract(Box<Expr>),
+    ArenaDrop(Box<Expr>),
     Borrow {
         slot: usize,
         mutable: bool,
@@ -60,6 +64,7 @@ pub enum ExprKind {
 pub enum Stmt {
     Store(usize, Expr),
     StoreRef(usize, Expr),
+    DropArenaSlots(Vec<usize>),
     Expr(Expr),
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
@@ -109,7 +114,10 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => {
                 e.ty.words() + fields.iter().map(|(_, v)| expr(v)).sum::<usize>()
             }
-            ExprKind::Field(v, _)
+            ExprKind::ArenaAllocate(v)
+            | ExprKind::ArenaExtract(v)
+            | ExprKind::ArenaDrop(v)
+            | ExprKind::Field(v, _)
             | ExprKind::Print(v)
             | ExprKind::NominalWrap(v)
             | ExprKind::NominalUnwrap(v)
@@ -122,6 +130,7 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
     body.iter()
         .map(|s| match s {
             Stmt::Store(_, e) | Stmt::StoreRef(_, e) | Stmt::Expr(e) => expr(e),
+            Stmt::DropArenaSlots(_) => 0,
             Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
             Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),
             Stmt::While(c, b) => expr(c) + scratch_words(b),
@@ -143,7 +152,10 @@ pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
         ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields
             .iter()
             .any(|(_, v)| conflicts_with_loan(v, root, exclusive)),
-        ExprKind::Field(v, _)
+        ExprKind::ArenaAllocate(v)
+        | ExprKind::ArenaExtract(v)
+        | ExprKind::ArenaDrop(v)
+        | ExprKind::Field(v, _)
         | ExprKind::Print(v)
         | ExprKind::NominalWrap(v)
         | ExprKind::NominalUnwrap(v)

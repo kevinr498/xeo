@@ -59,13 +59,26 @@ fn builtin(name: &str) -> bool {
     Primitive::from_name(name).is_some()
         || matches!(
             name,
-            "Unit" | "unwrap" | "any" | "Any" | "Optional" | "Result" | "Owned" | "own" | "take"
+            "Unit"
+                | "unwrap"
+                | "any"
+                | "Any"
+                | "Optional"
+                | "Result"
+                | "Owned"
+                | "own"
+                | "take"
+                | "ArenaBox"
+                | "allocate"
+                | "extract"
+                | "drop"
         )
 }
 fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
     if let Some(inner) = ty
         .name
         .strip_prefix("Owned<")
+        .or_else(|| ty.name.strip_prefix("ArenaBox<"))
         .and_then(|n| n.strip_suffix('>'))
     {
         let base = if let Some(p) = Primitive::from_name(inner) {
@@ -78,11 +91,15 @@ fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Re
         } else {
             return Err(Diagnostic::new(
                 "MOVE-001",
-                "Owned requires a primitive or distinct scalar payload",
+                "affine wrapper requires a primitive or distinct scalar payload",
                 ty.span.clone(),
             ));
         };
-        return Ok(Type::Owned(Box::new(base)));
+        return Ok(if ty.name.starts_with("ArenaBox<") {
+            Type::ArenaBox(Box::new(base))
+        } else {
+            Type::Owned(Box::new(base))
+        });
     }
     if ty.name == "Unit" {
         return Ok(Type::Unit);
@@ -253,10 +270,10 @@ fn resolve_fields(
             }
         }
         let ty = resolve_type(&field.ty, nominals, layouts)?;
-        if matches!(ty, Type::Owned(_)) {
+        if ty.affine() {
             return Err(Diagnostic::new(
                 "MOVE-001",
-                "Owned values cannot be stored in aggregate fields or variant payloads",
+                "affine values cannot be stored in aggregate fields or variant payloads",
                 field.span.clone(),
             ));
         }
@@ -340,7 +357,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     // Include every specialization in the same dependency graph, so recursion
     // via Optional/Result fields cannot bypass finite-layout checks.
     for instance in &p.generic_instances {
-        if instance.base == "Owned" {
+        if matches!(instance.base.as_str(), "Owned" | "ArenaBox") {
             resolve_type(
                 &ast::TypeRef {
                     name: instance.name.clone(),
@@ -354,7 +371,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     let generic_decls: Vec<_> = p
         .generic_instances
         .iter()
-        .filter(|instance| instance.base != "Owned")
+        .filter(|instance| !matches!(instance.base.as_str(), "Owned" | "ArenaBox"))
         .map(|instance| {
             let variant = |name: &str, payload: Option<(&str, &ast::TypeRef)>| ast::VariantDecl {
                 name: name.into(),
@@ -429,10 +446,10 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             .map(|x| {
                 let ty = resolve_type(&x.ty, &nominals, &layouts)?;
                 if let Some(mutable) = x.borrow {
-                    if matches!(ty, Type::Owned(_)) {
+                    if ty.affine() {
                         return Err(Diagnostic::new(
                             "MOVE-001",
-                            "Owned reference parameters are unsupported",
+                            "affine reference parameters are unsupported",
                             x.span.clone(),
                         ));
                     }
@@ -497,6 +514,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             stdout: p.stdout,
             scopes: vec![HashMap::new()],
             moved: BTreeSet::new(),
+            arena_slots: Vec::new(),
             slots: 0,
             ret: sig.ret.clone(),
         };
@@ -524,6 +542,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             result: sig.ret.clone(),
             locals: checker.slots,
             scratch,
+            arena_slots: checker.arena_slots,
             body,
         });
     }
@@ -540,12 +559,24 @@ struct Checker<'a> {
     stdout: bool,
     scopes: Vec<HashMap<String, Local>>,
     moved: BTreeSet<usize>,
+    arena_slots: Vec<usize>,
     slots: usize,
     ret: Type,
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
-        if matches!(name, "Optional" | "Result" | "Owned" | "own" | "take") {
+        if matches!(
+            name,
+            "Optional"
+                | "Result"
+                | "Owned"
+                | "own"
+                | "take"
+                | "ArenaBox"
+                | "allocate"
+                | "extract"
+                | "drop"
+        ) {
             return Err(Diagnostic::new(
                 "NAME-006",
                 format!("'{name}' is a reserved generic type name"),
@@ -576,6 +607,9 @@ impl Checker<'_> {
         }
         let slot = self.slots;
         self.slots += ty.words();
+        if ty.arena() {
+            self.arena_slots.push(slot);
+        }
         scope.insert(name.to_owned(), Local { slot, ty, mutable });
         Ok(slot)
     }
@@ -634,9 +668,22 @@ impl Checker<'_> {
             returns = terminal;
         }
         if nested {
-            self.scopes.pop();
+            let drops = self.pop_scope_arena();
+            if !returns && !drops.is_empty() {
+                result.push(ir::Stmt::DropArenaSlots(drops));
+            }
         }
         Ok((result, returns))
+    }
+    fn pop_scope_arena(&mut self) -> Vec<usize> {
+        let scope = self.scopes.pop().expect("nested scope");
+        let mut slots = scope
+            .values()
+            .filter(|local| local.ty.arena())
+            .map(|local| local.slot)
+            .collect::<Vec<_>>();
+        slots.sort_unstable_by(|a, b| b.cmp(a));
+        slots
     }
     fn stmt(&mut self, s: &ast::Stmt) -> Result<(ir::Stmt, bool)> {
         use ast::StmtKind as S;
@@ -719,7 +766,7 @@ impl Checker<'_> {
                 } else {
                     value_ir
                 };
-                if matches!(local.ty, Type::Owned(_)) {
+                if local.ty.affine() {
                     self.moved.remove(&local.slot);
                 }
                 (
@@ -871,8 +918,11 @@ impl Checker<'_> {
                             ty: field.ty.clone(),
                         });
                     }
-                    let (body, returns) = self.block(&arm.body, false)?;
-                    self.scopes.pop();
+                    let (mut body, returns) = self.block(&arm.body, false)?;
+                    let drops = self.pop_scope_arena();
+                    if !returns && !drops.is_empty() {
+                        body.push(I::DropArenaSlots(drops));
+                    }
                     terminal &= returns;
                     if !returns {
                         joined.extend(self.moved.iter().copied());
@@ -944,8 +994,8 @@ impl Checker<'_> {
                 if matches!(local.ty,Type::Reference{..}){
                     return Err(Diagnostic::new("BORROW-001","reference parameters are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
                 }
-                if matches!(local.ty,Type::Owned(_)){
-                    if !self.moved.insert(local.slot){return Err(Diagnostic::new("MOVE-002",format!("use of moved Owned value '{n}'"),expr.span.clone()));}
+                if local.ty.affine(){
+                    if !self.moved.insert(local.slot){return Err(Diagnostic::new("MOVE-002",format!("use of moved affine value '{n}'"),expr.span.clone()));}
                     (local.ty,I::MoveLocal(local.slot))
                 }else{(local.ty, I::Local(local.slot))}
             }
@@ -1143,6 +1193,14 @@ impl Checker<'_> {
                         return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
                     }
                     (Type::Unit, I::Print(Box::new(arg)))
+                } else if name=="allocate" {
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","allocate requires a primitive or distinct scalar payload",expr.span.clone()));}
+                    (Type::ArenaBox(Box::new(value.ty.clone())),I::ArenaAllocate(Box::new(value)))
+                }else if name=="extract"||name=="drop"{
+                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
+                    let Type::ArenaBox(inner)=&value.ty else{return Err(Diagnostic::new("MOVE-001","extract/drop requires an ArenaBox value",expr.span.clone()));};
+                    if name=="extract"{(inner.as_ref().clone(),I::ArenaExtract(Box::new(value)))}else{(Type::Unit,I::ArenaDrop(Box::new(value)))}
                 } else if name=="own" {
                     let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
                     if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","own requires a primitive or distinct scalar payload",expr.span.clone()));}

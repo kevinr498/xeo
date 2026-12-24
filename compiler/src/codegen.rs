@@ -23,6 +23,7 @@ pub fn generate(program: &ir::Program) -> String {
         scratch_next: 0,
         scratch_end: 0,
         hidden_return: None,
+        arena_used: false,
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
@@ -39,6 +40,9 @@ pub fn generate(program: &ir::Program) -> String {
     }
     if program.stdout {
         g.out.push_str(IO_RUNTIME);
+    }
+    if g.arena_used {
+        g.out.push_str(ARENA_RUNTIME);
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -100,6 +104,9 @@ pub fn generate(program: &ir::Program) -> String {
             writeln!(g.out, "  .byte {bytes}").unwrap();
         }
     }
+    if g.arena_used {
+        g.out.push_str("\n.section .bss\n.balign 8\n.Larena_data:\n  .zero 1024\n.Larena_occupied:\n  .zero 128\n");
+    }
     g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     g.out
 }
@@ -113,6 +120,7 @@ struct Generator {
     scratch_next: usize,
     scratch_end: usize,
     hidden_return: Option<usize>,
+    arena_used: bool,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -191,6 +199,12 @@ impl Generator {
         if frame > 0 {
             self.emit(&format!("sub rsp, {frame}"))
         }
+        for slot in &f.arena_slots {
+            self.emit(&format!(
+                "mov QWORD PTR {}, 0",
+                Self::frame_mem(*slot, 1, 0)
+            ));
+        }
         if let Some(slot) = self.hidden_return {
             // Hidden return pointer is a compiler-generated caller destination.
             self.emit(&format!(
@@ -224,6 +238,13 @@ impl Generator {
         }
         let end = self.exit.clone();
         self.mark(&end);
+        if !f.arena_slots.is_empty() {
+            self.push("rax");
+            for slot in f.arena_slots.iter().rev() {
+                self.drop_slot(*slot);
+            }
+            self.pop("rax");
+        }
         self.emit("leave");
         self.emit("ret");
         assert_eq!(self.depth, 0, "internal unbalanced expression stack");
@@ -232,18 +253,42 @@ impl Generator {
             "aggregate frame plan must match emitted temps"
         );
     }
+    fn drop_slot(&mut self, slot: usize) {
+        self.arena_used = true;
+        let mem = Self::frame_mem(slot, 1, 0);
+        let skip = self.label();
+        self.emit(&format!("mov rdi, QWORD PTR {mem}"));
+        self.emit("test rdi, rdi");
+        self.emit(&format!("jz {skip}"));
+        self.emit(&format!("mov QWORD PTR {mem}, 0"));
+        self.call(".Larena_extract");
+        self.mark(&skip);
+    }
     fn stmts(&mut self, stmts: &[ir::Stmt]) {
         for s in stmts {
             match s {
                 ir::Stmt::Store(slot, e) => {
                     self.expr(e);
-                    if e.ty.aggregate() {
+                    if e.ty.arena() {
+                        self.push("rax");
+                        self.drop_slot(*slot);
+                        self.pop("rax");
+                        self.emit(&format!(
+                            "mov QWORD PTR {}, rax",
+                            Self::frame_mem(*slot, 1, 0)
+                        ));
+                    } else if e.ty.aggregate() {
                         self.copy_to_frame("rax", *slot, e.ty.words(), 0, e.ty.words())
                     } else {
                         self.emit(&format!(
                             "mov QWORD PTR {}, rax",
                             Self::frame_mem(*slot, 1, 0)
                         ))
+                    }
+                }
+                ir::Stmt::DropArenaSlots(slots) => {
+                    for slot in slots {
+                        self.drop_slot(*slot);
                     }
                 }
                 ir::Stmt::StoreRef(slot, e) => {
@@ -426,6 +471,21 @@ impl Generator {
                         "mov rax, QWORD PTR {}",
                         Self::frame_mem(*slot, 1, 0)
                     ))
+                }
+            }
+            E::ArenaAllocate(value) => {
+                self.arena_used = true;
+                self.expr(value);
+                self.emit("mov rdi, rax");
+                self.call(".Larena_allocate");
+            }
+            E::ArenaExtract(value) | E::ArenaDrop(value) => {
+                self.arena_used = true;
+                self.expr(value);
+                self.emit("mov rdi, rax");
+                self.call(".Larena_extract");
+                if matches!(&e.kind, E::ArenaDrop(_)) {
+                    self.emit("xor eax, eax");
                 }
             }
             E::MoveLocal(slot) => {
@@ -812,4 +872,48 @@ const IO_RUNTIME: &str = r#"
   mov rax, rdi
   xor r8d, r8d
   jmp .Lprint_digits
+"#;
+
+// Private single-threaded fixed-size arena. Opaque handles are 1..=128.
+// Zero is reserved only for compiler-managed moved/uninitialized slots;
+// the native extraction routine never accepts zero.
+const ARENA_RUNTIME: &str = r#"
+.Larena_allocate:
+  xor ecx, ecx
+  lea rdx, [rip + .Larena_occupied]
+.Larena_scan:
+  cmp rcx, 128
+  jae .Larena_exhausted
+  cmp BYTE PTR [rdx + rcx], 0
+  je .Larena_found
+  cmp BYTE PTR [rdx + rcx], 1
+  jne .Larena_invalid
+  inc rcx
+  jmp .Larena_scan
+.Larena_found:
+  lea rax, [rip + .Larena_data]
+  mov QWORD PTR [rax + rcx*8], rdi
+  mov BYTE PTR [rdx + rcx], 1
+  lea rax, [rcx + 1]
+  ret
+.Larena_extract:
+  test rdi, rdi
+  jz .Larena_invalid
+  cmp rdi, 128
+  ja .Larena_invalid
+  lea rcx, [rdi - 1]
+  lea rdx, [rip + .Larena_occupied]
+  cmp BYTE PTR [rdx + rcx], 1
+  jne .Larena_invalid
+  lea r8, [rip + .Larena_data]
+  mov rax, QWORD PTR [r8 + rcx*8]
+  mov QWORD PTR [r8 + rcx*8], 0
+  mov BYTE PTR [rdx + rcx], 0
+  ret
+.Larena_invalid:
+  mov edi, 71
+  jmp .Lexit
+.Larena_exhausted:
+  mov edi, 72
+  jmp .Lexit
 "#;

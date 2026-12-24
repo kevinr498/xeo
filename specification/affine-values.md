@@ -38,3 +38,5 @@ Diagnostics: MOVE-001 invalid payload/extraction/aggregate field or ref; MOVE-00
 
 ## Evidence
 53 Rust test functions passed (three new), including 17 positive and 50 rejected source programs; actual native transfer/return/match/branch/loop/nominal/generic/short circuit; trusted test-only emitted-assembly harness verifies moved source slot zeroed (not secure erasure). Independent 320/320 CLI checks (46 new) cover native moves/transfers, branch/match and reinitialization, loop/short-circuit restrictions, shadowing, nominal identity, no nested owner/ref/generic storage, use-after-move rejection. `examples/ownership.xeo` native ELF 8,616 bytes prints 42 and 2; SHA-256 `39cf2a1427cabe73b3f61286fe3f011736bada788ef152965ca4560c7c6822b4`. This is not general affine heap soundness or proof of resource cleanup.
+
+The later [0.10 native arena](native-arena.md) implements actual allocation and deterministic cleanup through ArenaBox<T>, not a general-purpose heap.

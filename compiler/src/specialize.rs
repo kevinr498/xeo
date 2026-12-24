@@ -25,6 +25,10 @@ fn reserved(name: &str) -> bool {
                 | "Optional"
                 | "Result"
                 | "Owned"
+                | "ArenaBox"
+                | "allocate"
+                | "extract"
+                | "drop"
                 | "own"
                 | "take"
                 | "unwrap"
@@ -108,7 +112,10 @@ impl Expander {
                     span,
                 ));
             }
-            if !matches!(generic.base.as_str(), "Optional" | "Result" | "Owned") {
+            if !matches!(
+                generic.base.as_str(),
+                "Optional" | "Result" | "Owned" | "ArenaBox"
+            ) {
                 self.request_aggregate(&generic.base, &key, &args, span, depth + 1)?;
                 return Ok(key);
             }
@@ -225,9 +232,9 @@ impl Expander {
         Ok(())
     }
     fn validate_arg(&self, ty: &TypeRef) -> Result<()> {
-        if ty.name.starts_with("Owned<") {
+        if ty.name.starts_with("Owned<") || ty.name.starts_with("ArenaBox<") {
             return Err(err(
-                "Owned is not an explicit generic type argument in this milestone",
+                "affine values are not explicit generic type arguments in this milestone",
                 &ty.span,
             ));
         }

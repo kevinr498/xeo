@@ -15,3 +15,5 @@ The [0.7 generic aggregates](generic-aggregates.md) are finite copy-only values.
 The [0.8 stack borrowing reference](stack-borrows.md) extends this with explicit shared/exclusive call-scoped whole-local loans. The broader move/ownership/heap/region model below is still a target.
 
 The [0.9 affine-values reference](affine-values.md) adds consuming moves and conservative availability for explicit scalar Owned<T> wrappers. Aggregate/heap ownership and resource destructors remain target features.
+
+The [0.10 native arena](native-arena.md) implements bounded actual unique scalar-cell allocations with scope/return cleanup. General heap ownership, nested resources, borrows, regions and user-defined destructors remain target features.
