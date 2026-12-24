@@ -1,0 +1,6 @@
+[security]
+default = "deny"
+[console]
+stdout = true
+[memory.gc]
+pages = 1

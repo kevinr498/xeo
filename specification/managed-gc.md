@@ -51,3 +51,5 @@ python3 validation/managed_gc_acceptance.py --compiler target/release/xeo --repo
 ```
 
 The optional collector is not needed for deterministic resources; their cleanup and affine ownership remain distinct. General typed managed memory and coexistence with other capabilities are planned separately.
+
+The later [0.75 typed managed graph profile](typed-managed-gc.md) adds explicit `Gc<T>` for the admitted scalar and distinct nominal types while leaving this legacy UInt64 profile unchanged.

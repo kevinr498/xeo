@@ -1343,3 +1343,106 @@ fn real_kernel_managed_graph_startup_and_no_vm_authority(){
     let nx="  tbnz x0, #22, .Lstartup_fail";assert_eq!(asm.matches(nx).count(),1);
     assert_eq!(run_asm(&asm.replace(nx,&format!("  orr x0,x0,#0x400000\n{nx}"))).status.code(),Some(125));
 }
+
+fn typed_gc_fixture()->String{
+    let m=xeo_compiler::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[console]\nstdout=true\n[memory.gc]\npages=1\n").unwrap();
+    let p=xeo_compiler::check_with_manifest("import std.gc import std.io type A=distinct UInt8 type B=distinct UInt8 fn main(){let a:Gc<A>=gc.node(A(7)) let b:Gc<B>=gc.node(B(8)) let flag:Gc<Bool>=gc.node(true) let s:Gc<Int8>=gc.node(Int8(-128)) let u:Gc<UInt8>=gc.node(UInt8(255)) let other:Gc<A>=a gc.collect() io.println(unwrap(gc.value(other))) io.println(unwrap(gc.value(b))) io.println(gc.value(flag)) io.println(gc.value(s)) io.println(gc.value(u))}",Some(&m)).unwrap();
+    assert_eq!(p.gc_layout.as_ref().unwrap().roots[..6],[1,2,3,4,5,1]);
+    aarch64::generate(&p).unwrap()
+}
+#[test]
+fn typed_managed_gc_probe_preflight(){
+    let asm=typed_gc_fixture();
+    for marker in [".Lfn0:\n",".Lgc_collect:\n",".Lgc_lookup:\n",".Lgc_payload:\n",".Lgc_root_types:\n",".Lgc_descriptors:\n","  mov x1,#.Lgc_bytes","  mov x8,#222\n  svc #0",".Lgc_pass_end:\n"]{
+        assert_eq!(asm.matches(marker).count(),1,"marker {marker}");
+    }
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_typed_managed_graph_tag_payload_and_sweep(){
+    let asm=typed_gc_fixture();
+    let raw=run_asm(&asm);assert_eq!(raw.status.code(),Some(0));assert_eq!(raw.stdout,b"7\n8\ntrue\n-128\n255\n");
+    let run=|body:&str|run_asm(&gc_probe(&asm,body));
+    for (root,tag,payload) in [(0,2,"7"),(2,3,"2"),(3,4,"128"),(4,5,"256"),(63,1,"7"),(0,0,"7"),(0,17,"7")]{
+        let o=run(&format!("  mov x0,#{root}\n  mov x1,#{payload}\n  mov x2,#{tag}\n  bl .Lgc_create\n  brk #0"));
+        assert_eq!(o.status.code(),Some(99),"root {root} tag {tag} value {payload}");
+    }
+    let setup="  mov x0,#0\n  mov x1,#7\n  mov x2,#1\n  bl .Lgc_create\n  mov x0,#1\n  mov x1,#8\n  mov x2,#2\n  bl .Lgc_create\n";
+    for op in ["  mov x0,#0\n  mov x1,#1\n  bl .Lgc_alias","  mov x0,#0\n  mov x1,#1\n  bl .Lgc_setLeft","  mov x0,#0\n  mov x1,#2\n  bl .Lgc_value","  mov x0,#2049\n  mov x1,#2\n  bl .Lgc_lookup"]{
+        assert_eq!(run(&format!("{setup}{op}\n  brk #0")).status.code(),Some(99),"{op}");
+    }
+    let base="  adrp x19,.Lgc_base\n  add x19,x19,:lo12:.Lgc_base\n  ldr x19,[x19]\n";
+    for (offset,value) in [(24,"256"),(48,"0"),(48,"2"),(56,"1")]{
+        // Wrong but valid tag2 is caught by root seed; invalid payload and
+        // reserved bytes are caught even before tracing.
+        assert_eq!(run(&format!("{setup}{base}  mov x9,#{value}\n  str x9,[x19,#{offset}]\n  bl .Lgc_collect\n  brk #0")).status.code(),Some(99));
+    }
+    assert_eq!(run(&format!("{setup}{base}  mov x9,#2050\n  str x9,[x19,#32]\n  bl .Lgc_collect\n  brk #0")).status.code(),Some(99));
+    let stale=format!("{setup}  mov x0,#0\n  bl .Lgc_clear\n  bl .Lgc_collect\n  mov x0,#0\n  mov x1,#9\n  mov x2,#1\n  bl .Lgc_create\n  mov x0,#2049\n  mov x1,#1\n  bl .Lgc_lookup\n  brk #0");
+    assert_eq!(run(&stale).status.code(),Some(99));
+    let cycle=format!(r#"{setup}  mov x0,#5
+  mov x1,#9
+  mov x2,#1
+  bl .Lgc_create
+  mov x0,#0
+  mov x1,#5
+  bl .Lgc_setLeft
+  mov x0,#5
+  mov x1,#0
+  bl .Lgc_setRight
+  mov x0,#0
+  bl .Lgc_clear
+  mov x0,#5
+  bl .Lgc_clear
+  bl .Lgc_collect
+{base}  ldr x9,[x19]
+  cmp x9,#1
+  b.ne .Lgc_invalid
+  ldr x9,[x19,#64+8]
+  cmp x9,#1
+  b.ne .Lgc_invalid
+  ldr x9,[x19,#64+48]
+  cmp x9,#2
+  b.ne .Lgc_invalid
+  mov x20,#8
+1:
+  ldr x9,[x19,x20]
+  cbnz x9,.Lgc_invalid
+  add x20,x20,#8
+  cmp x20,#64
+  b.lo 1b
+  add x19,x19,#128
+  ldr x9,[x19]
+  cmp x9,#1
+  b.ne .Lgc_invalid
+  mov x20,#8
+2:
+  ldr x9,[x19,x20]
+  cbnz x9,.Lgc_invalid
+  add x20,x20,#8
+  cmp x20,#64
+  b.lo 2b
+  mov x0,#0
+  b .Lexit
+"#);
+    assert_eq!(run(&cycle).status.code(),Some(0));
+    // Same exact capacity/retirement semantics as untyped, and forced
+    // nonterminal mark loop cannot escape the explicit budget.
+    let retired=format!("{base}  mov x9,#0x1fffffffffffff\n  str x9,[x19]\n  mov x0,#0\n  mov x1,#42\n  mov x2,#1\n  bl .Lgc_create\n  mov x0,#0\n  bl .Lgc_root_handle\n  cmp x0,#2050\n  b.ne .Lgc_invalid\n  mov x0,#0\n  b .Lexit");
+    assert_eq!(run(&retired).status.code(),Some(0));
+    let marker=".Lgc_pass_end:\n";assert_eq!(asm.matches(marker).count(),1);
+    assert_eq!(run_asm(&asm.replace(marker,&format!("{marker}  mov x21,#1\n"))).status.code(),Some(99));
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_typed_managed_graph_startup_and_denial(){
+    let asm=typed_gc_fixture();
+    for nr in [56,63,92,198,203,214,215,216,221,222,226,233,283]{
+        let probe=gc_probe(&asm,&format!("  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  brk #0"));
+        assert_eq!(run_asm(&probe).status.signal(),Some(31),"syscall {nr}");
+    }
+    let raw="  mov x1,#.Lgc_bytes";assert_eq!(asm.matches(raw).count(),1);
+    assert_eq!(run_asm(&asm.replace(raw,"  mov x1,xzr")).status.code(),Some(125));
+    let nx="  tbnz x0, #22, .Lstartup_fail";assert_eq!(asm.matches(nx).count(),1);
+    assert_eq!(run_asm(&asm.replace(nx,&format!("  orr x0,x0,#0x400000\n{nx}"))).status.code(),Some(125));
+}

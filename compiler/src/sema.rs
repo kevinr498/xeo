@@ -855,6 +855,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         stdout: p.stdout,
         heap_pages: if heap_used { approved_pages } else { None },
         gc_pages: None,
+        gc_layout: None,
         listener: None,
         functions,
         main,

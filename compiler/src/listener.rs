@@ -157,6 +157,7 @@ pub fn check(
         stdout: false,
         heap_pages: None,
         gc_pages: None,
+        gc_layout: None,
         listener: Some(ir::Listener {
             port: approved,
             payload,

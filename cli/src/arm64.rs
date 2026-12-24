@@ -26,6 +26,7 @@ pub(crate) fn link(
     arena: bool,
     heap: Option<u8>,
     gc: Option<u8>,
+    gc_layout: Option<&xeo_compiler::ir::GcLayout>,
     listener: Option<&xeo_compiler::ir::Listener>,
     manifest_evidence:Option<&[u8]>,
     asset_evidence:Option<&[u8]>,
@@ -82,7 +83,7 @@ pub(crate) fn link(
         if let Some(pages)=gc{
             if arena || heap.is_some() || proof_evidence.is_some(){return Err("error[BUILD-004]: mixed ARM graph state".into());}
             let state=validate_elf_region(&bytes,Some(xeo_compiler::aarch64_gc::STATE_BYTES))?.ok_or("error[BUILD-004]: missing GC state")?;
-            validate_gc_evidence(&bytes,state,pages)?;
+            if let Some(layout)=gc_layout{validate_typed_gc_evidence(&bytes,state,pages,layout)?;}else{validate_gc_evidence(&bytes,state,pages)?;}
             validate_finite_readonly_evidence(&bytes,manifest_evidence.ok_or("error[BUILD-004]: missing GC manifest evidence")?)?;
         }else if let Some(pages)=heap {
             if arena || proof_evidence.is_some(){return Err("error[BUILD-004]: mixed ARM heap state".into());}
@@ -442,6 +443,45 @@ fn validate_gc_evidence(b:&[u8],state:u64,pages:u8)->Result<(),String>{
     record.extend_from_slice(&(u64::from(pages)*64).to_le_bytes());
     validate_finite_readonly_evidence(b,&record).map_err(|_|bad())?;
     validate_finite_readonly_evidence(b,&xeo_compiler::aarch64_gc::METADATA_MAGIC).map_err(|_|bad())
+}
+fn validate_typed_gc_evidence(b:&[u8],state:u64,pages:u8,layout:&xeo_compiler::ir::GcLayout)->Result<(),String>{
+    let bad=||"error[BUILD-004]: invalid exact ARM typed GC metadata".to_owned();
+    if !(1..=16).contains(&pages)||!(1..=16).contains(&layout.types.len()){return Err(bad());}
+    let marker=&xeo_compiler::aarch64_gc::TYPED_METADATA_MAGIC;
+    validate_finite_readonly_evidence(b,marker).map_err(|_|bad())?;
+    let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
+    let phoff=get64(32) as usize;let n=u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
+    // Called only after strict ELF preflight verified each program header.
+    for j in 0..n{
+        let h=phoff+j*56;let kind=u32::from_le_bytes(b[h..h+4].try_into().unwrap());
+        let flags=u32::from_le_bytes(b[h+4..h+8].try_into().unwrap());
+        if kind!=1||flags&2!=0||flags&4==0{continue;}
+        let off=get64(h+8) as usize;let va=get64(h+16);let size=get64(h+32) as usize;
+        let data=&b[off..off+size];
+        if let Some(pos)=data.windows(marker.len()).position(|w|w==marker){
+            let addr=va.checked_add(pos as u64).ok_or_else(bad)?;
+            let root_types=addr.checked_add(72).ok_or_else(bad)?;
+            let descriptors=root_types.checked_add(64).ok_or_else(bad)?;
+            let mut expected=marker.to_vec();
+            for value in [state,state.checked_add(8).ok_or_else(bad)?,u64::from(pages),u64::from(pages)*64,root_types,descriptors,layout.types.len() as u64]{expected.extend_from_slice(&value.to_le_bytes());}
+            expected.extend_from_slice(&layout.roots);
+            expected.push(0);
+            for (_,p) in &layout.types{expected.push(xeo_compiler::aarch64_gc::descriptor(*p).ok_or_else(bad)?);}
+            return if data.get(pos..pos+expected.len())==Some(expected.as_slice()){Ok(())}else{Err(bad())};
+        }
+    }
+    Err(bad())
+}
+pub(crate) fn typed_gc_security(report:String,layout:&xeo_compiler::ir::GcLayout)->String{
+    let types=layout.types.iter().map(|(n,p)|format!("{{\"name\":\"{n}\",\"representation\":\"{p}\"}}")).collect::<Vec<_>>().join(",");
+    let roots=layout.roots.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    report.replace("console-managed-graph-v1","console-typed-managed-graph-v1")
+      .replace("  \"startup_failure_exit\":",&format!("  \"gc_type_table\": [{types}],\n  \"gc_root_type_ids\": [{roots}],\n  \"startup_failure_exit\":"))
+      .replace("Experimental isolated managed graph main-only","Experimental isolated typed homogeneous managed graph main-only")
+}
+pub(crate) fn typed_gc_verification(report:String)->String{
+    report.replace("exact immutable GC base, root table and budget metadata","exact immutable GC base, root table, typed layout and budget metadata")
+      .replace("checked graph generation, edge and occupancy","checked graph generation, exact homogeneous edge/root tags, canonical Bool/integer payload and occupancy")
 }
 pub(crate) fn gc_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,pages:u8)->String{
     security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
@@ -960,6 +1000,27 @@ mod tests {
                 "accepted mutated offset {off}"
             );
         }
+    }
+    #[test]
+    fn typed_gc_metadata_binds_exact_immutable_table_addresses_and_bytes(){
+        use xeo_compiler::{ir::GcLayout,types::Primitive};
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,160,520);put64(&mut b,168,65536);put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);put64(&mut b,sh+32,520);put64(&mut b,sh+48,65536);
+        let va=u64::from_le_bytes(b[80..88].try_into().unwrap())+256;
+        let mut roots=[0u8;64];roots[0]=1;
+        let layout=GcLayout{types:vec![("Bool".into(),Primitive::Bool)],roots};
+        b[256..272].copy_from_slice(&xeo_compiler::aarch64_gc::TYPED_METADATA_MAGIC);
+        for (i,v) in [0x420000,0x420008,1,64,va+72,va+136,1].into_iter().enumerate(){put64(&mut b,272+i*8,v);}
+        b[328..392].copy_from_slice(&roots);b[392..394].copy_from_slice(&[0,1]);
+        assert_eq!(validate_elf_region(&b,Some(520)),Ok(Some(0x420000)));
+        assert!(validate_typed_gc_evidence(&b,0x420000,1,&layout).is_ok());
+        for offset in [256,272,280,288,296,304,312,320,328,391,392,393]{let mut q=b.clone();q[offset]^=1;assert!(validate_typed_gc_evidence(&q,0x420000,1,&layout).is_err(),"offset {offset}");}
+        let mut q=b.clone();q[400..416].copy_from_slice(&xeo_compiler::aarch64_gc::TYPED_METADATA_MAGIC);
+        assert!(validate_typed_gc_evidence(&q,0x420000,1,&layout).is_err());
     }
     #[test]
     fn bounded_gc_exact_loaded_base_root_and_budget_metadata(){

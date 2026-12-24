@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.74
+# Xeo language specification — draft 0.75
 
 **Secure by design. Correct by construction.**
 
@@ -131,3 +131,5 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.73 bounded inferred local loans](inferred-local-loans.md)
 
 - [Implemented 0.74 optional bounded managed graph tracing](managed-gc.md)
+
+- [Implemented 0.75 optional typed managed graph payloads](typed-managed-gc.md)

@@ -66,6 +66,9 @@ struct Lower {
     used: BTreeSet<String>,
     ops: BTreeSet<&'static str>,
     next: u8,
+    typed: Option<ir::GcLayout>,
+    typed_ops: BTreeSet<(u8, bool)>,
+    nominals: BTreeMap<String, Primitive>,
 }
 impl Lower {
     fn invoke(&mut self, name: &str, args: Vec<Expr>, span: ast::Span) -> Expr {
@@ -76,6 +79,56 @@ impl Lower {
             .0;
         self.ops.insert(op);
         expr(E::Call(op.into(), args), span)
+    }
+    fn tag(&self, root: u8) -> u8 {
+        self.typed
+            .as_ref()
+            .map(|l| l.roots[usize::from(root)])
+            .unwrap_or(0)
+    }
+    fn exact_root(&self, expected: u8, actual: u8, span: ast::Span) -> Result<()> {
+        if self.tag(expected) != self.tag(actual) {
+            return Err(err(
+                span,
+                "managed graph operations require identical logical payload types",
+            ));
+        }
+        Ok(())
+    }
+    fn typed_invoke(&mut self, root: u8, create: bool, args: Vec<Expr>, span: ast::Span) -> Expr {
+        if self.typed.is_none() {
+            return self.invoke(if create { "$gc_create" } else { "$gc_value" }, args, span);
+        }
+        let tag = self.tag(root);
+        assert!(tag > 0);
+        self.typed_ops.insert((tag, create));
+        expr(
+            E::Call(
+                format!("$gc_{}_{tag}", if create { "create" } else { "value" }),
+                args,
+            ),
+            span,
+        )
+    }
+    fn bind_root_type(
+        &mut self,
+        id: u8,
+        annotation: Option<&ast::TypeRef>,
+        span: ast::Span,
+    ) -> Result<()> {
+        if let Some(layout) = self.typed.as_mut() {
+            let name=annotation.and_then(|a|a.name.strip_prefix("Gc<")?.strip_suffix('>')).ok_or_else(||err(span.clone(),"typed managed roots require explicit Gc<T> annotation; GcNode/inference cannot mix"))?;
+            let tag = layout
+                .types
+                .iter()
+                .position(|(n, _)| n == name)
+                .ok_or_else(|| err(span.clone(), "unsupported logical Gc<T> type"))?
+                + 1;
+            layout.roots[usize::from(id)] = tag as u8;
+        } else if annotation.is_some_and(|a| a.name != "GcNode") {
+            return Err(err(span, "managed root annotation must be GcNode"));
+        }
+        Ok(())
     }
     fn root(&self, e: &Expr) -> Result<u8> {
         if let E::Name(name) = &e.kind {
@@ -98,10 +151,11 @@ impl Lower {
    E::Call(name,args) if matches!(name.as_str(),"gc.value"|"gc.hasLeft"|"gc.hasRight")=>{
     if args.len()!=1{return Err(err(span,"GC query requires exactly one root"))}
     let idx=self.root(&args[0])?;
-    let op=match name.as_str(){"gc.value"=>"$gc_value","gc.hasLeft"=>"$gc_hasLeft",_=>"$gc_hasRight"};
+    if name=="gc.value" {return Ok(self.typed_invoke(idx,false,vec![index(idx,span.clone())],span))}
+    let op=if name=="gc.hasLeft"{"$gc_hasLeft"}else{"$gc_hasRight"};
     return Ok(self.invoke(op,vec![index(idx,span.clone())],span))
    }
-   E::Call(name,args) if Primitive::from_name(&name).is_some() || name=="io.println" => E::Call(name,args.into_iter().map(|a|self.scalar(a)).collect::<Result<Vec<_>>>()?),
+   E::Call(name,args) if Primitive::from_name(&name).is_some() || name=="io.println" || (self.typed.is_some() && (name=="unwrap" || self.nominals.contains_key(&name))) => E::Call(name,args.into_iter().map(|a|self.scalar(a)).collect::<Result<Vec<_>>>()?),
    _=>return Err(err(span,"managed profile scalar expressions cannot contain handles, references, aggregate values, user calls or other capabilities"))
   };
         Ok(expr(kind, span))
@@ -109,11 +163,11 @@ impl Lower {
     fn root_init(&mut self, dest: u8, init: Expr) -> Result<Expr> {
         let span = init.span.clone();
         let (op,arg)=match init.kind{
-    E::Name(n)=>("$gc_alias",index(self.root(&expr(E::Name(n),span.clone()))?,span.clone())),
+    E::Name(n)=>{let src=self.root(&expr(E::Name(n),span.clone()))?;self.exact_root(dest,src,span.clone())?;("$gc_alias",index(src,span.clone()))},
     E::Call(n,mut a) if matches!(n.as_str(),"gc.node"|"gc.left"|"gc.right")&&a.len()==1=>{
       let a=a.pop().unwrap();
-      if n=="gc.node" { ("$gc_create",self.scalar(a)?) } else {
-       let i=self.root(&a)?;
+      if n=="gc.node" { let value=self.scalar(a)?;return Ok(self.typed_invoke(dest,true,vec![index(dest,span.clone()),value],span)) } else {
+       let i=self.root(&a)?;self.exact_root(dest,i,span.clone())?;
        (if n=="gc.left"{"$gc_left"}else{"$gc_right"},index(i,span.clone()))
       }
     }
@@ -145,16 +199,16 @@ impl Lower {
             let kind=match stmt.kind{
     S::Bind{name,mutable,annotation,init}=>{
      if !self.used.insert(name.clone())||name=="GcNode"||Primitive::from_name(&name).is_some(){return Err(err(span,"managed profile requires distinct non-reserved local names (no shadowing)"))}
-     if self.is_root_init(&init) || annotation.as_ref().is_some_and(|a|a.name=="GcNode"){
-      if annotation.as_ref().is_some_and(|a|a.name!="GcNode"){return Err(err(span,"managed root annotation must be GcNode"))}
+     if self.is_root_init(&init) || annotation.as_ref().is_some_and(|a|a.name=="GcNode"||a.name.starts_with("Gc<")){
       if self.next==64{return Err(err(span,"managed profile permits at most 64 lexical root declarations"))}
       let id=self.next;self.next+=1;
+      self.bind_root_type(id,annotation.as_ref(),span.clone())?;
       let init=self.root_init(id,init)?;
       self.locals.insert(name,Local::Root{index:id,mutable});
       roots.push(id);
       S::Expr(init)
      }else{
-      if annotation.as_ref().is_some_and(|a|Primitive::from_name(&a.name).is_none()){return Err(err(span,"managed profile ordinary local types must be primitive"))}
+      if annotation.as_ref().is_some_and(|a|Primitive::from_name(&a.name).is_none()&&!self.nominals.contains_key(&a.name)){return Err(err(span,"managed profile ordinary local types must be primitive or admitted distinct scalar"))}
       let init=self.scalar(init)?;
       self.locals.insert(name.clone(),Local::Scalar);
       S::Bind{name,mutable,annotation,init}
@@ -172,6 +226,7 @@ impl Lower {
       let op=match n.as_str(){"gc.setLeft"=>Some(("$gc_setLeft",2)),"gc.setRight"=>Some(("$gc_setRight",2)),"gc.clearLeft"=>Some(("$gc_clearLeft",1)),"gc.clearRight"=>Some(("$gc_clearRight",1)),"gc.collect"=>Some(("$gc_collect",0)),_=>None};
       if let Some((op,arity))=op{
        if args.len()!=arity{return Err(err(span,"wrong managed operation arity"))}
+       if arity==2 {self.exact_root(self.root(&args[0])?,self.root(&args[1])?,span.clone())?;}
        let args=args.iter().map(|a|self.root(a).map(|i|index(i,a.span.clone()))).collect::<Result<Vec<_>>>()?;
        S::Expr(self.invoke(op,args,span.clone()))
       }else{S::Expr(self.scalar(e)?)}
@@ -209,10 +264,61 @@ pub(crate) fn check(mut p: ast::Program, pages: Option<u8>) -> Result<ir::Progra
             0..0,
         ));
     }
+    let typed_mode = p.generic_instances.iter().any(|i| i.base == "Gc");
+    let mut nominals = BTreeMap::new();
+    let typed = if typed_mode {
+        for d in &p.distinct {
+            let repr = Primitive::from_name(&d.base.name)
+                .filter(|p| p.comparable())
+                .ok_or_else(|| err(d.span.clone(), "typed Gc admits distinct Bool/integer only"))?;
+            if d.name == "Gc"
+                || d.name == "GcNode"
+                || nominals.insert(d.name.clone(), repr).is_some()
+            {
+                return Err(err(
+                    d.span.clone(),
+                    "duplicate or reserved managed nominal type",
+                ));
+            }
+        }
+        let mut types = BTreeMap::new();
+        for i in &p.generic_instances {
+            if i.base != "Gc" || i.args.len() != 1 {
+                return Err(err(
+                    i.span.clone(),
+                    "typed managed profile permits only Gc<T> generic annotations",
+                ));
+            }
+            let name = &i.args[0].name;
+            let repr = Primitive::from_name(name)
+                .or_else(|| nominals.get(name).copied())
+                .filter(|p| p.comparable())
+                .ok_or_else(|| {
+                    err(
+                        i.span.clone(),
+                        "Gc<T> requires primitive or distinct Bool/integer payload",
+                    )
+                })?;
+            types.insert(name.clone(), repr);
+        }
+        if types.is_empty() || types.len() > 16 {
+            return Err(err(
+                0..0,
+                "typed managed profile requires 1..16 canonical payload types",
+            ));
+        }
+        p.generic_instances.clear();
+        Some(ir::GcLayout {
+            types: types.into_iter().collect(),
+            roots: [0; 64],
+        })
+    } else {
+        None
+    };
     if p.heap
         || p.network
         || p.web
-        || !p.distinct.is_empty()
+        || (!typed_mode && !p.distinct.is_empty())
         || !p.structs.is_empty()
         || !p.enums.is_empty()
         || !p.generic_instances.is_empty()
@@ -239,6 +345,9 @@ pub(crate) fn check(mut p: ast::Program, pages: Option<u8>) -> Result<ir::Progra
         used: BTreeSet::new(),
         ops: BTreeSet::new(),
         next: 0,
+        typed,
+        typed_ops: BTreeSet::new(),
+        nominals,
     };
     f.body = lower.block(std::mem::take(&mut f.body))?;
     // The compiler-only symbols contain '$', rejected by lexer for source names.
@@ -281,8 +390,62 @@ pub(crate) fn check(mut p: ast::Program, pages: Option<u8>) -> Result<ir::Progra
             span: 0..0,
         });
     }
+    if let Some(layout) = &lower.typed {
+        for &(tag, create) in &lower.typed_ops {
+            let (name, repr) = &layout.types[usize::from(tag) - 1];
+            let args = if create {
+                vec!["UInt64", name.as_str()]
+            } else {
+                vec!["UInt64"]
+            };
+            let ret = if create { "Unit" } else { name.as_str() };
+            let value = if *repr == Primitive::Bool {
+                expr(E::Bool(false), 0..0)
+            } else {
+                expr(E::Call(repr.to_string(), vec![expr(E::Int(0), 0..0)]), 0..0)
+            };
+            let value = if lower.nominals.contains_key(name) {
+                expr(E::Call(name.clone(), vec![value]), 0..0)
+            } else {
+                value
+            };
+            let body = if create {
+                vec![]
+            } else {
+                vec![Stmt {
+                    kind: S::Return(Some(value)),
+                    span: 0..0,
+                }]
+            };
+            p.functions.push(ast::Function {
+                name: format!("$gc_{}_{tag}", if create { "create" } else { "value" }),
+                type_params: vec![],
+                args: args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| ast::Param {
+                        name: format!("arg{i}"),
+                        borrow: None,
+                        ty: tr(t),
+                        span: 0..0,
+                    })
+                    .collect(),
+                result: tr(ret),
+                throws: vec![],
+                requires: None,
+                ensures: None,
+                body,
+                span: 0..0,
+            });
+        }
+    }
     p.gc = false;
     let mut ir = crate::sema::lower(&p)?;
-    ir.gc_pages = if lower.ops.is_empty() { None } else { pages };
+    ir.gc_pages = if lower.ops.is_empty() && lower.typed_ops.is_empty() {
+        None
+    } else {
+        pages
+    };
+    ir.gc_layout = lower.typed;
     Ok(ir)
 }

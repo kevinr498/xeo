@@ -66,7 +66,24 @@ pub fn generate(program: &ir::Program) -> String {
             .push_str(".Lcontract_fail:\n  mov edi, 78\n  jmp .Lexit\n");
     }
     for (i, f) in program.functions.iter().enumerate() {
-        if program.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
+        if let Some((create, tag)) = program.gc_layout.as_ref().and_then(|layout| {
+            let (create, tail) = if let Some(t) = f.name.strip_prefix("$gc_create_") {
+                (true, t)
+            } else {
+                (false, f.name.strip_prefix("$gc_value_")?)
+            };
+            let tag = tail.parse::<u8>().ok()?;
+            (tag > 0 && usize::from(tag) <= layout.types.len() && tag.to_string() == tail)
+                .then_some((create, tag))
+        }) {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  mov {}, {tag}\n  jmp {}",
+                if create { "edx" } else { "esi" },
+                if create { ".Lgc_create" } else { ".Lgc_value" }
+            )
+            .unwrap();
+        } else if program.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
             writeln!(
                 g.out,
                 ".Lfn{i}:\n  jmp {}",
@@ -89,7 +106,13 @@ pub fn generate(program: &ir::Program) -> String {
     }
     if let Some(pages) = program.gc_pages {
         writeln!(g.out, ".set .Lgc_count, {}", usize::from(pages) * 64).unwrap();
-        g.out.push_str(include_str!("gc_runtime.S"));
+        if let Some(layout) = &program.gc_layout {
+            assert!((1..=16).contains(&layout.types.len()));
+            writeln!(g.out, ".set .Lgc_type_count, {}", layout.types.len()).unwrap();
+            g.out.push_str(include_str!("gc_typed_runtime.S"));
+        } else {
+            g.out.push_str(include_str!("gc_runtime.S"));
+        }
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -132,6 +155,37 @@ pub fn generate(program: &ir::Program) -> String {
         bpf.len()
     )
     .unwrap();
+    if let Some(layout) = &program.gc_layout {
+        g.out.push_str(".Lgc_root_types:\n  .byte ");
+        writeln!(
+            g.out,
+            "{}",
+            layout
+                .roots
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+        g.out.push_str(".Lgc_descriptors:\n  .byte 0, ");
+        writeln!(
+            g.out,
+            "{}",
+            layout
+                .types
+                .iter()
+                .map(|(_, p)| match p {
+                    Primitive::Bool => 1,
+                    Primitive::Integer(i) => i.bits + if i.signed { 128 } else { 0 },
+                    Primitive::String => unreachable!("sealed GC type"),
+                })
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+    }
     if program.stdout {
         g.out.push_str(".Lnewline:\n  .byte 10\n.Ltrue:\n  .byte 116, 114, 117, 101, 10\n.Lfalse:\n  .byte 102, 97, 108, 115, 101, 10\n");
     }

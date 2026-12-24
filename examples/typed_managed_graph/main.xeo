@@ -1,0 +1,21 @@
+import std.io
+import std.gc
+type CustomerCount = distinct UInt16
+type InvoiceCount = distinct UInt16
+fn main() {
+    let a: Gc<CustomerCount> = gc.node(CustomerCount(42))
+    if true {
+        let b: Gc<CustomerCount> = gc.node(CustomerCount(68))
+        gc.setLeft(a,b)
+        gc.setRight(b,a)
+    }
+    let i: Gc<InvoiceCount> = gc.node(InvoiceCount(99))
+    let flag: Gc<Bool> = gc.node(true)
+    let signed: Gc<Int8> = gc.node(Int8(-128))
+    gc.collect()
+    let child: Gc<CustomerCount> = gc.left(a)
+    io.println(unwrap(gc.value(child)))
+    io.println(unwrap(gc.value(i)))
+    io.println(gc.value(flag))
+    io.println(gc.value(signed))
+}

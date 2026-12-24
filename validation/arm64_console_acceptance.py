@@ -28,7 +28,7 @@ ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
 VERSION_DELTA=[]
-STATS.update(dict(gc_elf_regions_verified=0,gc_value_programs=0,gc_fatal_programs=0,gc_source_rejections=0,gc_x86_program_oracles=0,gc_live_occupancy=0,prior_arm_local_loan_exact_artifacts=0,local_loan_values=0,local_loan_rejections=0,local_loan_x86_oracles=0,prior_arm_version_only_metadata=0,prior_arm_heap_exception_exact_artifacts=0,heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
+STATS.update(dict(typed_gc_elf_regions_verified=0,typed_gc_value_programs=0,typed_gc_fatal_programs=0,typed_gc_source_rejections=0,typed_gc_x86_oracles=0,typed_gc_live_occupancy=0,prior_arm_gc_exact_artifacts=0,gc_elf_regions_verified=0,gc_value_programs=0,gc_fatal_programs=0,gc_source_rejections=0,gc_x86_program_oracles=0,gc_live_occupancy=0,prior_arm_local_loan_exact_artifacts=0,local_loan_values=0,local_loan_rejections=0,local_loan_x86_oracles=0,prior_arm_version_only_metadata=0,prior_arm_heap_exception_exact_artifacts=0,heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -46,7 +46,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -100,7 +100,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
                 assert (kind,flags,align)==(8,3,65536)
                 writable.append((va,size))
         assert writable==[arena_region]
-        STATS["gc_elf_regions_verified" if gc else "heap_elf_regions_verified" if heap else "arena_elf_regions_verified"]+=1
+        STATS["typed_gc_elf_regions_verified" if typed_gc else "gc_elf_regions_verified" if gc else "heap_elf_regions_verified" if heap else "arena_elf_regions_verified"]+=1
     digest=sha(b)
     reports={}
     for suffix in ("security","verification","sbom","provenance"):
@@ -109,7 +109,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-managed-graph-v1" if gc else "console-local-loans-finally-v1" if loans and finalizers else "console-local-loans-exceptions-v1" if loans and exceptions else "console-local-loans-v1" if loans else "console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-typed-managed-graph-v1" if typed_gc else "console-managed-graph-v1" if gc else "console-local-loans-finally-v1" if loans and finalizers else "console-local-loans-exceptions-v1" if loans and exceptions else "console-local-loans-v1" if loans else "console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
@@ -155,9 +155,41 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         assert r["gc_mapping_bytes"]==gc*4096 and r["gc_node_capacity"]==gc*64
         assert r["gc_block_bytes"]==64 and r["gc_root_slots"]==64 and r["gc_state_bss_bytes"]==520
         assert r["gc_mapping_executable"] is False and r["gc_invalid_handle_exit"]==99 and r["gc_exhausted_exit"]==100
-        marker=bytes([255,0,88,69,79,45,65,54,52,45,71,67,254,0,0,1])
-        record=marker+struct.pack("<QQQQ",arena_region[0],arena_region[0]+8,gc,gc*64)
-        assert sum(seg.count(marker) for seg in immutable)==sum(seg.count(record) for seg in immutable)==1
+        if typed_gc:
+            rows=r["gc_type_table"];roots=r["gc_root_type_ids"]
+            assert 1<=len(rows)<=16 and len(roots)==64
+            assert [x["name"] for x in rows]==sorted(set(x["name"] for x in rows))
+            assert all(0<=x<=len(rows) for x in roots)
+            assert set(roots)-{0}==set(range(1,len(rows)+1))
+            assert roots==[x for x in roots if x]+[0]*roots.count(0)
+            def desc(name):
+                if name=="Bool":return 1
+                if name=="Int":return 192
+                if name.startswith("UInt"):return int(name[4:])
+                if name.startswith("Int"):return int(name[3:])+128
+                assert False,name
+            descriptors=bytes([0]+[desc(x["representation"]) for x in rows])
+            marker=bytes([255,0,88,69,79,45,65,54,52,45,71,67,254,0,0,2])
+            assert sum(seg.count(marker) for seg in immutable)==1
+            found=0
+            for j in range(phnum):
+                kind,fl,off,va,pa,filesz,memsz,align=struct.unpack_from("<IIQQQQQQ",b,phoff+56*j)
+                if kind!=1 or fl&2 or not fl&4:continue
+                data=b[off:off+filesz];pos=data.find(marker)
+                if pos<0:continue
+                addr=va+pos
+                record=marker+struct.pack("<QQQQQQQ",arena_region[0],arena_region[0]+8,gc,gc*64,addr+72,addr+136,len(rows))+bytes(roots)+descriptors
+                assert data[pos:pos+len(record)]==record
+                found+=1
+            assert found==1
+            canonical=("memory.gc.profile=typed-homogeneous-v1\nmemory.gc.types="+",".join(x["name"]+":"+x["representation"] for x in rows)+"\nmemory.gc.root_types="+",".join(map(str,roots))+"\n").encode()
+            assert sum(seg.count(canonical) for seg in immutable)==1
+            assert "checked graph generation, exact homogeneous edge/root tags, canonical Bool/integer payload and occupancy" in reports["verification"]["runtime_checks"]
+        else:
+            marker=bytes([255,0,88,69,79,45,65,54,52,45,71,67,254,0,0,1])
+            record=marker+struct.pack("<QQQQ",arena_region[0],arena_region[0]+8,gc,gc*64)
+            assert sum(seg.count(marker) for seg in immutable)==sum(seg.count(record) for seg in immutable)==1
+            assert "gc_type_table" not in r and "gc_root_type_ids" not in r
         assert reports["provenance"]["gc_pages_effective"]==gc
         assert any(b"memory.gc.pages.effective="+str(gc).encode()+b"\n" in seg and b"memory.gc.mapping=anonymous-private-rw-nonexec" in seg for seg in immutable)
         assert "managed graph" in reports["sbom"]["components"][0]["name"]
@@ -228,7 +260,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False, gc=None, typed_gc=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -237,7 +269,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap,loans,gc)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap,loans,gc,typed_gc)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -2493,6 +2525,142 @@ def gc_corpus(f):
                 STATS["gc_live_occupancy"]+=1;STATS["native_programs_executed"]+=1
             finally:child.kill();child.communicate()
 
+def typed_gc_corpus(f):
+    def case(name,body,want='',status=0,pages=1,negative=False,defs='',full=None,manifest=True,meta=None,diag=None):
+        src=full or 'import std.io\nimport std.gc\n'+defs+'\nfn main(){\n'+body+'\n}\n'
+        mf=gc_manifest(pages) if manifest else None
+        if negative:
+            f.reject(src,manifest=mf,reason=diag);STATS["typed_gc_source_rejections"]+=1;return
+        typed=name!="legacy-profile-preserved"
+        exe=f.program(src,want.encode(),status,manifest=mf,gc=pages,typed_gc=typed)
+        path=exe.parent.parent.parent/"main.xeo"
+        ok([f.xeo,"check","--target","linux-aarch64",path])
+        info=json.loads(Path(str(exe)+".security.json").read_text())
+        if meta:
+            types,roots=meta
+            assert [(q["name"],q["representation"]) for q in info["gc_type_table"]]==types and info["gc_root_type_ids"]==roots+[0]*(64-len(roots)),name
+        oracle=getattr(f,"http_x86_oracle",None)
+        if oracle:
+            old=path.parent/"baseline";ok([oracle,"build",path,"-o",old])
+            r=proc([old]);assert (r.returncode,r.stdout)==(status,want.encode()),name
+            old_info=json.loads(Path(str(old)+".security.json").read_text())
+            if typed:assert old_info["gc_type_table"]==info["gc_type_table"] and old_info["gc_root_type_ids"]==info["gc_root_type_ids"],name
+            STATS["typed_gc_x86_oracles"]+=1
+        STATS["typed_gc_fatal_programs" if status else "typed_gc_value_programs"]+=1
+        if status: STATS["trap_programs"]+=1
+    for tp,lo,hi in [('Int8',-128,127),('Int16',-32768,32767),('Int32',-2147483648,2147483647),('Int',-9223372036854775808,9223372036854775807),('UInt8',0,255),('UInt16',0,65535),('UInt32',0,4294967295),('UInt64',0,18446744073709551615)]:
+     case('native-boundaries-'+tp,f'let a:Gc<{tp}>=gc.node({tp}({lo}))\nlet b:Gc<{tp}>=gc.node({tp}({hi}))\ngc.setRight(a,b) gc.collect() let c:Gc<{tp}>=gc.right(a) io.println(gc.value(a)) io.println(gc.value(c))',str(lo)+'\n'+str(hi)+'\n',meta=([(tp,tp)],[1,1,1]))
+    case('native-Bool-exact-values','let a:Gc<Bool>=gc.node(false) let b:Gc<Bool>=gc.node(true) gc.setLeft(a,b) gc.collect() let c:Gc<Bool>=gc.left(a) io.println(gc.value(a)) io.println(gc.value(c))','false\ntrue\n',meta=([('Bool','Bool')],[1,1,1]))
+    case('Int64-canonical-type-alias','let a:Gc<Int64>=gc.node(Int64(-42)) let b:Gc<Int>=a gc.collect() io.println(gc.value(b))','-42\n',meta=([('Int','Int')],[1,1]))
+    case('two-same-representation-nominals-and-Bool','let a:Gc<Zed>=gc.node(Zed(244)) let b:Gc<Alpha>=gc.node(Alpha(199)) let c:Gc<Bool>=gc.node(true) gc.collect() io.println(unwrap(gc.value(a))) io.println(unwrap(gc.value(b))) io.println(gc.value(c))','244\n199\ntrue\n',defs='type Zed=distinct UInt8\ntype Alpha=distinct UInt8',meta=([('Alpha','UInt8'),('Bool','Bool'),('Zed','UInt8')],[3,1,2]))
+    case('nominal-Bool','let a:Gc<Verified>=gc.node(Verified(true)) gc.collect() io.println(unwrap(gc.value(a)))','true\n',defs='type Verified=distinct Bool',meta=([('Verified','Bool')],[1]))
+    case('nominal-only-homogeneous-edge','let a:Gc<RefA>=gc.node(RefA(103)) if true{let b:Gc<RefA>=gc.node(RefA(104)) gc.setLeft(a,b) gc.setRight(b,a)} let n:Gc<RefB>=gc.node(RefB(7)) gc.collect() let c:Gc<RefA>=gc.left(a) let d:Gc<RefA>=gc.right(c) io.println(unwrap(gc.value(c))) io.println(unwrap(gc.value(d))) io.println(unwrap(gc.value(n)))','104\n103\n7\n',defs='type RefA=distinct UInt16\ntype RefB=distinct UInt16',meta=([('RefA','UInt16'),('RefB','UInt16')],[1,1,2,1,1]))
+    # Mixed-type deterministic independent graph models; separate edges per dimension.
+    groups=[('A',lambda v:'A('+str(v%256)+')',lambda v:str(v%256),True),('B',lambda v:'B('+str(v%256)+')',lambda v:str(v%256),True),('Int8',lambda v:'Int8('+str((v%256)-128)+')',lambda v:str((v%256)-128),False),('Bool',lambda v:"true" if v%2 else "false",lambda v:"true" if v%2 else "false",False)]
+    for seed in range(8):
+     rng=random.Random(7500+seed);nodes={};roots=list(range(8));statements=[];expected=[];nxt=8
+     for i in range(8):
+      tp,encode,fmt,nom=groups[i//2];nodes[i]=[i//2,seed*100+i,None,None];statements.append(f'var r{i}: Gc<{tp}>=gc.node({encode(seed*100+i)})')
+     def reachable():
+      seen=set();todo=list(roots)
+      while todo:
+       h=todo.pop()
+       if h in seen:continue
+       seen.add(h);todo.extend(x for x in nodes[h][2:] if x is not None)
+      return seen
+     for step in range(108):
+      i=rng.randrange(8);j=(i//2*2)+rng.randrange(2);op=rng.randrange(7);h=roots[i];tp,encode,fmt,nom=groups[i//2]
+      if op==0:
+       value=seed*1000+step+10
+       if len(nodes)>=64:
+        keep=reachable();nodes={k:v for k,v in nodes.items() if k in keep};assert len(nodes)<64
+       roots[i]=nxt;nodes[nxt]=[i//2,value,None,None];nxt+=1;statements.append(f'r{i}=gc.node({encode(value)})')
+      elif op==1:roots[i]=roots[j];statements.append(f'r{i}=r{j}')
+      elif op in (2,3):nodes[h][op]=roots[j];statements.append(f'gc.set{"Left" if op==2 else "Right"}(r{i},r{j})')
+      elif op==4:
+       side=rng.randrange(2,4);nodes[h][side]=None;statements.append(f'gc.clear{"Left" if side==2 else "Right"}(r{i})')
+      elif op==5:
+       side=rng.randrange(2,4);child=nodes[h][side]
+       if child is not None:roots[j]=child;statements.append(f'r{j}=gc.{"left" if side==2 else "right"}(r{i})')
+       else:statements.append(f'io.println(gc.has{"Left" if side==2 else "Right"}(r{i}))');expected.append('false\n')
+      else:
+       keep=reachable();nodes={k:v for k,v in nodes.items() if k in keep};statements.append('gc.collect()')
+      if step%9==0:
+       v=f'gc.value(r{i})';v=f'unwrap({v})' if nom else v;statements.append(f'io.println({v})');expected.append(fmt(nodes[roots[i]][1])+'\n')
+     statements.append('gc.collect()')
+     for i in range(8):
+      tp,encode,fmt,nom=groups[i//2];v=f'gc.value(r{i})';v=f'unwrap({v})' if nom else v;statements.append(f'io.println({v})');expected.append(fmt(nodes[roots[i]][1])+'\n')
+     case(f'differential-mixed-type-{seed}','\n'.join(statements),''.join(expected),defs='type A=distinct UInt8\ntype B=distinct UInt8',meta=([('A','UInt8'),('B','UInt8'),('Bool','Bool'),('Int8','Int8')],[1,1,2,2,4,4,3,3]))
+    case('mixed-type-cyclic-pressure','var i:UInt64=0 while i<1000{let a:Gc<UInt8>=gc.node(UInt8(1)) let b:Gc<UInt8>=gc.node(UInt8(2)) gc.setLeft(a,b) gc.setRight(b,a) let c:Gc<Bool>=gc.node(true) let d:Gc<Bool>=gc.node(false) gc.setLeft(c,d) gc.setRight(d,c) i+=1} gc.collect() let end:Gc<UInt64>=gc.node(i) io.println(gc.value(end))','1000\n')
+    case('typed-all-live-pressure-trap','var a:Gc<UInt64>=gc.node(UInt64(0)) var i:UInt64=1 while i<65{let b:Gc<UInt64>=gc.node(i) gc.setLeft(b,a) a=b i+=1}',status=100)
+    case('typed-absent-child-trap','let a:Gc<Bool>=gc.node(true) io.println("before") let b:Gc<Bool>=gc.left(a)',want='before\n',status=99)
+    case('legacy-profile-preserved','let a=gc.node(UInt64(7)) gc.collect() io.println(gc.value(a))','7\n')
+    D='type Alpha=distinct UInt8\ntype Beta=distinct UInt8'
+    for label,body,defs in [
+     ('cross-tag-edge','let a:Gc<Alpha>=gc.node(Alpha(2)) let b:Gc<Beta>=gc.node(Beta(3)) gc.setLeft(a,b)',D),
+     ('cross-tag-alias','let a:Gc<Alpha>=gc.node(Alpha(2)) let b:Gc<Beta>=a',D),
+     ('cross-tag-child','let a:Gc<Alpha>=gc.node(Alpha(2)) let b:Gc<Beta>=gc.left(a)',D),
+     ('cross-tag-rebind','var a:Gc<Alpha>=gc.node(Alpha(2)) let b:Gc<Beta>=gc.node(Beta(3)) a=b',D),
+     ('cross-tag-create','let a:Gc<Alpha>=gc.node(Beta(2))',D),
+     ('primitive-nominal-cross','let a:Gc<Alpha>=gc.node(Alpha(2)) let b:Gc<UInt8>=gc.node(UInt8(3)) gc.setRight(a,b)',D),
+     ('primitive-width-mismatch','let a:Gc<UInt16>=gc.node(UInt8(3))',''),
+     ('Bool-not-integer','let a:Gc<Bool>=gc.node(UInt8(1))',''),
+     ('signed-not-unsigned','let a:Gc<Int8>=gc.node(UInt8(3))',''),
+     ('UInt8-overflow','let a:Gc<UInt8>=gc.node(UInt8(256))',''),
+     ('signed-underflow','let a:Gc<Int8>=gc.node(Int8(-129))',''),
+     ('legacy-mixed-typed','let a:Gc<Bool>=gc.node(true) let b=gc.node(UInt64(2))',''),
+     ('typed-mixed-legacy','let a=gc.node(UInt64(2)) let b:Gc<Bool>=gc.node(true)',''),
+     ('alias-without-annotation','let a:Gc<Bool>=gc.node(true) let b=a',''),
+     ('GcString-unsupported','let a:Gc<String>=gc.node("abc")',''),
+     ('GcOptional-unsupported','let a:Gc<Optional<UInt8>>=gc.node(UInt8(1))',''),
+     ('GcOwner-unsupported','let a:Gc<Owned<UInt8>>=gc.node(own(UInt8(1)))',''),
+     ('managed-escape','let a:Gc<Bool>=gc.node(true) return a',''),
+     ('managed-borrow','let a:Gc<Bool>=gc.node(true) let b=&a',''),
+     ('handle-as-scalar','let a:Gc<Bool>=gc.node(true) let b:Bool=a',''),
+     ('nominal-implicit-conversion','let a:Gc<Alpha>=gc.node(UInt8(2))',D),
+     ('root-type-value-mismatch','let a:Gc<Alpha>=gc.node(Alpha(2)) let b:Beta=gc.value(a)',D),
+     ('private-function-label','$gc_value_1(UInt64(0))','')]:
+     case(label,body,negative=True,defs=defs)
+    case('typed-manifest-missing','let a:Gc<UInt8>=gc.node(UInt8(7))',manifest=False,negative=True)
+    case("typed full 1024 capacity","var a:Gc<UInt64>=gc.node(UInt64(0)) var i:UInt64=1 while i<1024{let b:Gc<UInt64>=gc.node(i) gc.setLeft(b,a) a=b i+=1} gc.collect() io.println(gc.value(a))","1023\n",pages=16)
+    case("typed 1024 pressure","var a:Gc<UInt64>=gc.node(UInt64(0)) var i:UInt64=1 while i<1025{let b:Gc<UInt64>=gc.node(i) gc.setLeft(b,a) a=b i+=1}",status=100,pages=16)
+    case("typed 64 roots exact"," ".join(f"let r{i}:Gc<UInt8>=gc.node(UInt8({i}))" for i in range(64))+" gc.collect() io.println(gc.value(r63))","63\n")
+    case("typed 65 roots rejected"," ".join(f"let r{i}:Gc<UInt8>=gc.node(UInt8({i}))" for i in range(65)),negative=True,diag="GC-001")
+    case("typed 17 types rejected"," ".join(f"let r{i}:Gc<T{i}>=gc.node(T{i}(1))" for i in range(17)),defs=" ".join(f"type T{i}=distinct UInt8" for i in range(17)),negative=True,diag="GC-001")
+    case("typed example","", "68\n99\ntrue\n-128\n",full=(ROOT/"examples/typed_managed_graph/main.xeo").read_text())
+    # Actual before/after typed cells, separate Bool and nominal roots.
+    for collected in (False,True):
+        d=f.folder();src=d/"map.xeo";mf=d/"xeo.toml"
+        body="let anchor:Gc<Bool>=gc.node(true) if true{let a:Gc<A>=gc.node(A(7)) let b:Gc<A>=gc.node(A(8)) gc.setLeft(a,b) gc.setRight(b,a)} "
+        body+=("gc.collect() " if collected else "")+'io.println("ready") while true{}'
+        src.write_text("import std.io import std.gc type A=distinct UInt8 fn main(){"+body+"}");mf.write_text(gc_manifest(1))
+        ok([f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/map";inspect(exe,src,True,mf,gc=1,typed_gc=True)
+        if f.native:
+            b=exe.read_bytes();phoff=struct.unpack_from("<Q",b,32)[0];n=struct.unpack_from("<H",b,56)[0]
+            bases=[va for kind,flags,off,va,pa,fs,ms,align in (struct.unpack_from("<IIQQQQQQ",b,phoff+56*i) for i in range(n)) if kind==1 and flags&2]
+            assert len(bases)==1
+            child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(child.stdout,selectors.EVENT_READ);assert sel.select(10);assert child.stdout.readline()==b"ready\n"
+                with open(f"/proc/{child.pid}/mem","rb",buffering=0) as mem:
+                    state=os.pread(mem.fileno(),520,bases[0]);assert len(state)==520
+                    base,*roots=struct.unpack("<65Q",state);assert roots==[2049]+[0]*63
+                    blocks=os.pread(mem.fileno(),4096,base);assert len(blocks)==4096
+                    assert struct.unpack_from("<8Q",blocks,0)==(1,1,0,1,0,0,2,0)
+                    second=struct.unpack_from("<8Q",blocks,64);third=struct.unpack_from("<8Q",blocks,128)
+                    assert second==((1,0,0,0,0,0,0,0) if collected else (1,1,0,7,2051,0,1,0)),second
+                    assert third==((1,0,0,0,0,0,0,0) if collected else (1,1,0,8,0,2050,1,0)),third
+                    assert not any(blocks[192:])
+                pg=os.sysconf("SC_PAGE_SIZE");assert pg in (4096,16384,65536) and base%pg==0
+                maps=Path(f"/proc/{child.pid}/maps").read_text()
+                covering=[line.split() for line in maps.splitlines() if int(line.split()[0].split("-")[0],16)<=base and int(line.split()[0].split("-")[1],16)>=base+pg]
+                assert len(covering)==1 and covering[0][1]=="rw-p" and len(covering[0])==5
+                status=Path(f"/proc/{child.pid}/status").read_text();assert "NoNewPrivs:\t1" in status and "Seccomp:\t2" in status
+                STATS["typed_gc_live_occupancy"]+=1;STATS["native_programs_executed"]+=1
+            finally:child.kill();child.communicate()
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -2549,6 +2717,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     heap_corpus(f)
     heap_exception_corpus(f)
     gc_corpus(f)
+    typed_gc_corpus(f)
     for name in ("postgresql_schema/billing.xeo",):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -2598,7 +2767,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","affine_proof/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","inferred_loans.xeo","managed_graph/main.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","affine_proof/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","inferred_loans.xeo","managed_graph/main.xeo","typed_managed_graph/main.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2620,7 +2789,7 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo","owned_heap/exceptional.xeo","inferred_loans.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo","owned_heap/exceptional.xeo","inferred_loans.xeo","managed_graph/main.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2637,22 +2806,22 @@ def prior_arm_pure_compare(f,baseline):
             if suffix in (".sbom.json",".provenance.json"):
                 old_doc=json.loads(a);new_doc=json.loads(b)
                 if suffix==".sbom.json":
-                    assert old_doc["components"][0]["version"]=="0.73.0"
-                    assert new_doc["components"][0]["version"]=="0.74.0"
-                    old_doc["components"][0]["version"]="0.74.0"
+                    assert old_doc["components"][0]["version"]=="0.74.0"
+                    assert new_doc["components"][0]["version"]=="0.75.0"
+                    old_doc["components"][0]["version"]="0.75.0"
                 else:
-                    assert old_doc["compiler_version"]=="0.73.0" and new_doc["compiler_version"]=="0.74.0"
-                    old_doc["compiler_version"]="0.74.0"
+                    assert old_doc["compiler_version"]=="0.74.0" and new_doc["compiler_version"]=="0.75.0"
+                    old_doc["compiler_version"]="0.75.0"
                 assert old_doc==new_doc,(name,suffix)
                 # Also require raw identity aside from one exact serialized
                 # version field. Record original hashes without normalization.
-                marker=b'"version":"0.73.0"' if suffix==".sbom.json" else b'"compiler_version":"0.73.0"'
-                assert a.count(marker)==1 and a.replace(marker,marker.replace(b"0.73.0",b"0.74.0"))==b,(name,suffix)
+                marker=b'"version":"0.74.0"' if suffix==".sbom.json" else b'"compiler_version":"0.74.0"'
+                assert a.count(marker)==1 and a.replace(marker,marker.replace(b"0.74.0",b"0.75.0"))==b,(name,suffix)
                 VERSION_DELTA.append({"example":name,"sidecar":suffix,"old_sha256":sha(a),"new_sha256":sha(b)})
                 STATS["prior_arm_version_only_metadata"]+=1
             else:
                 assert a==b,(name,suffix)
-        STATS["prior_arm_local_loan_exact_artifacts" if name=="inferred_loans.xeo" else "prior_arm_heap_exception_exact_artifacts" if name=="owned_heap/exceptional.xeo" else "prior_arm_heap_exact_artifacts" if name=="owned_heap/main.xeo" else "prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_gc_exact_artifacts" if name=="managed_graph/main.xeo" else "prior_arm_local_loan_exact_artifacts" if name=="inferred_loans.xeo" else "prior_arm_heap_exception_exact_artifacts" if name=="owned_heap/exceptional.xeo" else "prior_arm_heap_exact_artifacts" if name=="owned_heap/main.xeo" else "prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

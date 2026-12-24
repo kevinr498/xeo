@@ -578,7 +578,7 @@ fn no_affine_in_loan_profile(body:&[S])->bool {
 /// functions are not exempt. No unsupported type or effect is admitted.
 pub fn validate(p: &ir::Program) -> Result<()> {
     if p.gc_pages.is_some(){crate::aarch64_gc::validate(p)?;}
-    else{require(p.functions.iter().all(|f|!f.name.starts_with("$gc_")),"sealed managed intrinsic without active budget")?;}
+    else{require(p.gc_layout.is_none()&&p.functions.iter().all(|f|!f.name.starts_with("$gc_")),"sealed managed intrinsic without active budget")?;}
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     let heap=p.heap_pages.is_some();
     require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
@@ -1422,7 +1422,9 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         g.out.push_str("\n.Lcontract_fail:\n  mov x0, #78\n  b .Lexit\n");
     }
     for (id, f) in p.functions.iter().enumerate() {
-        if p.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
+        if let Some((create,tag))=p.gc_layout.as_ref().and_then(|_|crate::aarch64_gc::typed_intrinsic(&f.name)){
+            writeln!(g.out,".Lfn{id}:\n  mov {},#{tag}\n  b {}",if create{"x2"}else{"x1"},if create{".Lgc_create"}else{".Lgc_value"}).unwrap();
+        }else if p.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
             writeln!(g.out,".Lfn{id}:\n  b {}",crate::gc::intrinsic(&f.name).unwrap()).unwrap();
         }else{g.function(id, f);}
     }
@@ -1431,7 +1433,12 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     }
     if arena {g.out.push_str(ARENA_RUNTIME);}
     if p.heap_pages.is_some(){g.out.push_str(include_str!("aarch64_heap.S"));}
-    if p.gc_pages.is_some(){g.out.push_str(include_str!("aarch64_gc.S"));}
+    if p.gc_pages.is_some(){
+        if let Some(layout)=&p.gc_layout{
+            writeln!(g.out,".set .Lgc_type_count, {}",layout.types.len()).unwrap();
+            g.out.push_str(include_str!("aarch64_gc_typed.S"));
+        }else{g.out.push_str(include_str!("aarch64_gc.S"));}
+    }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
     let bpf = console_filter(p.stdout);
@@ -1468,8 +1475,15 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     }
     if let Some(pages)=p.gc_pages{
         g.out.push_str(".section .rodata\n.balign 8\n.Lgc_metadata:\n");
-        writeln!(g.out,"  .byte {}",crate::aarch64_gc::METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
-        writeln!(g.out,"  .quad .Lgc_base, .Lgc_roots, {pages}, .Lgc_count\n.section .bss,\"aw\",%nobits\n.balign 65536\n.Lgc_base:\n  .zero 8\n.Lgc_roots:\n  .zero 512").unwrap();
+        if let Some(layout)=&p.gc_layout{
+            writeln!(g.out,"  .byte {}",crate::aarch64_gc::TYPED_METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
+            writeln!(g.out,"  .quad .Lgc_base, .Lgc_roots, {pages}, .Lgc_count, .Lgc_root_types, .Lgc_descriptors, .Lgc_type_count\n.Lgc_root_types:\n  .byte {}",layout.roots.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
+            writeln!(g.out,".Lgc_descriptors:\n  .byte 0, {}",layout.types.iter().map(|(_,p)|crate::aarch64_gc::descriptor(*p).unwrap().to_string()).collect::<Vec<_>>().join(", ")).unwrap();
+        }else{
+            writeln!(g.out,"  .byte {}",crate::aarch64_gc::METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
+            writeln!(g.out,"  .quad .Lgc_base, .Lgc_roots, {pages}, .Lgc_count").unwrap();
+        }
+        g.out.push_str(".section .bss,\"aw\",%nobits\n.balign 65536\n.Lgc_base:\n  .zero 8\n.Lgc_roots:\n  .zero 512\n");
     }
     g.out.push_str(".section .note.GNU-stack,\"\",%progbits\n");
     Ok(g.out)

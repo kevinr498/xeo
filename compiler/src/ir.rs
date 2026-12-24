@@ -11,6 +11,7 @@ pub struct Program {
     /// Exact approved pages if the checked program actually allocates heap storage.
     pub heap_pages: Option<u8>,
     pub gc_pages: Option<u8>,
+    pub gc_layout: Option<GcLayout>,
     pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,
@@ -18,6 +19,30 @@ pub struct Program {
     /// Exact nominal error identity at tag-1 in frontend's sorted name order.
     /// Metadata only; native status tags remain private and unchanged.
     pub error_types: Vec<Type>,
+}
+#[derive(Debug, Clone)]
+pub struct GcLayout {
+    /// Sorted canonical logical types; tag 1 through len, zero is never a node.
+    pub types: Vec<(String, crate::types::Primitive)>,
+    /// Compiler-owned exact expected tag of each lexical root; zero unused.
+    pub roots: [u8; 64],
+}
+impl GcLayout {
+    pub fn canonical_policy(&self) -> String {
+        let types = self
+            .types
+            .iter()
+            .map(|(n, p)| format!("{n}:{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let roots = self
+            .roots
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("memory.gc.profile=typed-homogeneous-v1\nmemory.gc.types={types}\nmemory.gc.root_types={roots}\n")
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Listener {
