@@ -608,3 +608,66 @@ per-policy resource control. No general activation, deployment, resource
 enforcement, throughput, replacement or HA claim is made. A real complete
 hosted guest traffic test must pass before reporting the narrowly scoped
 positive result.
+
+### Separate disconnected-guest saturation acceptance (proposed; not deployment)
+
+The preceding 4096-ceiling guest traffic fixture actually passed on hosted
+run 51626765700 (job 159575879473): exact native inactive install/readback,
+duplicate refusal, one preactivation denied flow, two allowed TCP/UDP
+flows, six active denials, confirmed zero forwarding on exit and unchanged
+runner host. This section is a **separate** prospective test, not a claim
+that the saturation test has run. The original fixture and provisioner
+remain unchanged.
+
+The new `gateway-saturation-ci/**` hosted branch uses the same disconnected
+QEMU runner and signed package/kernel closure, with a separately fixed
+max-64 policy, canonical source SHA
+`85b15d94c52c5ed546c02ac71da2172afd6c8d3977e9b26bb62ee64d12f40ae7`
+and plan SHA
+`1deded2646e49399cd256d1acbf99ae8721274eafd65ea60a17a2e3a63f541f0`.
+The nft rules are byte-identical to the previous sample: the explicit
+ceiling remains an admission prerequisite, not an embedded packet rule.
+Only the independently booted guest kernel sets its own global ceiling
+to 64; no hosted runner global write, mutation of real networking,
+production activation command or paid external resource is introduced.
+The existing native apply-inactive and exact independent readback gates,
+pinned namespace IDs, topology, preactivation denial and mandatory
+zero-only forwarding cleanup are retained.
+
+The controlled guest endpoint owns 64 distinct UDP sockets on exact LAN
+ports 40000–40063; the fixed synthetic WAN listener is
+192.0.2.53:53. Actual nonce echoes must show the masqueraded peer,
+two rounds separated by 2.5 seconds, and exact original/reply
+`[ASSURED]` tuples with a quiescent observed count of 64 before pressure.
+Four sequential additional, distinct source ports 40064–40067 each
+require an exact observed ingress packet, zero egress and zero capture
+loss, client timeout, an increased actual kernel drop counter, no
+observed increase in the early-drop counter and another count of 64.
+All original tuples must still match and a retained socket must echo
+again. The independent host oracle checks every nonce and listener
+mapping, tuple, counter and final readback; synthetic offline receipt
+mutations are negative tests only. Failures never become success and
+forwarding cleanup must be confirmed. Actual guest execution is required
+before this experiment can be called passed.
+
+The kernel resource semantics are materially narrower than a hard cap.
+Upstream Linux v6.8
+[`nf_conntrack_standalone.c`](https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nf_conntrack_standalone.c)
+backs max/buckets/expect-max with shared kernel values and makes them
+read-only for noninitial network namespaces. Its
+[`nf_conntrack_core.c`](https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nf_conntrack_core.c)
+increments the namespace allocation count before testing the nonzero
+shared maximum, attempts early eviction and may reject allocation. Its
+early eviction path skips assured and other-namespace entries, but is
+not a general no-eviction guarantee. The
+[UDP tracker](https://raw.githubusercontent.com/torvalds/linux/v6.8/net/netfilter/nf_conntrack_proto_udp.c)
+uses a stream threshold before marking a bidirectional flow assured.
+Thus completed sampled counts are not a bound on transient allocation,
+total kernel memory, all namespaces or all per-policy traffic. Neither
+packet counters nor post-conntrack matching are hard admission memory
+accounting. This experiment is limited to observed stable flows and
+bounded sequential pressure in this guest; it does not establish that
+a 65th flow always fails or that existing traffic can never be evicted.
+The receipts continue to report `conntrack_limit_enforced=false` and
+`deployment_ready=false`. A fail-closed kernel-expiring lifecycle lease
+is a separate future milestone, not implemented here.

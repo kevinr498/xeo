@@ -1,0 +1,8 @@
+xeo-gateway-v1
+ingress lan0
+egress wan0
+lan 10.20.0.0/24
+nat masquerade
+conntrack-max 64
+allow tcp 198.51.100.0/24 443-443
+allow udp 192.0.2.53/32 53-53
