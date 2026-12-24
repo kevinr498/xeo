@@ -61,7 +61,7 @@ pub(crate) fn link(
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
     if let Some(l)=listener {
         if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
-        let state=validate_elf_region(&bytes,Some(xeo_compiler::aarch64_listener::STATE_BYTES))?
+        let state=validate_elf_region(&bytes,Some(if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
             .ok_or("error[BUILD-004]: missing ARM listener state")?;
         validate_listener_evidence(&bytes,l,state)
     } else {
@@ -285,8 +285,10 @@ fn validate_filter_bytes(b: &[u8], filter:&[u8]) -> Result<(), String> {
 }
 
 fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)->Result<(),String>{
-    use xeo_compiler::aarch64_listener as net;
-    let bad=||"error[BUILD-004]: exact ARM listener metadata, endpoint, payload or filter is invalid".to_owned();
+    use xeo_compiler::{aarch64_listener as net,aarch64_http as http};
+    let magic=if l.http {http::METADATA_MAGIC}else{net::METADATA_MAGIC};
+    let width=if l.http{40}else{32};
+    let bad=||"error[BUILD-004]: exact ARM listener metadata, endpoint, payload, grammar or filter is invalid".to_owned();
     let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
     let phoff=get64(32) as usize;
     let count=u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
@@ -300,15 +302,16 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
         let start=get64(h+8) as usize;let size=get64(h+32) as usize;let va=get64(h+16);
         let bytes=&b[start..start+size];
         segments.push((va,bytes));
-        for (i,candidate) in bytes.windows(32).enumerate() {
-            if candidate[..16]!=net::METADATA_MAGIC {continue;}
+        for (i,candidate) in bytes.windows(width).enumerate() {
+            if candidate[..16]!=magic {continue;}
             if metadata.is_some() || (va.checked_add(i as u64).ok_or_else(bad)? & 7)!=0 {return Err(bad());}
             let address=u64::from_le_bytes(candidate[16..24].try_into().unwrap());
             let payload=u64::from_le_bytes(candidate[24..32].try_into().unwrap());
-            metadata=Some((address,payload));
+            let grammar=if l.http{Some(u64::from_le_bytes(candidate[32..40].try_into().unwrap()))}else{None};
+            metadata=Some((address,payload,grammar));
         }
     }
-    let (address,payload)=metadata.ok_or_else(bad)?;
+    let (address,payload,grammar)=metadata.ok_or_else(bad)?;
     let read=|ptr:u64,len:usize|->Option<&[u8]>{
         let mut result=None;
         for (va,bytes) in &segments {
@@ -321,12 +324,87 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
         }
         result
     };
-    if address&7!=0 || payload&7!=0 || read(address,16)!=Some(net::sockaddr(l.port).as_slice())
-        || read(payload,l.payload.len())!=Some(l.payload.as_bytes()) {return Err(bad());}
-    let filter=net::expected_filter_bytes(l.payload.len(),state,payload).ok_or_else(bad)?;
+    if address&7!=0 || payload&7!=0 || read(address,16)!=Some(net::sockaddr(l.port).as_slice()) {return Err(bad());}
+    let filter=if l.http{
+        let response=http::response(l);
+        let expected=http::grammar(l.port);
+        let grammar=grammar.ok_or_else(bad)?;
+        if grammar&7!=0 || read(grammar,expected.len())!=Some(expected.as_slice())
+            || read(payload,response.len())!=Some(response.as_bytes()) {return Err(bad());}
+        http::expected_filter_bytes(state).ok_or_else(bad)?
+    }else{
+        if read(payload,l.payload.len())!=Some(l.payload.as_bytes()) {return Err(bad());}
+        net::expected_filter_bytes(l.payload.len(),state,payload).ok_or_else(bad)?
+    };
     validate_filter_bytes(b,&filter)
 }
 
+pub(crate) fn http_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize,response_len:usize)->String {
+    format!(r#"{{
+  "profile": "loopback-http-literal-v1",
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "manifest_mode": "{mode}",
+  "manifest_stdout_approved": {approved_json},
+  "manifest_source_sha256": {raw_hash_json},
+  "effective_manifest_sha256": {canonical_hash_json},
+  "manifest_fingerprint_embedded": {embedded},
+  "stdout_authorized": false,
+  "policy": "deny_by_default",
+  "manifest_inbound_tcp_approved": [{port}],
+  "inbound_tcp_ports": [{port}],
+  "inbound_bind_address": "127.0.0.1",
+  "connection_budget": 1,
+  "payload_bytes": {len},
+  "http_response_bytes": {response_len},
+  "http_request_bytes_max": 4096,
+  "http_recv_chunk_bytes": 512,
+  "http_send_chunk_bytes": 2048,
+  "http_read_attempts_max": 16,
+  "http_send_attempts_max": 16,
+  "listener_state_bytes": 6680,
+  "listener_state_executable": false,
+  "listener_startup_personality_query": true,
+  "outbound": [],
+  "filesystem_read": [],
+  "filesystem_write": [],
+  "environment_access": [],
+  "subprocesses": false,
+  "post_startup_syscalls": ["ppoll(fixed state,1,null mask)", "accept4(fd=3,null address,nonblock/cloexec)", "recvfrom(fd=4,fixed chunk,512,flags=0,null address)", "sendto(fd=4,fixed scratch,1..2048,null destination,MSG_NOSIGNAL)", "exit"],
+  "enforcement": "Linux no_new_privs and seccomp-BPF, AUDIT_ARCH_AARCH64, full-width exact syscall argument comparisons and bounded send length",
+  "startup_failure_exit": 125,
+  "listener_wait_failure_exit": 75,
+  "listener_send_failure_exit": 74,
+  "http_bad_request_exit": 76,
+  "policy_embedded_in_executable": true,
+  "native_kernel_validation": "requires separate real Linux AArch64 acceptance",
+  "limitations": ["Trusted one-shot loopback GET / HTTP/1.1 literal response only; no TLS, general network or application code", "One 5-second accept readiness request and at most 16 half-second readiness attempts each read/send phase; no hard wall-clock schedule guarantee", "Only observed trailing bytes rejected, one response then exit", "No separate runtime self-verification of sidecar integrity"]
+}}
+"#)
+}
+pub(crate) fn http_verification(sha:&str)->String{
+    format!(r#"{{
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "static_checks_performed": ["exact approved port and literal HTTP root entry", "exact immutable sockaddr, root response and strict grammar table bytes", "bounded RW nonexec listener state and exact readonly seccomp filter", "static ELF architecture and segment validation"],
+  "runtime_checks": ["no_new_privs", "startup personality query rejects READ_IMPLIES_EXEC and failure", "stdio descriptor existence and close_range", "exact listener fd3, loopback bind and listen", "seccomp startup success", "bounded ppoll readiness and exact fd4", "4096 byte request ceiling, 512 byte reads, 16 read attempts", "exact GET / HTTP/1.1 and approved Host, unique header allowlist, observed trailing rejection", "16 send attempts and complete bounded response advancement"],
+  "formal_verification": "unsupported in AArch64 subset",
+  "proven_properties": [],
+  "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
+}}
+"#)
+}
+pub(crate) fn http_sbom(sha:&str)->String{
+    format!(r#"{{
+  "format": "xeo-bootstrap-inventory-v1",
+  "target": "linux-aarch64",
+  "executable_sha256": "{sha}",
+  "components": [{{"name":"Xeo generated AArch64 static one-shot literal HTTP runtime","version":"{}"}}],
+  "dynamically_linked_libraries": [],
+  "note": "minimal native component inventory, not a full SPDX/CycloneDX package SBOM"
+}}
+"#,env!("CARGO_PKG_VERSION"))
+}
 pub(crate) fn listener_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize)->String {
     format!(r#"{{
   "profile": "loopback-listener-v1",
@@ -636,6 +714,35 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn literal_http_exact_response_grammar_state_and_filter() {
+        use xeo_compiler::{aarch64_http as http,aarch64_listener as net};
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);
+        put64(&mut b,144,0x420000);put64(&mut b,160,6680);put64(&mut b,168,65536);
+        put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);
+        put64(&mut b,sh+32,6680);put64(&mut b,sh+48,65536);
+        let l=xeo_compiler::ir::Listener{port:18081,payload:"café".into(),http:true,asset_name:None,connection_budget:None,site_assets:vec![]};
+        let response=http::response(&l);let grammar=http::grammar(l.port);
+        b[256..272].copy_from_slice(&net::sockaddr(l.port));b[272..272+response.len()].copy_from_slice(response.as_bytes());
+        b[512..512+grammar.len()].copy_from_slice(&grammar);
+        b[704..720].copy_from_slice(&http::METADATA_MAGIC);put64(&mut b,720,0x400100);put64(&mut b,728,0x400110);put64(&mut b,736,0x400200);
+        let filter=http::expected_filter_bytes(0x420000).unwrap();let desc=744+filter.len();
+        b[744..desc].copy_from_slice(&filter);put16(&mut b,desc,(filter.len()/8) as u16);put64(&mut b,desc+8,0x4002e8);
+        assert_eq!(validate_elf_region(&b,Some(6680)),Ok(Some(0x420000)));
+        assert!(validate_listener_evidence(&b,&l,0x420000).is_ok());
+        assert!(validate_elf_region(&b,Some(24)).is_err());
+        assert!(validate_elf_bytes(&b,true).is_err());
+        for off in [256,258,260,272,272+response.len()-1,512,512+grammar.len()-1,704,720,728,736,744,desc,desc+8]{
+            let mut broken=b.clone();broken[off]^=1;
+            assert!(validate_listener_evidence(&broken,&l,0x420000).is_err(),"offset {off}");
+        }
+        let mut other=l.clone();other.port+=1;assert!(validate_listener_evidence(&b,&other,0x420000).is_err());
+    }
+
     #[test]
     fn raw_listener_exact_state_endpoint_payload_filter_and_descriptor() {
         use xeo_compiler::aarch64_listener as net;

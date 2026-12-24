@@ -1243,7 +1243,7 @@ pub fn expected_filter_bytes(stdout: bool) -> Vec<u8> {
 
 pub fn generate(p: &ir::Program) -> Result<String> {
     validate(p)?;
-    if let Some(l)=&p.listener {return Ok(crate::aarch64_listener::generate(l));}
+    if let Some(l)=&p.listener {return Ok(if l.http {crate::aarch64_http::generate(l)} else {crate::aarch64_listener::generate(l)});}
     let arena = uses_arena(p);
     let mut startup = String::from(STARTUP_HEAD);
     if arena {

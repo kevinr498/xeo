@@ -1,5 +1,6 @@
 pub mod aarch64;
 pub mod aarch64_listener;
+pub mod aarch64_http;
 pub mod ast;
 pub mod codegen;
 pub mod db;

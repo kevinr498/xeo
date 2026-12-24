@@ -10,11 +10,11 @@ pub const STATE_BYTES: u64 = 24;
 pub const METADATA_MAGIC: [u8; 16] = [255, 0, 88, 69, 79, 45, 65, 54, 52, 45, 78, 69, 84, 0, 254, 1];
 
 pub fn validate(p: &Program) -> Result<()> {
-    let bad = || Diagnostic::new("TARGET-002", "only exact manifest-bound raw one-shot IPv4 loopback listener is supported on Linux AArch64",0..0);
+    let bad = || Diagnostic::new("TARGET-002", "only exact manifest-bound literal raw or HTTP one-shot IPv4 loopback listener is supported on Linux AArch64",0..0);
     let l=p.listener.as_ref().ok_or_else(bad)?;
     if p.stdout || p.heap_pages.is_some() || !p.proofs.is_empty() || !p.error_types.is_empty()
         || p.main!=0 || p.functions.len()!=1 || l.port==0 || l.payload.is_empty()
-        || l.payload.len()>1024 || l.http || l.asset_name.is_some()
+        || l.payload.len()>1024 || l.asset_name.is_some()
         || l.connection_budget.is_some() || !l.site_assets.is_empty() {
         return Err(bad());
     }
@@ -221,7 +221,7 @@ mod tests {
             let mut q=p.clone();
             let l=q.listener.as_mut().unwrap();
             match i {
-                0=>l.port=0,1=>l.payload.clear(),2=>l.payload="x".repeat(1025),3=>l.http=true,
+                0=>l.port=0,1=>l.payload.clear(),2=>l.payload="x".repeat(1025),3=>l.site_assets.push(crate::ir::SiteAsset{name:"a".into(),route:"/a".into(),mime:"text/plain",payload:"x".into()}),
                 4=>l.connection_budget=Some(1),5=>l.asset_name=Some("a.html".into()),6=>q.stdout=true,
                 7=>q.heap_pages=Some(1),8=>q.functions[0].locals=1,9=>q.functions[0].body.push(crate::ir::Stmt::Return(None)),
                 10=>q.functions[0].arena_slots.push(0),11=>q.functions.push(q.functions[0].clone()),_=>unreachable!()

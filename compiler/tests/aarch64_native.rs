@@ -493,3 +493,75 @@ fn real_kernel_raw_listener_exact_syscall_arguments_and_startup() {
     assert_eq!(r.status.code(),Some(74));
     assert_eq!(client.join().unwrap(),b"payload");
 }
+
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_literal_http_filter_partial_send_and_attempt_caps() {
+    use std::{net::{TcpListener,TcpStream},io::{Read,Write},time::{Instant,Duration}};
+    fn fixture()->(u16,String) {
+        let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let port=listener.local_addr().unwrap().port();drop(listener);
+        let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]\n")).unwrap();
+        let p=xeo_compiler::check_with_manifest(&format!("import std.web fn main(){{web.serve({port},\"payload\")}}"),Some(&m)).unwrap();
+        (port,aarch64::generate(&p).unwrap())
+    }
+    let seal=".Llistener_sealed:\n";
+    for nr in [25,56,57,63,64,92,198,200,201,203,221,222,436]{
+        let (_,asm)=fixture();let r=run_asm(&asm.replace(seal,&format!("{seal}  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  b .Lexit\n")));
+        assert_eq!(r.status.signal(),Some(31),"syscall {nr}");
+    }
+    let recv="  mov x0,#4\n  adrp x1,.Lhttp_recv\n  add x1,x1,:lo12:.Lhttp_recv\n  mov x2,#512\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n";
+    let send="  mov x0,#4\n  adrp x1,.Lhttp_send_chunk\n  add x1,x1,:lo12:.Lhttp_send_chunk\n  mov x2,#16\n  mov x3,#0x4000\n  mov x4,xzr\n  mov x5,xzr\n";
+    for (nr,snippet,wrong) in [
+        (207,recv,"mov x0,#3"),(207,recv,"movk x0,#1,lsl #32"),(207,recv,"add x1,x1,#1"),(207,recv,"movk x1,#1,lsl #32"),(207,recv,"mov x2,#513"),(207,recv,"movk x2,#1,lsl #32"),
+        (207,recv,"mov x3,#1"),(207,recv,"movk x3,#1,lsl #32"),(207,recv,"mov x4,#1"),(207,recv,"movk x5,#1,lsl #32"),
+        (206,send,"mov x0,#3"),(206,send,"movk x0,#1,lsl #32"),(206,send,"add x1,x1,#1"),(206,send,"movk x1,#1,lsl #32"),(206,send,"mov x2,#0"),(206,send,"mov x2,#2049"),
+        (206,send,"movk x2,#1,lsl #32"),(206,send,"mov x3,#0"),(206,send,"movk x3,#1,lsl #32"),(206,send,"mov x4,#1"),(206,send,"movk x5,#1,lsl #32"),
+    ]{
+        let (_,asm)=fixture();let r=run_asm(&asm.replace(seal,&format!("{seal}{snippet}  {wrong}\n  mov x8,#{nr}\n  svc #0\n  b .Lexit\n")));
+        assert_eq!(r.status.signal(),Some(31),"{nr} {wrong}");
+    }
+    fn exchange(port:u16,asm:&str)->(Output,Vec<u8>){
+        let client=std::thread::spawn(move||{
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop{
+                match TcpStream::connect(("127.0.0.1",port)){
+                    Ok(mut c)=>{
+                        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        c.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                        let mut b=vec![];
+                        if let Err(e)=c.read_to_end(&mut b){assert_eq!(e.kind(),std::io::ErrorKind::ConnectionReset);}
+                        return b;
+                    }
+                    Err(_)=>{assert!(Instant::now()<deadline,"HTTP listener never ready");std::thread::sleep(Duration::from_millis(10));}
+                }
+            }
+        });
+        let out=run_asm(asm);(out,client.join().unwrap())
+    }
+    // Reduce only the *actual* first send request to three bytes. Its
+    // actual return drives the ordinary advancement and remaining sends.
+    let (port,asm)=fixture();
+    let marker="  mov x2,x20\n  mov x3,#0x4000";
+    assert_eq!(asm.matches(marker).count(),1);
+    let partial=asm.replace(marker,"  mov x2,x20\n  cmp x21,#15\n  b.ne .Ltest_full_send\n  mov x2,#3\n.Ltest_full_send:\n  mov x3,#0x4000");
+    let (r,bytes)=exchange(port,&partial);
+    assert!(r.status.success(),"{:?}",r.status);
+    assert_eq!(bytes,b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload");
+    // Test-only deterministic transient results: leave real input pending
+    // so each poll stays readable, and never claim any unsent bytes.
+    for (nr,error,fail,code) in [(207,11,".Lwait_fail:",75),(206,4,".Lsend_fail:",74)]{
+        let (port,asm)=fixture();let marker=format!("  mov x8, #{nr}\n  svc #0");
+        let alternate=format!("  mov x8,#{nr}\n  svc #0");
+        let marker=if asm.contains(&marker){marker}else{alternate};
+        assert_eq!(asm.matches(&marker).count(),1);
+        // Verify all sixteen attempts exhausted before entering the fail label.
+        let changed=asm.replace(&marker,&format!("  mov x0,#-{error}"))
+            .replace(fail,&format!("{fail}\n  cbz x21,.Ltest_caps_ok\n  mov x0,#99\n  b .Lexit\n.Ltest_caps_ok:"));
+        let (r,bytes)=exchange(port,&changed);
+        assert_eq!(r.status.code(),Some(code));assert!(bytes.is_empty());
+    }
+}
