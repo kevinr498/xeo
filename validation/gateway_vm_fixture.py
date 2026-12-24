@@ -571,6 +571,54 @@ def validate_guest(text,runner_boot_id,kernel_release):
             "exact_actual_rule_count":len(installed["nft"]["nftables"])-5,
             "actual_guest_ruleset":installed["nft"],"duplicate_refused":True,
             "guest_forwarding_remained_disabled":True,"deployment_ready":False,"conntrack_limit_enforced":False}
+def failed_guest_diagnostics(text):
+    """Bounded, synthetic-only partial evidence, never a success validator."""
+    lines=text.replace("\r","").splitlines()
+    wanted={"apply","apply.stderr","failed.nft"} | {
+        tag+"."+k for tag in ("before","failed")
+        for k in ("links","addr4","addr6","route4","route6","rule4","rule6")}
+    blocks={};current=None;data=[];size=0
+    events=[]
+    for line in lines:
+        if line.startswith("XEO_VM_BEGIN "):
+            key=line.split(" ",1)[1]
+            current=key if key in wanted and key not in blocks else None
+            data=[];size=0
+        elif line.startswith("XEO_VM_END "):
+            if current is not None and line.split(" ",1)[1]==current:
+                blocks[current]="\n".join(data).strip()
+            current=None
+        elif current is not None:
+            size+=len(line)+1
+            if size<=32768:data.append(line)
+            else:current=None  # never emit partial oversized block
+        elif line.startswith(("XEO_VM_APPLY_FAILURE_EXIT ","XEO_VM_SETTINGS before ",
+                              "XEO_VM_SETTINGS failed ","XEO_VM_FAILED_SNAPSHOT_INCOMPLETE","XEO_VM_FAILURE ")):
+            if len(events)<12:events.append(line[:256])
+    diagnostic={"events":events}
+    for key in ("apply","apply.stderr"):
+        if key in blocks:diagnostic[key]=blocks[key][:2048]
+    changes={}
+    for kind in ("links","addr4","addr6","route4","route6","rule4","rule6"):
+        try:
+            before=strict_json(blocks["before."+kind]);after=strict_json(blocks["failed."+kind])
+            if canonical_json(before)!=canonical_json(after):
+                changes[kind]=canonical_json(after)[:2048]
+        except (KeyError,ValueError,RuntimeError,TypeError):
+            changes[kind]="incomplete or unparseable"
+    diagnostic["failed_topology_changes_or_missing"]=changes
+    rows=[]
+    try:
+        nft=strict_json(blocks["failed.nft"])
+        require(set(nft)=={"nftables"} and isinstance(nft["nftables"],list),"unexpected failed nft observation")
+        for row in nft["nftables"][:32]:
+            raw=canonical_json(row)
+            require(len(raw)<=4096 and sum(map(len,rows))+len(raw)<=32768,"failed nft diagnostic exceeds bound")
+            rows.append(raw)
+        diagnostic["failed_nft_row_count"]=len(nft["nftables"])
+    except (KeyError,ValueError,RuntimeError,TypeError):
+        rows=[];diagnostic["failed_nft_row_count"]=None
+    return diagnostic,rows
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler",type=Path,required=True)
@@ -656,7 +704,12 @@ def main():
                 "signed_package_alias_excerpt":[{k:v[:256] for k,v in x.items()} for x in apt.rebased_aliases[:24]]},sort_keys=True))
         if receipt["status"]!="passed" and (evidence/"guest-serial.log").exists():
             # Only synthetic guest serial, bounded final diagnostic.
-            serial=(evidence/"guest-serial.log").read_bytes()[-2500:].decode("ascii",errors="replace")
+            raw=(evidence/"guest-serial.log").read_bytes()
+            serial=raw[-2500:].decode("ascii",errors="replace")
             print(json.dumps({"synthetic_guest_serial_tail":serial}))
+            diagnostic,rows=failed_guest_diagnostics(raw.decode("ascii",errors="replace"))
+            print(json.dumps({"synthetic_guest_failure_diagnostic":diagnostic},sort_keys=True))
+            for i,row in enumerate(rows):
+                print(f"XEO_VM_FAILED_NFT_ROW {i+1}/{len(rows)} {row}")
     return 0 if receipt["status"]=="passed" else 1
 if __name__=="__main__":sys.exit(main())

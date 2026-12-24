@@ -21,21 +21,31 @@ provision=/usr/bin/xeo-gateway-provision
 emit() {
     key=$1; shift
     echo "XEO_VM_BEGIN $key"
-    "$@"
+    if "$@"; then emit_code=0; else emit_code=$?; fi
     echo
     echo "XEO_VM_END $key"
+    return "$emit_code"
 }
 snapshot() {
     tag=$1
-    emit "$tag.links" /usr/sbin/ip -j link show
-    emit "$tag.addr4" /usr/sbin/ip -j -4 addr show
-    emit "$tag.addr6" /usr/sbin/ip -j -6 addr show
-    emit "$tag.route4" /usr/sbin/ip -j -4 route show table all
-    emit "$tag.route6" /usr/sbin/ip -j -6 route show table all
-    emit "$tag.rule4" /usr/sbin/ip -j -4 rule show
-    emit "$tag.rule6" /usr/sbin/ip -j -6 rule show
-    emit "$tag.nft" /usr/sbin/nft -j list ruleset
-    echo "XEO_VM_SETTINGS $tag $(cat /proc/sys/net/ipv4/ip_forward) $(cat /proc/sys/net/ipv6/conf/all/forwarding) $(cat /proc/sys/net/netfilter/nf_conntrack_count) $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_loose) $(cat /proc/sys/net/netfilter/nf_conntrack_max) $(cat /proc/sys/net/netfilter/nf_conntrack_buckets) $(cat /proc/sys/net/netfilter/nf_conntrack_expect_max)"
+    snapshot_code=0
+    emit "$tag.links" /usr/sbin/ip -j link show || snapshot_code=1
+    emit "$tag.addr4" /usr/sbin/ip -j -4 addr show || snapshot_code=1
+    emit "$tag.addr6" /usr/sbin/ip -j -6 addr show || snapshot_code=1
+    emit "$tag.route4" /usr/sbin/ip -j -4 route show table all || snapshot_code=1
+    emit "$tag.route6" /usr/sbin/ip -j -6 route show table all || snapshot_code=1
+    emit "$tag.rule4" /usr/sbin/ip -j -4 rule show || snapshot_code=1
+    emit "$tag.rule6" /usr/sbin/ip -j -6 rule show || snapshot_code=1
+    emit "$tag.nft" /usr/sbin/nft -j list ruleset || snapshot_code=1
+    settings=""
+    for control in /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding \
+        /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_tcp_loose \
+        /proc/sys/net/netfilter/nf_conntrack_max /proc/sys/net/netfilter/nf_conntrack_buckets \
+        /proc/sys/net/netfilter/nf_conntrack_expect_max; do
+        if value=$(cat "$control"); then settings="$settings $value"; else snapshot_code=1; fi
+    done
+    echo "XEO_VM_SETTINGS $tag$settings"
+    return "$snapshot_code"
 }
 apply() {
     "$provision" apply-inactive --policy /approved/policy.xgw --plan /approved/plan \
@@ -44,8 +54,18 @@ apply() {
         --wan-next-hop 198.51.100.10 --ingress-index "$ingress" --egress-index "$egress" --lease-fd 9
 }
 snapshot before
-apply >/run/apply-receipt.json
-emit apply /bin/busybox cat /run/apply-receipt.json
+if apply >/run/apply-receipt.json 2>/run/apply.stderr; then
+    emit apply /bin/busybox cat /run/apply-receipt.json
+else
+    code=$?
+    echo "XEO_VM_APPLY_FAILURE_EXIT $code"
+    emit apply /bin/busybox cat /run/apply-receipt.json
+    emit apply.stderr /bin/busybox cat /run/apply.stderr
+    # Read-only diagnostic snapshot after the failed actual attempt.
+    # Never retry, activate or delete any possibly installed tables.
+    snapshot failed || echo "XEO_VM_FAILED_SNAPSHOT_INCOMPLETE"
+    exit "$code"
+fi
 snapshot installed
 "$provision" verify-rules --policy /approved/policy.xgw --plan /approved/plan \
     --approve-sha256 "$approved" --namespace-fd 7 --outer-netns-fd 8 >/run/verify-receipt.json

@@ -125,7 +125,7 @@ fn tool_bounded(path: &str, args: &[&str], input: Option<&[u8]>, limit: usize) -
         .stderr(Stdio::null());
     let mut child = cmd
         .spawn()
-        .map_err(|_| "cannot start trusted read-only tool")?;
+        .map_err(|_| "cannot start fixed trusted tool")?;
     if let Some(data) = input {
         let ok = child
             .stdin
@@ -150,10 +150,17 @@ fn tool_bounded(path: &str, args: &[&str], input: Option<&[u8]>, limit: usize) -
         let _ = child.wait();
         return Err("tool output exceeds bound or read failed");
     }
-    req(
-        child.wait().map_err(|_| "tool wait failed")?.success(),
-        "trusted read-only tool failed or timed out",
-    )?;
+    let status = child.wait().map_err(|_| "tool wait failed")?;
+    if !status.success() {
+        use std::os::unix::process::ExitStatusExt;
+        // Numeric status only, no raw external program stderr or arguments.
+        eprintln!(
+            "error[GW-003]: trusted tool exit_code={:?} signal={:?}",
+            status.code(),
+            status.signal()
+        );
+        return Err("fixed trusted tool failed or timed out");
+    }
     Ok(out)
 }
 fn hash(v: &[u8]) -> Result<String, String> {

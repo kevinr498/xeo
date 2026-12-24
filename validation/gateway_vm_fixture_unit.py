@@ -81,6 +81,21 @@ def main():
         row[kind][field]=value
         refused(lambda:validate(fake_serial(changed)))
     refused(lambda:validate(text.replace('"op": "=="','"op": "==", "op": "=="')))
+    # Partial actual-failure-shaped evidence is diagnostic only, not
+    # successful validation. Receipt and static failure reason are retained
+    # even when a much larger nft readback follows.
+    sample=json.loads(f.REFERENCE.read_bytes())
+    failtext=("XEO_VM_APPLY_FAILURE_EXIT 1\nXEO_VM_BEGIN apply\n"
+              '{"status":"apply-unconfirmed-inactive","kernel_applied":null}\nXEO_VM_END apply\n'
+              "XEO_VM_BEGIN apply.stderr\nerror[GW-003]: inactive apply stage=installed-readback reason=sample\nXEO_VM_END apply.stderr\n"
+              "XEO_VM_BEGIN failed.nft\n"+json.dumps(sample)+"\nXEO_VM_END failed.nft\n"
+              "XEO_VM_SETTINGS failed 0 0 0 0 4096 6144 96\n"
+              "XEO_VM_FAILURE stage=guest-inactive-apply status=1")
+    diagnostic,rows=f.failed_guest_diagnostics(failtext)
+    assert "installed-readback" in diagnostic["apply.stderr"]
+    assert json.loads(diagnostic["apply"])["kernel_applied"] is None
+    assert diagnostic["failed_nft_row_count"]==22 and [json.loads(r) for r in rows]==sample["nftables"]
+    refused(lambda:validate(failtext))
     # Real Linux filesystem signed-package-layout analogues: absolute
     # usrmerge aliases are guest-root paths, even if their target exists on
     # the runner; legitimate internal ../ is allowed, escape and cycles deny.

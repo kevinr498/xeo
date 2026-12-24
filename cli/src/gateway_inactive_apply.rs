@@ -120,22 +120,42 @@ trait Ops {
     fn installed(&mut self) -> R<()>;
     fn ensure_disabled(&mut self) -> bool;
 }
+fn phase_failure(stage: &'static str, reason: &'static str) {
+    // Both fields originate in the closed state machine/checked Rust error
+    // strings, never raw nft stderr, policy bytes or external tool output.
+    eprintln!("error[GW-003]: inactive apply stage={stage} reason={reason}");
+}
 fn transition(o: &mut impl Ops) -> Outcome {
     // No mutation on any prerequisite failure. Syntax check is nft check
     // mode only; fresh must re-observe identical initial state.
-    if o.syntax().is_err() || o.fresh().is_err() {
+    if let Err(reason) = o.syntax() {
+        phase_failure("syntax-check", reason);
         return Outcome::RefusedBeforeApply;
     }
-    let ack = o.apply().is_ok();
-    if ack && o.installed().is_ok() {
-        return Outcome::InstalledInactive;
+    if let Err(reason) = o.fresh() {
+        phase_failure("fresh-preapply-readback", reason);
+        return Outcome::RefusedBeforeApply;
     }
-    if !ack && o.fresh().is_ok() {
-        return Outcome::NotAppliedConfirmed;
+    match o.apply() {
+        Ok(()) => match o.installed() {
+            Ok(()) => return Outcome::InstalledInactive,
+            Err(reason) => phase_failure("installed-readback", reason),
+        },
+        Err(reason) => {
+            phase_failure("atomic-apply-ack", reason);
+            match o.fresh() {
+                Ok(()) => return Outcome::NotAppliedConfirmed,
+                Err(reason) => phase_failure("failed-apply-fresh-readback", reason),
+            }
+        }
     }
     if o.ensure_disabled() {
         Outcome::ApplyUnconfirmedInactive
     } else {
+        phase_failure(
+            "emergency-forwarding-readback",
+            "both forwarding controls could not be confirmed off",
+        );
         Outcome::IndeterminateForwarding
     }
 }
