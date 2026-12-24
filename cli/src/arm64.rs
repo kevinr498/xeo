@@ -544,6 +544,16 @@ pub(crate) fn heap_access_security(report:String)->String{
 pub(crate) fn heap_access_verification(report:String)->String{
     report.replace("deterministic normal scope cleanup\"","deterministic normal scope cleanup\", \"exact typed nonconsuming copied payload and live target check before/after RHS\", \"full payload clearing before exact in-place replacement, same generation and occupancy\"")
 }
+pub(crate) fn heap_vector_security(report:String)->String{
+    report.replace("console-owned-heap-transfer-v1","console-owned-heap-vector-v1")
+      .replace("console-owned-heap-access-v1","console-owned-heap-vector-v1")
+      .replace("console-owned-heap-v1","console-owned-heap-vector-v1")
+      .replace("  \"outbound\":","  \"heap_vector_max_capacity\": 61,\n  \"heap_vector_bounds_exit\": 101,\n  \"heap_vector_reallocates\": false,\n  \"outbound\":")
+      .replace("Experimental bounded","Experimental fixed-capacity scalar vector and bounded")
+}
+pub(crate) fn heap_vector_verification(report:String)->String{
+    report.replace("deterministic normal scope cleanup\"","deterministic normal scope cleanup\", \"exact vector root, descriptor, operand type and live target checks\", \"generation, marker, fixed capacity, initialized length, exact occupied width and unsigned bounds\", \"canonical scalar read/write, clear popped element before lowering length; no reallocation\"")
+}
 // The exceptional heap profile has identical syscall and mapping authority;
 // distinguish its actual cleanup checks without changing ordinary heap evidence.
 pub(crate) fn exceptional_heap_security(report:String,finally:bool)->String{

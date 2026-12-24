@@ -86,9 +86,21 @@ fn arena_value(t: &Type) -> bool {
 fn heap_payload(t:&Type)->bool {
     copy_value(t) && !matches!(t,Type::Enum{..}) && (1..=64).contains(&t.words())
 }
-fn heap_value(t:&Type)->bool {
+fn heap_box_value(t:&Type)->bool {
     matches!(t,Type::HeapBox(inner) if heap_payload(inner))
 }
+fn vec_descriptor(t:&Type)->Option<u8>{
+    match t{
+        Type::Primitive(Primitive::Bool)|Type::Nominal{repr:Primitive::Bool,..}=>Some(1),
+        Type::Primitive(Primitive::Integer(i))|Type::Nominal{repr:Primitive::Integer(i),..}
+             if integer_ok(*i)=>Some(i.bits+if i.signed{128}else{0}),
+        _=>None,
+    }
+}
+fn heap_vec_value(t:&Type)->bool{
+    matches!(t,Type::HeapVec(inner) if vec_descriptor(inner).is_some())
+}
+fn heap_value(t:&Type)->bool {heap_box_value(t)||heap_vec_value(t)}
 fn resource_value(t:&Type)->bool {arena_value(t)||heap_value(t)}
 fn owner_value(t: &Type) -> bool {
     owned_value(t) || resource_value(t)
@@ -582,10 +594,15 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     let heap=p.heap_pages.is_some();
     let access=p.functions.iter().any(|f|heap_access_stmts(&f.body));
+    let vectors=p.functions.iter().any(|f|heap_vec_stmts(&f.body,false));
+    let vector_alloc=p.functions.iter().any(|f|heap_vec_stmts(&f.body,true));
+    require(p.heap_vec==vectors && (!vectors||vector_alloc),"exact vector metadata requires actual checked vector allocation")?;
     require(p.heap_access==access,"exact heap access metadata must match actual checked operations")?;
-    let transfer=p.functions.iter().any(|f| f.args.iter().any(Type::heap)||f.result.heap());
+    let transfer=p.functions.iter().any(|f| f.args.iter().any(|t|matches!(t,Type::HeapBox(_)))||matches!(&f.result,Type::HeapBox(_)));
     require(p.heap_transfer==transfer,"exact heap function transfer metadata must match owning signatures")?;
-    require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
+    let box_alloc=uses_heap(p);
+    require(!(access||transfer)||box_alloc,"heap box access/transfer requires actual checked box allocation")?;
+    require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==(box_alloc||vector_alloc),
         "exact bounded heap grant must match actual heap allocation")?;
     require(
         p.listener.is_none(),
@@ -595,9 +612,9 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     let loan_mode=uses_local_loans(p);
     if loan_mode {require(!heap && !finite && !uses_arena(p),"local loans cannot mix with heap, arena or proof profiles")?;}
     let exception = uses_exceptions(p);
-    if transfer || access {
+    if transfer || access || vectors {
         require(heap && !exception && !loan_mode && !finite && p.gc_pages.is_none() && !uses_arena(p),
-            "heap function transfer/access requires isolated ordinary bounded heap")?;
+            "heap function transfer/access/vector requires isolated ordinary bounded heap")?;
     }
     if heap {
         require(!finite && !uses_arena(p),"owned heap cannot mix with finite proofs or arena")?;
@@ -616,8 +633,9 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         "entry must take no arguments and return Unit",
     )?;
     for f in &p.functions {
-        if heap_access_stmts(&f.body) {
-            require(!f.name.contains("::<"),"heap access requires concrete nongeneric function")?;
+        require(!f.args.iter().any(|t|matches!(t,Type::HeapVec(_))) && !matches!(&f.result,Type::HeapVec(_)),"HeapVec is local-only; no function parameters or results")?;
+        if heap_access_stmts(&f.body)||heap_vec_stmts(&f.body,false) {
+            require(!f.name.contains("::<"),"heap access/vector requires concrete nongeneric function")?;
         }
         if loan_mode {require(f.args.iter().all(|t|copy_value(t)||reference_type(t)) && (f.result==Type::Unit||copy_value(&f.result)) && no_affine_in_loan_profile(&f.body),"local loans require copy-safe values, no affine owners")?;}
         require(
@@ -645,7 +663,7 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         }
         require(f.requires.is_none() || finite,"native precondition requires finite proof metadata")?;
         if heap {
-            let admitted=|t:&Type|copy_value(t)||(transfer&&heap_value(t));
+            let admitted=|t:&Type|copy_value(t)||(transfer&&heap_box_value(t));
             require(f.args.iter().all(admitted) && (f.result==Type::Unit||admitted(&f.result)),
                 "owned heap profile requires copy values or concrete by-value HeapBox transfer, no references or other owners")?;
             if f.args.iter().any(Type::heap)||f.result.heap(){
@@ -807,6 +825,35 @@ fn validate_fields(
     )
 }
 
+fn validate_vec_op(p:&ir::Program,slots:&mut Slots,e:&Expr,statement:bool)->Result<()>{
+    use ir::VecOp as V;
+    let E::HeapVecOp{slot,descriptor,op,operands}=&e.kind else{return Err(unsupported("invalid vector operation"))};
+    require(p.heap_vec&&p.heap_pages.is_some(),"vector operation without approved allocation")?;
+    let Some((root,owner,true))=slots.get(*slot).and_then(Option::as_ref) else{return Err(unsupported("vector operation requires available whole owner"))};
+    require(*root==*slot,"vector operation requires whole owner root")?;
+    let Type::HeapVec(element)=owner.clone() else{return Err(unsupported("vector operation requires exact HeapVec owner"))};
+    require(vec_descriptor(&element)==Some(*descriptor),"vector representation descriptor mismatch")?;
+    let owner=Type::HeapVec(element.clone());
+    let index=Type::Primitive(Primitive::Integer(crate::types::Integer{signed:false,bits:64}));
+    let (arity,result)=match op{
+        V::Len|V::Capacity=>(0,index.clone()),
+        V::At=>(1,element.as_ref().clone()),
+        V::Pop=>(0,element.as_ref().clone()),
+        V::Push=>(1,Type::Unit),
+        V::Set=>(2,Type::Unit),
+    };
+    require(operands.len()==arity && e.ty==result && (statement==(result==Type::Unit)),
+        "vector operation arity/result or standalone Unit mutation mismatch")?;
+    read_slot(slots,*slot,&owner)?;
+    for (i,v) in operands.iter().enumerate(){
+        let expected=if i==0&&matches!(op,V::At|V::Set){&index}else{element.as_ref()};
+        require(&v.ty==expected,"vector operand exact type mismatch")?;
+        validate_expr(p,slots,v)?;
+        read_slot(slots,*slot,&owner)?;
+    }
+    Ok(())
+}
+
 fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
     require(
         value(&e.ty) || e.ty == Type::Unit,
@@ -903,6 +950,12 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
             require(p.heap_access && p.heap_pages.is_some() && heap_payload(&e.ty),"invalid exact heap peek payload")?;
             read_slot(slots,*slot,&Type::HeapBox(Box::new(e.ty.clone())))
         }
+        E::HeapVecAllocate{capacity,descriptor}=>{
+            require(p.heap_vec && p.heap_pages.is_some() && (1..=61).contains(capacity)
+                && matches!(&e.ty,Type::HeapVec(inner) if vec_descriptor(inner)==Some(*descriptor)),
+                "invalid exact vector capacity or descriptor")
+        }
+        E::HeapVecOp{..}=>validate_vec_op(p,slots,e,false),
         E::HeapReplace{..}=>Err(unsupported("heap.replace must be a standalone Unit statement")),
         E::ArenaAllocate(v) => {
             validate_expr(p, slots, v)?;
@@ -1137,6 +1190,8 @@ fn validate_stmts(
                     }
                     validate_expr(p,slots,value)?;
                     read_slot(slots,*slot,&owner)?;
+                } else if matches!(&e.kind,E::HeapVecOp{..}) {
+                    validate_vec_op(p,slots,e,true)?;
                 } else {
                     validate_expr(p,slots,e)?;
                     require(!heap_value(&e.ty),"discarded heap owner expression")?;
@@ -1323,6 +1378,7 @@ pub fn uses_arena(p: &ir::Program) -> bool {
         match &e.kind {
             E::ArenaAllocate(_) | E::ArenaExtract(_) | E::ArenaDrop(_) => true,
             E::HeapReplace{value:v,..}|E::HeapAllocate(v)|E::HeapUnbox(v)=>expr(v),
+            E::HeapVecOp{operands,..}=>operands.iter().any(expr),
             E::Call(_, args) => args.iter().any(expr),
             E::Construct(fields) | E::EnumConstruct { fields, .. } => {
                 fields.iter().any(|(_, v)| expr(v))
@@ -1362,6 +1418,7 @@ pub fn uses_arena(p: &ir::Program) -> bool {
 fn heap_access_stmts(b:&[S])->bool{
     fn expr(e:&Expr)->bool{match &e.kind{
         E::HeapPeek(_)|E::HeapReplace{..}=>true,
+        E::HeapVecOp{operands,..}=>operands.iter().any(expr),
         E::Call(_,args)=>args.iter().any(expr),
         E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v)),
         E::HeapAllocate(v)|E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v),
@@ -1378,12 +1435,34 @@ fn heap_access_stmts(b:&[S])->bool{
     })
 }
 
-// Exact heap allocation presence; a heap owner signature alone cannot
+// Distinguish the actual vector allocation from other retained heap operations.
+fn heap_vec_stmts(b:&[S],alloc_only:bool)->bool{
+    fn expr(e:&Expr,alloc_only:bool)->bool{match &e.kind{
+        E::HeapVecAllocate{..}=>true,
+        E::HeapVecOp{operands,..}=>!alloc_only||operands.iter().any(|v|expr(v,alloc_only)),
+        E::Call(_,args)=>args.iter().any(|v|expr(v,alloc_only)),
+        E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v,alloc_only)),
+        E::HeapReplace{value:v,..}|E::HeapAllocate(v)|E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v,alloc_only),
+        E::Index{base,index}|E::Binary(_,base,index)=>expr(base,alloc_only)||expr(index,alloc_only),
+        _=>false
+    }}
+    b.iter().any(|s|match s{
+        S::Store(_,v)|S::StoreRef(_,v)|S::Expr(v)|S::Throw(_,v)=>expr(v,alloc_only),
+        S::Return(v)=>v.as_ref().is_some_and(|v|expr(v,alloc_only)),
+        S::If(c,a,b)=>expr(c,alloc_only)||heap_vec_stmts(a,alloc_only)||heap_vec_stmts(b,alloc_only),
+        S::While(c,b)=>expr(c,alloc_only)||heap_vec_stmts(b,alloc_only),
+        S::Try(b,cs,f,_)=>heap_vec_stmts(b,alloc_only)||cs.iter().any(|c|heap_vec_stmts(&c.body,alloc_only))||f.as_ref().is_some_and(|f|heap_vec_stmts(&f.body,alloc_only)),
+        S::Match(v,arms)=>expr(v,alloc_only)||arms.iter().any(|a|heap_vec_stmts(&a.body,alloc_only)),_=>false
+    })
+}
+
+// Exact heap box allocation presence; a heap owner signature alone cannot
 // authorize a mapping. Walk all retained executable IR, including unused functions.
 fn uses_heap(p:&ir::Program)->bool{
     fn expr(e:&Expr)->bool{match &e.kind{
         E::HeapAllocate(_)=>true,
         E::HeapReplace{value,..}=>expr(value),
+        E::HeapVecOp{operands,..}=>operands.iter().any(expr),
         E::Call(_,args)=>args.iter().any(expr),
         E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v)),
         E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v),
@@ -1498,6 +1577,7 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     if p.heap_pages.is_some(){
         g.out.push_str(include_str!("aarch64_heap.S"));
         if p.heap_access {g.out.push_str(include_str!("aarch64_heap_access.S"));}
+        if p.heap_vec {g.out.push_str(include_str!("aarch64_heap_vec.S"));}
     }
     if p.gc_pages.is_some(){
         if let Some(layout)=&p.gc_layout{
@@ -2175,6 +2255,30 @@ impl Generator {
                 self.emit("bl .Lheap_consume");
                 self.frame_address("x0",temp,words,0);
                 if !e.ty.aggregate(){self.emit("ldr x0,[x0]");}
+            }
+            E::HeapVecAllocate{capacity,descriptor}=>{
+                let words=usize::from(*capacity)+3;
+                let temp=self.scratch(words);
+                self.frame_address("x9",temp,words,0);
+                for i in 0..words{self.emit(format!("str xzr,[x9,#{}]",i*8));}
+                self.imm("x10",0x58454f5645430000u64|u64::from(*descriptor));
+                self.emit("str x10,[x9]");
+                self.imm("x10",u64::from(*capacity));
+                self.emit("str x10,[x9,#16]");
+                self.emit("mov x0,x9");self.imm("x1",words as u64);
+                self.emit("bl .Lheap_allocate");
+            }
+            E::HeapVecOp{slot,descriptor,op,operands}=>{
+                use ir::VecOp as V;
+                for v in operands{self.expr(v);self.push();}
+                for i in (0..operands.len()).rev(){self.pop(&format!("x{}",i+1));}
+                self.slot_address(*slot);self.emit("ldr x0,[x9]");
+                self.imm("x3",u64::from(*descriptor));
+                self.emit(format!("bl {}",match op{
+                    V::Len=>".Lheap_vec_len",V::Capacity=>".Lheap_vec_capacity",
+                    V::At=>".Lheap_vec_at",V::Push=>".Lheap_vec_push",
+                    V::Set=>".Lheap_vec_set",V::Pop=>".Lheap_vec_pop",
+                }));
             }
             E::HeapPeek(slot)=>{
                 let words=e.ty.words();let temp=self.scratch(words);

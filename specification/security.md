@@ -2,6 +2,8 @@
 
 ## Security statement
 
+**Security is enforced by the language, not entrusted to the developer.** The [security charter and acceptance gates](security-charter.md) establish cross-cutting normative targets and stable requirement IDs. This threat model and the versioned feature entries below describe scoped assumptions and actual evidence rather than claiming all targets are implemented.
+
 Xeo's design is security-first, not yet security-certified. Its guarantee boundary must be documented per feature and platform. Source-level rejection of arbitrary system calls is necessary but not sufficient for native executable sandboxing. No production readiness implied by bootstrap binaries.
 
 ## Assets and adversaries

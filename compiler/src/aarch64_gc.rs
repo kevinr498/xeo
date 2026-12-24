@@ -77,7 +77,7 @@ fn zero_value(e:&Expr,t:&Type)->bool{
 }
 pub fn validate(p:&ir::Program)->Result<()> {
     let Some(pages)=p.gc_pages else{return Err(bad("missing exact GC budget"));};
-    req((1..=16).contains(&pages)&&p.heap_pages.is_none()&&!p.heap_access&&!p.heap_transfer&&p.listener.is_none()&&p.proofs.is_empty(),"GC profile must be isolated")?;
+    req((1..=16).contains(&pages)&&p.heap_pages.is_none()&&!p.heap_access&&!p.heap_transfer&&!p.heap_vec&&p.listener.is_none()&&p.proofs.is_empty(),"GC profile must be isolated")?;
     let types=exact_logical_types(p)?;let typed=p.gc_layout.is_some();
     req(p.main==0&&p.functions.len()>=2&&p.functions.len()<=if typed{44}else{14},"one main and used intrinsic stubs required")?;
     let main=&p.functions[0];

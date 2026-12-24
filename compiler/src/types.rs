@@ -96,6 +96,7 @@ pub enum Type {
     Owned(Box<Type>),
     ArenaBox(Box<Type>),
     HeapBox(Box<Type>),
+    HeapVec(Box<Type>),
 }
 impl Type {
     pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
@@ -123,13 +124,31 @@ impl Type {
         )
     }
     pub fn affine(&self) -> bool {
-        matches!(self, Self::Owned(_) | Self::ArenaBox(_) | Self::HeapBox(_))
+        matches!(
+            self,
+            Self::Owned(_) | Self::ArenaBox(_) | Self::HeapBox(_) | Self::HeapVec(_)
+        )
     }
     pub fn heap(&self) -> bool {
-        matches!(self, Self::HeapBox(_))
+        matches!(self, Self::HeapBox(_) | Self::HeapVec(_))
     }
     pub fn arena(&self) -> bool {
         matches!(self, Self::ArenaBox(_))
+    }
+    pub fn heap_vec_descriptor(&self) -> Option<u8> {
+        match self {
+            Self::Primitive(Primitive::Bool)
+            | Self::Nominal {
+                repr: Primitive::Bool,
+                ..
+            } => Some(1),
+            Self::Primitive(Primitive::Integer(i))
+            | Self::Nominal {
+                repr: Primitive::Integer(i),
+                ..
+            } => Some(i.bits + if i.signed { 128 } else { 0 }),
+            _ => None,
+        }
     }
     pub fn comparable(&self) -> bool {
         match self {
@@ -142,7 +161,8 @@ impl Type {
             | Self::Reference { .. }
             | Self::Owned(_)
             | Self::ArenaBox(_)
-            | Self::HeapBox(_) => false,
+            | Self::HeapBox(_)
+            | Self::HeapVec(_) => false,
         }
     }
 }
@@ -155,6 +175,7 @@ impl std::fmt::Display for Type {
             Self::Owned(inner) => write!(f, "Owned<{inner}>"),
             Self::ArenaBox(inner) => write!(f, "ArenaBox<{inner}>"),
             Self::HeapBox(inner) => write!(f, "HeapBox<{inner}>"),
+            Self::HeapVec(inner) => write!(f, "HeapVec<{inner}>"),
             Self::Reference { mutable, pointee } => {
                 write!(f, "&{}{pointee}", if *mutable { "mut " } else { "" })
             }

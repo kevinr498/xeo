@@ -27,6 +27,7 @@ fn reserved(name: &str) -> bool {
                 | "Owned"
                 | "ArenaBox"
                 | "HeapBox"
+                | "HeapVec"
                 | "allocate"
                 | "extract"
                 | "drop"
@@ -124,7 +125,7 @@ impl Expander {
             }
             if !matches!(
                 generic.base.as_str(),
-                "Optional" | "Result" | "Owned" | "ArenaBox" | "HeapBox"
+                "Optional" | "Result" | "Owned" | "ArenaBox" | "HeapBox" | "HeapVec"
             ) {
                 self.request_aggregate(&generic.base, &key, &args, span, depth + 1)?;
                 return Ok(key);
@@ -245,6 +246,7 @@ impl Expander {
         if ty.name.starts_with("Owned<")
             || ty.name.starts_with("ArenaBox<")
             || ty.name.starts_with("HeapBox<")
+            || ty.name.starts_with("HeapVec<")
         {
             return Err(err(
                 "affine values are not explicit generic type arguments in this milestone",

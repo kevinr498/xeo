@@ -1,0 +1,13 @@
+import std.io
+import std.heap
+fn main(){
+    var v:HeapVec<UInt8>=heap.vec(8)
+    io.println(heap.capacity(v))
+    io.println(heap.len(v))
+    heap.push(v,42)
+    heap.push(v,68)
+    heap.set(v,UInt64(0),43)
+    io.println(heap.at(v,UInt64(0)))
+    io.println(heap.pop(v))
+    io.println(heap.len(v))
+}

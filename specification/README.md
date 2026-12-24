@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.75
+# Xeo language specification — draft 0.78
 
 **Secure by design. Correct by construction.**
 
@@ -7,6 +7,9 @@ Status: design draft for an independently implemented, statically typed language
 Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project declaration: `xeo.toml`; locked package graph: `xeo.lock`. Compiler initially written in Rust, independently parses Xeo, checks its own types and emits a typed IR and native machine instructions. Assembly used as a machine-code backend is not source-to-source translation into another general-purpose language. Proposed licence: Apache-2.0. Eventual self-hosting is a separate milestone.
 
 ## Documents
+
+- [Security charter and independent adversarial acceptance gates (target)](security-charter.md)
+- [Implemented 0.78 bounded scalar owned vectors](owned-heap-vector.md)
 
 - [Implemented 0.1 bootstrap baseline](bootstrap.md)
 - [Implemented 0.2 checked integer widths and distinct nominal types](numeric-nominal.md)

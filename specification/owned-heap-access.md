@@ -67,3 +67,5 @@ models with saved snapshots, exact profile evidence, and source rejections
 for move/escape/type/capability/exception violations. Native unit tests
 also probe malformed handle/header metadata, stale generation, exact
 padding clearing and post-sandbox syscall denial.
+
+[0.78 bounded scalar owned vectors](owned-heap-vector.md) provide a distinct affine local type with length-tracked scalar storage and checked element access, without changing HeapBox access semantics.

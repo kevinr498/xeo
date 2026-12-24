@@ -70,3 +70,14 @@ jobs:
           set -euo pipefail
           ulimit -c 0
           python3 validation/arm64_console_acceptance.py --mode native --xeo target/debug/xeo --xeoc target/debug/xeoc
+      - name: Native ordinary scalar vector functional comparisons
+        run: |
+          set -euo pipefail
+          python3 validation/arm64_vector_functional.py --compiler target/debug/xeo --report arm64-vector-functional.json
+          python3 - <<'PY'
+          import json
+          r=json.load(open("arm64-vector-functional.json"))
+          assert r["mode"]=="native-arm64" and r["total"]==r["passed"]==14
+          assert all(x["execution_performed"] and x["actual"]==x["expected"] for x in r["results"])
+          print("14 native scalar vector cases compared against expected values")
+          PY

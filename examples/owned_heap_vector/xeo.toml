@@ -1,0 +1,8 @@
+[security]
+default="deny"
+
+[console]
+stdout=true
+
+[memory.heap]
+pages=1

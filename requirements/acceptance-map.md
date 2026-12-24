@@ -1,6 +1,6 @@
 # User requirements traceability
 
-Source: Xeo project requirements, sections 1–60 (December 2026). This map is a concise checklist, not a replacement for the original brief. The detailed specifications define the long-term semantics; the implementation-status matrix records actual evidence. No item is marked complete solely because its specification exists.
+Source: Xeo project requirements, sections 1–60 (December 2026). This map is a concise checklist, not a replacement for the original brief. The detailed specifications define the long-term semantics; the implementation-status matrix records actual evidence. No item is marked complete solely because its specification exists. The [security charter](../specification/security-charter.md) adds stable cross-cutting XE-* requirement IDs and concrete positive, compile-failure and native adversarial gates to sections 2, 4–17, 19–23, 27–28 and 29–60. New security-sensitive milestones map their exact source, target, proof mode and independently tested scope to these IDs; a roadmap entry alone is not evidence.
 
 | Section | Required area | Acceptance predicate before production claim |
 |---:|---|---|

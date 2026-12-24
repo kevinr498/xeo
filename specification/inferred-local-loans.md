@@ -35,4 +35,6 @@ cargo build --release --locked
 python3 validation/inferred_local_loans_acceptance.py --compiler target/release/xeo --report validation/results/inferred-local-loans.json
 ```
 
+The historical stack-borrow acceptance case named `borrow-value-binding` changes from rejection in the call-scoped-only profile to an actual successful inferred local loan and dereference in 0.73. Explicit annotated local references and escapes still reject.
+
 This is experimental. Optional managed GC remains planned separately from deterministic owned resources; general heap borrows, full lifetimes, collector and concurrency are not implemented.

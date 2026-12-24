@@ -106,6 +106,9 @@ pub fn generate(program: &ir::Program) -> String {
         if program.heap_access {
             g.out.push_str(include_str!("heap_access_runtime.S"));
         }
+        if program.heap_vec {
+            g.out.push_str(include_str!("heap_vec_runtime.S"));
+        }
     }
     if let Some(pages) = program.gc_pages {
         writeln!(g.out, ".set .Lgc_count, {}", usize::from(pages) * 64).unwrap();
@@ -911,6 +914,76 @@ impl Generator {
                         Self::frame_mem(temp, words, 0)
                     ));
                 }
+            }
+            E::HeapVecAllocate {
+                capacity,
+                descriptor,
+            } => {
+                assert!((1..=61).contains(capacity));
+                let words = usize::from(*capacity) + 3;
+                let temp = self.scratch(words);
+                // Initialize every occupied word, including spare elements.
+                for i in 0..words {
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, 0",
+                        Self::frame_mem(temp, words, i)
+                    ));
+                }
+                self.emit(&format!(
+                    "mov rax, {:#x}",
+                    0x58454f5645430000u64 | u64::from(*descriptor)
+                ));
+                self.emit(&format!(
+                    "mov QWORD PTR {}, rax",
+                    Self::frame_mem(temp, words, 0)
+                ));
+                self.emit(&format!(
+                    "mov QWORD PTR {}, {capacity}",
+                    Self::frame_mem(temp, words, 2)
+                ));
+                self.emit(&format!("lea rdi, {}", Self::frame_mem(temp, words, 0)));
+                self.emit(&format!("mov esi, {words}"));
+                self.call(".Lheap_allocate");
+            }
+            E::HeapVecOp {
+                slot,
+                descriptor,
+                op,
+                operands,
+            } => {
+                use ir::VecOp as V;
+                // Evaluate all scalar operands left-to-right before loading
+                // target. A nested pop may change length; final helper sees
+                // current layout/length and checks the full index against it.
+                let expected = match op {
+                    V::Len | V::Capacity | V::Pop => 0,
+                    V::At | V::Push => 1,
+                    V::Set => 2,
+                };
+                assert_eq!(operands.len(), expected);
+                for value in operands {
+                    self.expr(value);
+                    self.push("rax");
+                }
+                if operands.len() == 2 {
+                    self.pop("rdx");
+                }
+                if !operands.is_empty() {
+                    self.pop("rsi");
+                }
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("mov ecx, {descriptor}"));
+                self.call(match op {
+                    V::Len => ".Lheap_vec_len",
+                    V::Capacity => ".Lheap_vec_capacity",
+                    V::At => ".Lheap_vec_at",
+                    V::Push => ".Lheap_vec_push",
+                    V::Set => ".Lheap_vec_set",
+                    V::Pop => ".Lheap_vec_pop",
+                });
             }
             E::HeapPeek(slot) => {
                 let words = e.ty.words();

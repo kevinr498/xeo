@@ -14,6 +14,7 @@ pub struct Program {
     pub heap_transfer: bool,
     /// Checked whole-owner copy/read or in-place replacement is used.
     pub heap_access: bool,
+    pub heap_vec: bool,
     pub gc_pages: Option<u8>,
     pub gc_layout: Option<GcLayout>,
     pub listener: Option<Listener>,
@@ -97,6 +98,16 @@ pub enum ExprKind {
     HeapAllocate(Box<Expr>),
     HeapUnbox(Box<Expr>),
     HeapPeek(usize),
+    HeapVecAllocate {
+        capacity: u8,
+        descriptor: u8,
+    },
+    HeapVecOp {
+        slot: usize,
+        descriptor: u8,
+        op: VecOp,
+        operands: Vec<Expr>,
+    },
     HeapReplace {
         slot: usize,
         value: Box<Expr>,
@@ -128,6 +139,20 @@ pub enum ExprKind {
     NominalUnwrap(Box<Expr>),
     Binary(Bin, Box<Expr>, Box<Expr>),
     Unary(Unary, Box<Expr>),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecOp {
+    Len,
+    Capacity,
+    At,
+    Push,
+    Set,
+    Pop,
+}
+impl VecOp {
+    pub fn mutates(self) -> bool {
+        matches!(self, Self::Push | Self::Set | Self::Pop)
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Stmt {
@@ -206,6 +231,8 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             ExprKind::HeapAllocate(v) => expr(v) + usize::from(!v.ty.aggregate()),
             ExprKind::HeapUnbox(v) => expr(v) + e.ty.words(),
             ExprKind::HeapPeek(_) => e.ty.words(),
+            ExprKind::HeapVecAllocate { capacity, .. } => usize::from(*capacity) + 3,
+            ExprKind::HeapVecOp { operands, .. } => operands.iter().map(expr).sum(),
             ExprKind::HeapReplace { value, .. } => expr(value) + usize::from(!value.ty.aggregate()),
             ExprKind::Index { base, index } => base.ty.words() + expr(base) + expr(index),
             ExprKind::ArrayLength(v) => expr(v),
@@ -256,6 +283,14 @@ pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
         ExprKind::Local(slot) | ExprKind::MoveLocal(slot) | ExprKind::HeapPeek(slot) => {
             *slot == root && exclusive
         }
+        ExprKind::HeapVecOp {
+            slot, op, operands, ..
+        } => {
+            (*slot == root && (exclusive || op.mutates()))
+                || operands
+                    .iter()
+                    .any(|v| conflicts_with_loan(v, root, exclusive))
+        }
         ExprKind::HeapReplace { slot, value } => {
             *slot == root || conflicts_with_loan(value, root, exclusive)
         }
@@ -304,7 +339,15 @@ pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) 
             }
             effect |= throwing.contains(id);
         }
-        ExprKind::MoveLocal(_) | ExprKind::HeapPeek(_) => affine = true,
+        ExprKind::MoveLocal(_) | ExprKind::HeapPeek(_) | ExprKind::HeapVecAllocate { .. } => {
+            affine = true
+        }
+        ExprKind::HeapVecOp { operands, .. } => {
+            for v in operands {
+                visit(v);
+            }
+            affine = true;
+        }
         ExprKind::HeapReplace { value, .. } => {
             visit(value);
             affine = true;
