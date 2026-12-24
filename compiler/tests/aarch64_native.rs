@@ -1174,3 +1174,36 @@ fn real_kernel_owned_heap_startup_and_postfilter_memory_denials(){
     assert_eq!(asm.matches(aligned).count(),1);
     assert_eq!(run_asm(&asm.replace(aligned,&format!("  orr x0,x0,#1\n{aligned}"))).status.code(),Some(125));
 }
+
+fn checked_heap_unwind_fixture()->(String,String){
+    let raw=heap_fixture("import std.heap import std.io type E=distinct Int fn fail()->Int throws E{let h=heap.box(4) throw E(8)} fn main(){let outer=heap.box(42) try{let a=heap.box(1) let b=heap.box(2) let v=10+fail()}catch E as e{let a=heap.box(5) let b=heap.box(6) let c=heap.box(7) io.println(unwrap(e))}finally{let a=heap.box(5) let b=heap.box(6) let c=heap.box(7)} io.println(heap.unbox(outer))}",1);
+    let marker="  str xzr, [x9]\n  bl .Lheap_release";
+    let count=raw.matches(marker).count();
+    assert!(count>=6);
+    assert_eq!(count,raw.matches("  bl .Lheap_release").count());
+    let instrumented=raw.replace(marker,"  str xzr, [x9]\n  ldr x10,[x9]\n  cbnz x10,.Ltest_heap_root_not_zero\n  bl .Lheap_release");
+    let instrumented=format!("{instrumented}\n.text\n.Ltest_heap_root_not_zero:\n  brk #0\n");
+    assert_eq!(instrumented.matches("cbnz x10,.Ltest_heap_root_not_zero").count(),count);
+    (raw,instrumented)
+}
+#[test]
+fn exceptional_heap_unwind_probe_preflight(){
+    let (raw,checked)=checked_heap_unwind_fixture();
+    assert_ne!(raw,checked);
+    assert_eq!(raw.matches(".Lheap_release:").count(),1);
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_exceptional_heap_clear_root_before_release_and_preserve_completion(){
+    let (raw,checked)=checked_heap_unwind_fixture();
+    for asm in [&raw,&checked] {
+        let result=run_asm(asm);
+        assert_eq!(result.status.code(),Some(0));
+        assert_eq!(result.stdout,b"8\n42\n");
+    }
+    let marker=".Lheap_release:\n";
+    // Reach the actual recoverable resource-release path with the same
+    // filter and deliberately attempt forbidden post-startup mmap.
+    let probe=raw.replace(marker,&format!("{marker}  mov x8,#222\n  svc #0\n  brk #0\n"));
+    assert_eq!(run_asm(&probe).status.signal(),Some(31));
+}

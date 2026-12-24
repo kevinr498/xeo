@@ -321,14 +321,14 @@ fn exception_value(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize>) -> 
     let mut local = BTreeSet::new();
     exception_effect_expr(p, e, &mut local)?;
     let (affine, _) = ir::expression_flags(e, &BTreeSet::new());
-    require(!affine || local.is_empty(), "arena activity and recoverable throwing call in one expression")?;
+    require(!affine || local.is_empty(), "resource activity and recoverable throwing call in one expression")?;
     effects.extend(local);
     Ok(())
 }
 fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize>) -> Result<()> {
     require(
-        copy_value(&e.ty) || arena_value(&e.ty) || e.ty == Type::Unit,
-        "exception-enabled expressions require copy value or local scalar arena",
+        copy_value(&e.ty) || resource_value(&e.ty) || e.ty == Type::Unit,
+        "exception-enabled expressions require copy value or local approved resource",
     )?;
     match &e.kind {
         E::Call(id, args) => {
@@ -347,6 +347,7 @@ fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize
             }
         }
         E::ArenaAllocate(v) | E::ArenaExtract(v) | E::ArenaDrop(v)
+        | E::HeapAllocate(v) | E::HeapUnbox(v)
         | E::Field(v, _)
         | E::ArrayLength(v)
         | E::Print(v)
@@ -358,7 +359,7 @@ fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize
             exception_effect_expr(p, base, effects)?;
             exception_effect_expr(p, index, effects)?;
         }
-        E::MoveLocal(_) if arena_value(&e.ty) => {}
+        E::MoveLocal(_) if resource_value(&e.ty) => {}
         E::Int(_) | E::Bool(_) | E::String(_) | E::Local(_) => {}
         _ => {
             return Err(unsupported(
@@ -435,15 +436,16 @@ fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
     }
     Ok(effects)
 }
-fn arena_activity(body: &[S], roots: &mut BTreeSet<usize>) {
+fn resource_activity(body: &[S], roots: &mut BTreeSet<usize>) {
     fn expr(e: &Expr, roots: &mut BTreeSet<usize>) {
         match &e.kind {
-            E::MoveLocal(slot) if arena_value(&e.ty) => { roots.insert(*slot); }
+            E::MoveLocal(slot) if resource_value(&e.ty) => { roots.insert(*slot); }
             E::Call(_, args) => { for a in args { expr(a, roots); } }
             E::Construct(fields) | E::EnumConstruct { fields, .. } => {
                 for (_, v) in fields { expr(v, roots); }
             }
             E::ArenaAllocate(v) | E::ArenaExtract(v) | E::ArenaDrop(v)
+            | E::HeapAllocate(v) | E::HeapUnbox(v)
             | E::Field(v, _) | E::ArrayLength(v) | E::Print(v)
             | E::NominalWrap(v) | E::NominalUnwrap(v)
             | E::Convert {value:v,..} | E::Unary(_,v) => expr(v,roots),
@@ -456,21 +458,21 @@ fn arena_activity(body: &[S], roots: &mut BTreeSet<usize>) {
     for s in body {
         match s {
             S::Store(slot,e) => {
-                if arena_value(&e.ty) { roots.insert(*slot); }
+                if resource_value(&e.ty) { roots.insert(*slot); }
                 expr(e,roots);
             }
             S::DropArenaSlots(slots) => roots.extend(slots),
             S::Expr(e) | S::Throw(_,e) | S::Return(Some(e)) => expr(e,roots),
             S::Try(b,catches,finally,_) => {
-                arena_activity(b,roots);
-                for c in catches { arena_activity(&c.body,roots); }
-                if let Some(f)=finally { arena_activity(&f.body,roots); }
+                resource_activity(b,roots);
+                for c in catches { resource_activity(&c.body,roots); }
+                if let Some(f)=finally { resource_activity(&f.body,roots); }
             }
-            S::If(c,a,b) => {expr(c,roots);arena_activity(a,roots);arena_activity(b,roots);}
-            S::While(c,b) => {expr(c,roots);arena_activity(b,roots);}
+            S::If(c,a,b) => {expr(c,roots);resource_activity(a,roots);resource_activity(b,roots);}
+            S::While(c,b) => {expr(c,roots);resource_activity(b,roots);}
             S::Match(e,arms) => {
                 expr(e,roots);
-                for arm in arms {arena_activity(&arm.body,roots);}
+                for arm in arms {resource_activity(&arm.body,roots);}
             }
             _=>{}
         }
@@ -543,7 +545,7 @@ pub fn validate(p: &ir::Program) -> Result<()> {
     let finite=!p.proofs.is_empty();
     let exception = uses_exceptions(p);
     if heap {
-        require(!finite && !exception && !uses_arena(p),"owned heap cannot mix with finite proofs, arena or exceptions")?;
+        require(!finite && !uses_arena(p),"owned heap cannot mix with finite proofs or arena")?;
     }
     if finite {
         require(!exception && !uses_arena(p),"finite verification requires copy-only ordinary console")?;
@@ -1056,9 +1058,9 @@ fn validate_stmts(
                     "unsupported try/finally shape",
                 )?;
                 let mut roots = BTreeSet::new();
-                arena_activity(body, &mut roots);
-                for c in catches { arena_activity(&c.body, &mut roots); }
-                let expected: BTreeSet<_> = f.arena_slots.iter().copied().filter(|s|range.contains(s)).collect();
+                resource_activity(body, &mut roots);
+                for c in catches { resource_activity(&c.body, &mut roots); }
+                let expected: BTreeSet<_> = f.arena_slots.iter().chain(&f.heap_slots).copied().filter(|s|range.contains(s)).collect();
                 require(roots == expected && roots.iter().all(|s| slots[*s].is_none()),
                     "arena activity must match protected region and exclude enclosing owners")?;
                 let mut protected = slots.clone();
@@ -1093,9 +1095,9 @@ fn validate_stmts(
                 }
                 if let Some(finalizer) = finally {
                     let mut final_roots = BTreeSet::new();
-                    arena_activity(&finalizer.body,&mut final_roots);
+                    resource_activity(&finalizer.body,&mut final_roots);
                     require(final_roots.iter().all(|s| *s > finalizer.tag_slot
-                        && f.arena_slots.binary_search(s).is_ok() && slots[*s].is_none()),
+                        && (f.arena_slots.binary_search(s).is_ok() || f.heap_slots.binary_search(s).is_ok()) && slots[*s].is_none()),
                         "finalizer arena activity must be local to finalizer")?;
                     let mut local = slots.clone();
                     require(!has_return(&finalizer.body)
@@ -1638,7 +1640,7 @@ impl Generator {
         if let Some(label) = exception_exit {
             self.mark(&label);
             self.check_error_tag(&f.throws);
-            // Local arena owners have already been released by the
+            // Local resource owners have already been released by the
             // exception target's range. Status/payload survive teardown.
             self.emit("mov sp, x29");
             self.emit("ldp x29, x30, [sp], #16");
@@ -1690,7 +1692,8 @@ impl Generator {
         }
     }
     fn unwind_slots(&mut self, range:&std::ops::Range<usize>) {
-        let slots:Vec<_>=self.frame_arena_slots.iter().rev().copied().filter(|s|range.contains(s)).collect();
+        let mut slots:Vec<_>=self.frame_arena_slots.iter().chain(&self.frame_heap_slots).copied().filter(|s|range.contains(s)).collect();
+        slots.sort_unstable_by(|a,b|b.cmp(a));
         if !slots.is_empty() {
             // Called on statement-level SP after transient expression cells
             // have been abandoned. Both status and payload are preserved.
@@ -2483,7 +2486,6 @@ mod tests {
             "import std.heap fn main(){let h=heap.box(1) let a=allocate(1)}",
             "import std.heap fn main(){let h=heap.box(1) let a=own(1)}",
             "import std.heap fn f(x:&Int){} fn main(){let h=heap.box(1) let x=1 f(&x)}",
-            "import std.heap fn main(){let h=heap.box(1) try{}finally{}}",
             "import std.heap fn f(x:Bool)->Bool ensures result==x{return x} fn main(){let h=heap.box(1)}",
         ]{
             let p=parse(source);assert!(generate(&p).is_err(),"{source}");
@@ -2659,6 +2661,43 @@ mod tests {
         let S::Try(_, _, finalizer, _) = &mut p.functions[p.main].body[0] else {panic!()};
         *finalizer=None;
         rejected(&p);
+    }
+
+    #[test]
+    fn exceptional_heap_rejects_inexact_region_and_affine_temporary_ir() {
+        fn reject(p:&ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let manifest=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n").unwrap();
+        let initial=crate::check_with_manifest("import std.heap type E=distinct Int fn boom()->Int throws E{throw E(7)} fn main(){let outer=heap.box(1) try{let a=heap.box(2) let n=boom()}catch E{let b=heap.box(3)}finally{let c=heap.box(4)} let z=heap.unbox(outer)}",Some(&manifest)).unwrap();
+        assert!(uses_heap(&initial) && !uses_arena(&initial) && uses_finally(&initial));
+        assert!(generate(&initial).is_ok());
+        let main=initial.main;
+        for mutation in 0..9 {
+            let mut p=initial.clone();
+            let f=&mut p.functions[main];
+            let S::Store(outer,owner)=&f.body[0] else {panic!()};
+            let outer=*outer;let owner=owner.clone();
+            let S::Try(body,catches,Some(finalizer),range)=&mut f.body[1] else {panic!()};
+            match mutation {
+                0=>range.start=outer,
+                1=>range.start+=1,
+                2=> {let S::Store(_,value)=&body[0] else {panic!()};body.insert(0,S::Expr(value.clone()));},
+                3=> {let S::Store(_,value)=&mut body[0] else {panic!()};let E::HeapAllocate(v)=&mut value.kind else {panic!()};v.kind=E::Call(0,vec![]);},
+                4=> {assert!(matches!(catches[0].body.pop(),Some(S::DropArenaSlots(_))));},
+                5=> {assert!(matches!(finalizer.body.pop(),Some(S::DropArenaSlots(_))));},
+                6=> {body.insert(0,S::DropArenaSlots(vec![outer]));},
+                7=> {finalizer.body.insert(0,S::Store(outer,owner));},
+                8=> {let S::Store(slot,_)=&body[0] else {panic!()};let slot=*slot;
+                    finalizer.body.insert(0,S::DropArenaSlots(vec![slot]));},
+                _=>unreachable!(),
+            }
+            reject(&p);
+        }
+        let p=crate::check_with_manifest("import std.heap fn main(){try{let x=heap.unbox(heap.box(1))}finally{let y=heap.unbox(heap.box(2))}}",Some(&manifest)).unwrap();
+        assert!(uses_heap(&p));
+        assert!(generate(&p).is_ok());
     }
 
     #[test]

@@ -27,7 +27,7 @@ KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
-STATS.update(dict(heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
+STATS.update(dict(heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -108,12 +108,17 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
     else:
         assert "exception_local_arena_cleanup" not in r
+    if heap and exceptions:
+        assert r["exception_local_heap_cleanup"] is True
+        assert "exact lexical heap cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
+    else:
+        assert "exception_local_heap_cleanup" not in r
     if exceptions:
         assert r["recoverable_exceptions"] is True
         assert r["typed_error_abi"]=="x0 payload and x1 exact nominal tag"
@@ -2196,7 +2201,6 @@ io.println(first.a) io.println(first.b) io.println(second.a) io.println(second.b
         ("import std.heap fn main(){let h=heap.box(1) let a=allocate(1)}",heap_manifest(1),"TARGET-002"),
         ("import std.heap fn main(){let h=heap.box(1) let a=own(1)}",heap_manifest(1),"TARGET-002"),
         ("import std.heap fn f(x:&Int){} fn main(){let h=heap.box(1) let x=1 f(&x)}",heap_manifest(1),"TARGET-002"),
-        ("import std.heap fn main(){let h=heap.box(1) try{}finally{}}",heap_manifest(1),"TARGET-002"),
         ("import std.heap fn f(x:Bool)->Bool ensures result==x{return x} fn main(){let h=heap.box(1)}",heap_manifest(1),"TARGET-002"),
     ]:
         f.reject(src,manifest=mf,reason=reason);STATS["heap_source_rejections"]+=1
@@ -2231,6 +2235,78 @@ io.println(first.a) io.println(first.b) io.println(second.a) io.println(second.b
             STATS["heap_live_mapping_checks"]+=1;STATS["native_programs_executed"]+=1
         finally:
             child.kill();child.communicate()
+
+def heap_exception_corpus(f):
+    E="type Failure=distinct Int"
+    F=E+" fn fail(n:Int)->Int throws Failure{let h=heap.box(n) throw Failure(n)}"
+    def run(body,defs=E,want=b"",code=0,finally_=False,pages=1,repeat=False):
+        src="import std.heap import std.io "+defs+" fn main(){"+body+"}"
+        exe=f.program(src,want,code,manifest=heap_manifest(pages),heap=pages,exceptions=True,finalizers=finally_,repeat=repeat)
+        source=exe.parent.parent.parent/"main.xeo"
+        ok([f.xeo,"check","--target","linux-aarch64",source])
+        oracle=getattr(f,"http_x86_oracle",None)
+        if oracle:
+            old=source.parent/"baseline";ok([oracle,"build",source,"-o",old])
+            r=proc([old]);assert (r.returncode,r.stdout)==(code,want)
+            STATS["heap_exception_x86_oracles"]+=1
+        STATS["heap_exception_fatal" if code else "heap_exception_values"]+=1
+        if code: STATS["trap_programs"]+=1
+    three="let a=heap.box(1) let b=heap.box(2) let c=heap.box(3)"
+    four=three+" let d=heap.box(4)"
+    run("var i=0 while i<1000{try{"+three+" let n=fail(i)}catch Failure as e{let h=heap.box(9) i+=1}} io.println(i) "+four+" io.println(heap.unbox(d))",F,b"1000\n4\n",repeat=True)
+    run("let outer=heap.box(42) try{"+three+" throw Failure(7)}catch Failure as e{"+three+" io.println(unwrap(e))} io.println(heap.unbox(outer))",want=b"7\n42\n")
+    run("try{"+four+" throw Failure(7)}catch Failure{"+four+" io.println(heap.unbox(d))}",want=b"4\n")
+    run("try{try{"+three+" let n=fail(8)}finally{"+four+" io.println(heap.unbox(d))}}catch Failure as e{"+four+" io.println(unwrap(e))}",F,b"4\n8\n",finally_=True)
+    run("io.println(f())",E+" fn f()->Int{try{"+four+" return 19}finally{"+four+" io.println(heap.unbox(d))}}",b"4\n19\n",finally_=True)
+    run("let p=f() io.println(p.a) io.println(p.b)",E+" struct P{a:Int b:Int} fn f()->P{var p=P(a:13,b:14) try{"+four+" return p}finally{"+four+" p=P(a:90,b:91) io.println(p.a)}}",b"90\n13\n14\n",finally_=True)
+    run("try{try{let n=fail(12)}catch Failure as e{"+four+" throw Failure(unwrap(e)+1)}}catch Failure as e{"+four+" io.println(unwrap(e))}",F,b"13\n")
+    run("try{"+three+" sink(1,2,3,4,5,10+fail(6))}catch Failure as e{"+four+" io.println(unwrap(e))}finally{"+four+" io.println(heap.unbox(d))}",F+" fn sink(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int){}",b"6\n4\n",finally_=True)
+    run("try{throw Failure(heap.unbox(heap.box(42)))}catch Failure as e{"+four+" io.println(unwrap(e))}",want=b"42\n")
+    run("try{"+four+" let extra=heap.box(5)}finally{io.println(99)}",code=98,finally_=True)
+    run("try{let h=heap.box(7) let z=0 io.println(1/z)}finally{io.println(99)}",code=70,finally_=True)
+    for body,defs,reason in [
+        ("try{let h=heap.box(fail(1))}catch Failure{}",F,"EXC-006"),
+        ("let h=heap.box(1) try{let v=heap.unbox(h)}finally{}",E,"EXC-006"),
+        ("let h=heap.box(1) try{}finally{let v=heap.unbox(h)}",E,"EXC-006"),
+        ("let h=heap.box(1) try{}finally{let a=allocate(1)}",E,"TARGET-002"),
+        ("let h=heap.box(1) try{}finally{let a=own(1)}",E,"TARGET-002"),
+        ("let h=heap.box(1) try{}finally{throw Failure(1)}",E,"EXC-005"),
+        ("let h=heap.box(1) try{}finally{return;}",E,"EXC-005"),
+    ]:
+        f.reject("import std.heap "+defs+" fn main(){"+body+"}",manifest=heap_manifest(1),reason=reason);STATS["heap_exception_rejects"]+=1
+    # Separate real kernel fixtures stop at stable points before and after
+    # recoverable transfer. Observe exact same logical layout and occupied
+    # widths/generation/payload via parent-only proc memory.
+    for caught in (False,True):
+        body="let outer=heap.box(42) try{"+three+(" throw Failure(7)" if caught else ' io.println("ready") while true{} throw Failure(7)')+"}catch Failure{"+('io.println("ready") while true{}' if caught else "")+"}"
+        d=f.folder();src=d/"map.xeo";mf=d/"xeo.toml"
+        src.write_text("import std.heap import std.io "+E+" fn main(){"+body+"}");mf.write_text(heap_manifest(1))
+        ok([f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/map";inspect(exe,src,True,mf,heap=1,exceptions=True)
+        if f.native:
+            b=exe.read_bytes();phoff=struct.unpack_from("<Q",b,32)[0];n=struct.unpack_from("<H",b,56)[0]
+            bases=[va for kind,flags,off,va,pa,fs,ms,align in (struct.unpack_from("<IIQQQQQQ",b,phoff+56*i) for i in range(n)) if kind==1 and flags&2]
+            assert len(bases)==1
+            child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(child.stdout,selectors.EVENT_READ);assert sel.select(10);assert child.stdout.readline()==b"ready\n"
+                with open(f"/proc/{child.pid}/mem","rb",buffering=0) as mem:
+                    base=struct.unpack("<Q",os.pread(mem.fileno(),8,bases[0]))[0]
+                    blocks=os.pread(mem.fileno(),4096,base);assert len(blocks)==4096
+                    for i,payload in enumerate((42,1,2,3)):
+                        fields=struct.unpack_from("<66Q",blocks,i*1024)
+                        live=(not caught or i==0)
+                        assert fields[:3]==(1,int(live),payload if live else 0),fields[:3]
+                        assert not any(fields[3:])
+                pg=os.sysconf("SC_PAGE_SIZE");assert pg in (4096,16384,65536) and base%pg==0
+                maps=Path(f"/proc/{child.pid}/maps").read_text()
+                covering=[line.split() for line in maps.splitlines() if int(line.split()[0].split("-")[0],16)<=base and int(line.split()[0].split("-")[1],16)>=base+pg]
+                assert len(covering)==1 and covering[0][1]=="rw-p" and len(covering[0])==5
+                status=Path(f"/proc/{child.pid}/status").read_text();assert "NoNewPrivs:\t1" in status and "Seccomp:\t2" in status
+                STATS["heap_exception_live_occupancy"]+=1;STATS["native_programs_executed"]+=1
+            finally:
+                child.kill();child.communicate()
 
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
@@ -2285,6 +2361,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     site_corpus(f)
     finite_corpus(f)
     heap_corpus(f)
+    heap_exception_corpus(f)
     for name in ("postgresql_schema/billing.xeo",):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -2356,7 +2433,7 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2370,7 +2447,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json")+((".assets.json",) if name=="static_site/serve.xeo" else ()):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_heap_exact_artifacts" if name=="owned_heap/main.xeo" else "prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

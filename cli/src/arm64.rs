@@ -442,6 +442,18 @@ pub(crate) fn heap_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:
     provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
       .replace("  \"compiler_version\":",&format!("  \"heap_pages_effective\": {pages},\n  \"compiler_version\":"))
 }
+// The exceptional heap profile has identical syscall and mapping authority;
+// distinguish its actual cleanup checks without changing ordinary heap evidence.
+pub(crate) fn exceptional_heap_security(report:String,finally:bool)->String{
+    report.replace("  \"outbound\":", &format!("  \"recoverable_exceptions\": true,\n  \"typed_error_abi\": \"x0 payload and x1 exact nominal tag\",\n  \"exception_resource_unwinding\": false,\n  \"exception_local_heap_cleanup\": true,\n{}  \"outbound\":",if finally {"  \"finally_pending_completion\": true,\n"}else{""}))
+      .replace("console-owned-heap-v1",if finally {"console-owned-heap-finally-v1"}else{"console-owned-heap-exceptions-v1"})
+      .replace("no post-startup mapping calls, general allocator, other owners, references, arena, GC, exceptions, proof, listener or database","no post-startup mapping calls, general allocator, other owners, references, arena, GC, proof, listener or database; exact local heap cleanup on recoverable transfer, no guaranteed cleanup on fatal trap or divergence")
+}
+pub(crate) fn exceptional_heap_verification(report:String,finally:bool)->String{
+    let checks=if finally {r#", "exact pending finalizer completion kind checks""#}else{""};
+    report.replace("deterministic normal scope cleanup\"]",&format!(r#"deterministic normal scope cleanup", "exact lexical heap cleanup on recoverable transfer", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer"{checks}]"#))
+      .replace("recoverable exceptions","general resource unwinding and guaranteed cleanup on fatal trap or divergence")
+}
 pub(crate) fn finite_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,proof_sha:&str)->String {
     security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
       .replace("console-bootstrap","console-finite-verification-v1")
