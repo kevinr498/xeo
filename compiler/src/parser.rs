@@ -427,13 +427,22 @@ impl Parser {
                     return Err(self.err("EXC-001", "at most 16 catch arms"));
                 }
             }
-            if catches.is_empty() {
-                return Err(self.err("EXC-001", "try requires at least one typed catch"));
+            let finally = if self.eat(&T::Finally) {
+                Some(self.block()?)
+            } else {
+                None
+            };
+            if catches.is_empty() && finally.is_none() {
+                return Err(self.err(
+                    "EXC-001",
+                    "try requires at least one typed catch or finally",
+                ));
             }
-            if self.at(&T::Finally) {
-                return Err(self.err("EXC-001", "finally is not implemented in this milestone"));
+            StmtKind::Try {
+                body,
+                catches,
+                finally,
             }
-            StmtKind::Try { body, catches }
         } else if self.eat(&T::Return) {
             // Bare return must be followed by a closing brace or semicolon.
             let value = if self.at(&T::RBrace) || self.at(&T::Semi) {

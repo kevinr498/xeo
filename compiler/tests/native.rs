@@ -1070,3 +1070,116 @@ fn exceptional_epilogue_rejects_invalid_native_tag() {
     assert!(out.stdout.is_empty());
     assert_eq!(run(src).stdout, b"42\n");
 }
+
+#[test]
+fn native_finalizers_resume_exact_pending_completion_and_nested_order() {
+    let src = r#"import std.io
+        type E=distinct Int
+        type F=distinct String
+        struct P{x:Int name:String}
+        fn fail(n:Int)->Int throws E{io.println(n) throw E(n)}
+        fn failf() -> Int throws F{throw F("F")}
+        fn ret()->Int{
+            var n=42
+            try{
+                try{return n}finally{io.println("inner return") n=99}
+            }finally{
+                try{throw E(77)}catch E as e{io.println(unwrap(e))}
+                finally{io.println("nested finalizer")}
+                io.println("outer return")
+            }
+        }
+        fn fromcatch()->Int{
+            try{throw E(1)}catch E as e{return unwrap(e)+10}
+            finally{io.println("catch return")}
+        }
+        fn aggregate()->P{
+            try{return P(x:12,name:"saved")}
+            finally{let temp=P(x:99,name:"new") io.println(temp.name)}
+        }
+        fn propagate() throws E{
+            try{throw E(55)}
+            finally{
+                try{throw E(88)}catch E as e{io.println(unwrap(e))}
+                finally{io.println("inner cleanup")}
+                io.println("propagate cleanup")
+            }
+        }
+        fn rethrow() throws E{
+            try{throw E(66)}catch E as e{throw e}
+            finally{io.println("rethrow cleanup")}
+        }
+        fn catchreturn()->Int throws F{
+            try{throw E(4)}catch E{return failf()}
+            finally{io.println("catch return error")}
+        }
+        fn returnerror()->Int throws E{
+            try{return 10+fail(9)}
+            finally{io.println("return error cleanup")}
+        }
+        fn nested_error() throws E{
+            try{try{throw E(100)}finally{io.println("inner error")}}
+            finally{io.println("outer error")}
+        }
+        fn main(){
+            try{io.println("normal")}finally{io.println("normal cleanup")}
+            try{throw E(2)}catch E as e{io.println(unwrap(e))}finally{io.println("handled cleanup")}
+            io.println(ret())
+            io.println(fromcatch())
+            let p=aggregate()
+            io.println(p.x) io.println(p.name)
+            try{propagate()}catch E as e{io.println(unwrap(e))}
+            try{rethrow()}catch E as e{io.println(unwrap(e))}
+            try{let x=catchreturn()}catch F as e{io.println(unwrap(e))}
+            try{let x=returnerror()}catch E as e{io.println(unwrap(e))}
+            try{nested_error()}catch E as e{io.println(unwrap(e))}
+            var i=0
+            while i<3{try{if i%2==0{throw E(i)}}catch E{}finally{i+=1}}
+            io.println(i)
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout,b"normal\nnormal cleanup\n2\nhandled cleanup\ninner return\n77\nnested finalizer\nouter return\n42\ncatch return\n11\nnew\n12\nsaved\n88\ninner cleanup\npropagate cleanup\n55\nrethrow cleanup\n66\ncatch return error\nF\n9\nreturn error cleanup\n9\ninner error\nouter error\n100\n3\n");
+}
+#[test]
+fn fatal_traps_bypass_pending_finalizers() {
+    for src in [
+        "import std.io fn main(){try{let n=1/0}finally{io.println(\"wrong\")}}",
+        "import std.io fn f()->Int{try{return 5}finally{let n=1/0}} fn main(){io.println(f())}",
+        "import std.io type E=distinct Int fn main(){try{throw E(1)}catch E{let n=1/0}finally{io.println(\"wrong\")}}",
+    ]{
+        let out=run(src);
+        assert_eq!(out.status.code(),Some(70));
+        assert!(out.stdout.is_empty());
+    }
+}
+#[test]
+fn finally_restores_nested_pending_status_across_caught_error_in_finalizer() {
+    let src = r#"import std.io type E=distinct String
+       fn f()->String throws E{
+           try{throw E("original")}finally{
+              try{throw E("local")}catch E as e{io.println(unwrap(e))}finally{io.println("cleanup")}
+           }
+       }
+       fn main(){try{let s=f()}catch E as e{io.println(unwrap(e))}}"#;
+    let out = run(src);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"local\ncleanup\noriginal\n");
+}
+
+#[test]
+fn invalid_pending_finalizer_kind_traps() {
+    let src = "import std.io fn main(){try{}finally{} io.println(\"done\")}";
+    let (_, asm) = assembly(src).unwrap();
+    let needle = "  cmp QWORD PTR [rbp - 8], 0";
+    assert_eq!(asm.matches(needle).count(), 1);
+    let corrupt = asm.replacen(
+        needle,
+        "  mov QWORD PTR [rbp - 8], 99\n  cmp QWORD PTR [rbp - 8], 0",
+        1,
+    );
+    let out = run_asm(&corrupt);
+    assert_eq!(out.status.signal(), Some(4));
+    assert!(out.stdout.is_empty());
+    assert_eq!(run(src).stdout, b"done\n");
+}

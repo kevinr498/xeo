@@ -1049,7 +1049,6 @@ fn typed_recoverable_effects_are_declared_handled_and_propagated() {
         "type E=distinct Int fn f()->Int{try{throw E(1)}catch E{}} fn main(){}",
         "type E=distinct Int fn f()->Int throws E{if true{throw E(1)}} fn main(){}",
         "type E=distinct Int fn f() throws E{throw E(1) let x=1} fn main(){}",
-        "type E=distinct Int fn main(){try{throw E(1)}catch E{}finally{}}",
         "type E=distinct Int fn f() throws E{} fn main(){try{f()}finally{}}",
         "type E=distinct Int fn f<T>(x:T) throws T{throw x} fn main(){try{f::<Int>(1)}catch E{}}",
         "type E=distinct Int struct P{x:Int} fn f()->P throws E{return P(x:1)} fn main(){}",
@@ -1065,4 +1064,73 @@ fn typed_recoverable_effects_are_declared_handled_and_propagated() {
         "type E=distinct Int fn f<T>(a:T) throws E{} fn main(){let a=own(1) try{f::<Int>(take(a))}catch E{}}",
         "type E=distinct Int fn f()->Unit throws E{throw E(1)} fn main(){let a=f()}",
     ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
+}
+
+#[test]
+fn finalizers_allow_only_non_escaping_completion() {
+    for src in [
+        "fn main(){try{}finally{}}",
+        "type E=distinct Int fn main(){try{throw E(1)}catch E{}finally{}}",
+        "type E=distinct Int fn f()->Int throws E{try{throw E(1)}finally{}} fn main(){try{let x=f()}catch E{}}",
+        "fn f()->Int{try{return 4}finally{let x=1}} fn main(){let a=f()}",
+        "type E=distinct Int fn f()->Int{try{throw E(1)}catch E{return 7}finally{}} fn main(){let a=f()}",
+        "type E=distinct Int fn f() throws E{try{}finally{try{throw E(1)}catch E{}}} fn main(){try{f()}catch E{}}",
+        "type E=distinct Int fn f() throws E{try{throw E(1)}finally{try{throw E(2)}catch E{}}} fn main(){try{f()}catch E{}}",
+        "type E=distinct Int fn f<T>(e:T) throws T{try{throw e}finally{}} fn main(){try{f::<E>(E(1))}catch E{}}",
+        "struct P{x:Int} fn f()->P{try{return P(x:42)}finally{let n=1}} fn main(){let p=f()}",
+        "fn g()->Int{return 1} fn f()->Int{try{return 2}finally{let x=g()}} fn main(){let n=f()}",
+        "fn main(){var n=0 while n<2{try{n+=1}finally{let x=n}}}",
+        "type E=distinct Int fn main(){try{}finally{try{throw E(1)}catch E{}finally{}}}",
+        "type E=distinct Int fn f() throws E{try{throw E(1)}catch E as e{throw e}finally{}} fn main(){try{f()}catch E{}}",
+    ]{check(src).unwrap_or_else(|e|panic!("{src}: {}",e.render("test",src)));}
+    for src in [
+        "fn main(){try{}}",
+        "fn main(){finally{}}",
+        "fn main(){try{}finally{}finally{}}",
+        "type E=distinct Int fn main(){try{}finally{}catch E{}}",
+        "fn main(){try{}finally}",
+        "fn main(){try{}finally{return;}}",
+        "fn f()->Int{try{return 1}finally{return 2}} fn main(){}",
+        "fn main(){try{}finally{if false{return;}}}",
+        "fn main(){try{}finally{while false{return;}}}",
+        "enum V{A} fn main(){try{}finally{match V.A(){A=>{return;}}}}",
+        "type E=distinct Int fn main(){try{}finally{try{throw E(1)}catch E{return;}}}",
+        "fn main(){try{}finally{try{return;}finally{}}}",
+        "fn main(){try{}finally{try{}finally{return;}}}",
+        "type E=distinct Int fn main(){try{}finally{throw E(1)}}",
+        "type E=distinct Int fn f() throws E{try{}finally{throw E(1)}} fn main(){}",
+        "type E=distinct Int fn main(){try{try{}finally{throw E(1)}}catch E{}}",
+        "type E=distinct Int fn f() throws E{} fn main(){try{}finally{f()}}",
+        "type E=distinct Int fn f() throws E{} fn g() throws E{try{}finally{if false{f()}}} fn main(){}",
+        "type E=distinct Int fn main(){try{}finally{try{throw E(1)}catch E as e{throw e}}}",
+        "type E=distinct Int type F=distinct Int fn f() throws E,F{} fn main(){try{}finally{try{f()}catch E{}}}",
+        "type E=distinct Int fn main(){try{throw E(1)}finally{}}",
+        "type E=distinct Int fn f()->Int{try{throw E(1)}catch E{}finally{}} fn main(){}",
+        "fn f()->Int{try{}finally{}} fn main(){}",
+        "fn f()->Int{try{return 1}finally{} let x=2} fn main(){}",
+        "fn main(){try{let x=1}finally{let y=x}}",
+        "type E=distinct Int fn main(){try{throw E(1)}catch E as e{}finally{let y=e}}",
+        "type E=distinct Int fn main(){try{}catch E{}finally{}}",
+        "type E=distinct Int fn main(){try{throw E(1)}catch E{}catch E{}finally{}}",
+        "fn main(){try{}finally{let x=own(1)}}",
+        "fn main(){let x=allocate(1) try{}finally{}}",
+        "fn f(x:&Int){} fn main(){try{}finally{}}",
+    ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
+}
+#[test]
+fn finalizer_pending_state_is_counted_in_frame_budget() {
+    let mut src="struct Full{a:Int b:Int c:Int d:Int e:Int f:Int g:Int h:Int} fn make()->Full{return Full(a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8)} fn main(){".to_owned();
+    for i in 0..255 {
+        src.push_str(&format!("let v{i}=make() "));
+    }
+    for _ in 0..5 {
+        src.push_str("try{}finally{} ");
+    }
+    src.push_str("let n=1}");
+    let ir = check(&src).unwrap();
+    let main = &ir.functions[ir.main];
+    assert_eq!(main.locals + main.scratch, 4096);
+    src.pop();
+    src.push_str(" try{}finally{}}");
+    assert_eq!(check(&src).unwrap_err().code, "TYPE-007");
 }

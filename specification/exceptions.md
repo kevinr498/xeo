@@ -9,3 +9,5 @@ Check function body effects against declared upper bound; call graph propagation
 Bootstrap without recoverable exceptions must reject unsupported `throws/try/catch/finally/throw` syntax, and document exact terminal checked arithmetic failure semantics. Do not present checked aborts as a working typed exceptions feature.
 
 The [0.11 typed-exceptions reference](typed-exceptions.md) defines the working restricted nominal throws/throw/try/catch implementation. Finally, general exception cleanup, resource and asynchronous effects remain target features.
+
+The [0.12 native finally](finally.md) implementation executes a single finalizer body across supported completion and recoverable propagation, preserving pending state. Resource unwinding and async effects remain target features.

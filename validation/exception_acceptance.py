@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as td:
         ('same-try-sibling-rethrow','try{if false{throw B(1)} throw A(1)}catch A{throw B(2)}catch B{}','type A=distinct Int type B=distinct Int'),
         ('catch-binding-scope','try{throw Failure(1)}catch Failure as e{}\nio.println(unwrap(e))',E),
         ('bare-rethrow','try{throw Failure(1)}catch Failure{throw}',E),
-        ('finally-unsupported','try{throw Failure(1)}catch Failure{}finally{io.println("end")}',E),
+        ('finally-escaping-error','try{throw Failure(1)}catch Failure{}finally{throw Failure(2)}',E),
         ('no-typed-catch','try{throw Failure(1)}catch {}',E),
         ('incomplete-return','try{io.println(f())}catch Failure{}',E+' fn f()->Int throws Failure{if true{throw Failure(1)}}'),
         ('generic-primitive-error','try{f::<Int>(1)}catch Failure{}',E+' fn f<T>(x:T) throws T{throw x}'),

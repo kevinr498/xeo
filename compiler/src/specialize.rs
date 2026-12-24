@@ -391,11 +391,18 @@ impl Expander {
                 StmtKind::Throw(value) | StmtKind::Assign { value, .. } | StmtKind::Expr(value) => {
                     self.expression(value, subst, depth)?
                 }
-                StmtKind::Try { body, catches } => {
+                StmtKind::Try {
+                    body,
+                    catches,
+                    finally,
+                } => {
                     self.statements(body, subst, depth)?;
                     for catch in catches {
                         self.ty(&mut catch.error, subst, depth)?;
                         self.statements(&mut catch.body, subst, depth)?;
+                    }
+                    if let Some(finally) = finally {
+                        self.statements(finally, subst, depth)?;
                     }
                 }
                 StmtKind::Return(value) => {

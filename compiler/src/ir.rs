@@ -64,7 +64,7 @@ pub enum ExprKind {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Throw(usize, Expr),
-    Try(Vec<Stmt>, Vec<CatchArm>),
+    Try(Vec<Stmt>, Vec<CatchArm>, Option<Finalizer>),
     Store(usize, Expr),
     StoreRef(usize, Expr),
     DropArenaSlots(Vec<usize>),
@@ -75,6 +75,13 @@ pub enum Stmt {
     Match(Expr, Vec<MatchArm>),
 }
 
+#[derive(Debug, Clone)]
+pub struct Finalizer {
+    pub kind_slot: usize,
+    pub payload_slot: usize,
+    pub tag_slot: usize,
+    pub body: Vec<Stmt>,
+}
 #[derive(Debug, Clone)]
 pub struct CatchArm {
     pub tag: usize,
@@ -141,12 +148,16 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             Stmt::Store(_, e) | Stmt::StoreRef(_, e) | Stmt::Expr(e) => expr(e),
             Stmt::DropArenaSlots(_) => 0,
             Stmt::Throw(_, e) => expr(e),
-            Stmt::Try(body, catches) => {
+            Stmt::Try(body, catches, finally) => {
                 scratch_words(body)
                     + catches
                         .iter()
                         .map(|c| scratch_words(&c.body))
                         .sum::<usize>()
+                    + finally
+                        .as_ref()
+                        .map(|f| scratch_words(&f.body))
+                        .unwrap_or(0)
             }
             Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
             Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),

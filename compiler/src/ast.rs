@@ -112,6 +112,7 @@ pub enum StmtKind {
     Try {
         body: Vec<Stmt>,
         catches: Vec<CatchArm>,
+        finally: Option<Vec<Stmt>>,
     },
     Bind {
         name: String,

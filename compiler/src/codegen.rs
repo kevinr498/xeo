@@ -32,6 +32,7 @@ pub fn generate(program: &ir::Program) -> String {
         exception_target: None,
         exception_exit: None,
         current_throws: false,
+        return_target: None,
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
@@ -133,6 +134,7 @@ struct Generator {
     exception_target: Option<String>,
     exception_exit: Option<String>,
     current_throws: bool,
+    return_target: Option<String>,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -204,6 +206,7 @@ impl Generator {
             None
         };
         self.exception_target = self.exception_exit.clone();
+        self.return_target = None;
         self.hidden_return = if f.result.aggregate() {
             Some(f.locals)
         } else {
@@ -311,6 +314,87 @@ impl Generator {
             self.emit("ud2");
         }
     }
+    fn return_jump(&mut self) {
+        assert_eq!(self.depth, 0);
+        if self.current_throws {
+            self.emit("xor edx, edx");
+        }
+        let target = self
+            .return_target
+            .clone()
+            .unwrap_or_else(|| self.exit.clone());
+        self.emit(&format!("jmp {target}"));
+    }
+    fn try_finally(&mut self, body: &[ir::Stmt], catches: &[ir::CatchArm], f: &ir::Finalizer) {
+        assert_eq!(self.depth, 0);
+        let handler = self.label();
+        let end = self.label();
+        let run = self.label();
+        let on_return = self.label();
+        let on_error = self.label();
+        let resume_return = self.label();
+        let resume_error = self.label();
+        let kind = Self::frame_mem(f.kind_slot, 1, 0);
+        let payload = Self::frame_mem(f.payload_slot, 1, 0);
+        let tag = Self::frame_mem(f.tag_slot, 1, 0);
+        let outer_exception = self.exception_target.replace(handler.clone());
+        let outer_return = self.return_target.replace(on_return.clone());
+        self.stmts(body);
+        self.emit(&format!("mov QWORD PTR {kind}, 0"));
+        self.emit(&format!("jmp {run}"));
+        self.mark(&handler);
+        let labels = catches.iter().map(|_| self.label()).collect::<Vec<_>>();
+        for (c, label) in catches.iter().zip(&labels) {
+            self.emit(&format!("cmp rdx, {}", c.tag));
+            self.emit(&format!("je {label}"));
+        }
+        self.emit(&format!("jmp {on_error}"));
+        self.exception_target = Some(on_error.clone());
+        for (c, label) in catches.iter().zip(&labels) {
+            self.mark(label);
+            if let Some(slot) = c.binding {
+                self.emit(&format!(
+                    "mov QWORD PTR {}, rax",
+                    Self::frame_mem(slot, 1, 0)
+                ));
+            }
+            self.stmts(&c.body);
+            self.emit(&format!("mov QWORD PTR {kind}, 0"));
+            self.emit(&format!("jmp {run}"));
+        }
+        self.mark(&on_return);
+        self.emit(&format!("mov QWORD PTR {payload}, rax"));
+        self.emit(&format!("mov QWORD PTR {kind}, 1"));
+        self.emit(&format!("jmp {run}"));
+        self.mark(&on_error);
+        self.emit(&format!("mov QWORD PTR {payload}, rax"));
+        self.emit(&format!("mov QWORD PTR {tag}, rdx"));
+        self.emit(&format!("mov QWORD PTR {kind}, 2"));
+        self.mark(&run);
+        // A finalizer is statically non-escaping. Its own nested handlers
+        // can run, but an unexpected uncaught status cannot replace pending
+        // control flow or be caught by an outer handler.
+        self.exception_target = None;
+        self.return_target = None;
+        self.stmts(&f.body);
+        self.exception_target = outer_exception;
+        self.return_target = outer_return;
+        self.emit(&format!("cmp QWORD PTR {kind}, 0"));
+        self.emit(&format!("je {end}"));
+        self.emit(&format!("cmp QWORD PTR {kind}, 1"));
+        self.emit(&format!("je {resume_return}"));
+        self.emit(&format!("cmp QWORD PTR {kind}, 2"));
+        self.emit(&format!("je {resume_error}"));
+        self.emit("ud2");
+        self.mark(&resume_return);
+        self.emit(&format!("mov rax, QWORD PTR {payload}"));
+        self.return_jump();
+        self.mark(&resume_error);
+        self.emit(&format!("mov rax, QWORD PTR {payload}"));
+        self.emit(&format!("mov rdx, QWORD PTR {tag}"));
+        self.exception_jump();
+        self.mark(&end);
+    }
     fn stmts(&mut self, stmts: &[ir::Stmt]) {
         for s in stmts {
             match s {
@@ -319,7 +403,10 @@ impl Generator {
                     self.emit(&format!("mov rdx, {tag}"));
                     self.exception_jump();
                 }
-                ir::Stmt::Try(body, catches) => {
+                ir::Stmt::Try(body, catches, Some(finally)) => {
+                    self.try_finally(body, catches, finally)
+                }
+                ir::Stmt::Try(body, catches, None) => {
                     assert_eq!(self.depth, 0);
                     let handler = self.label();
                     let end = self.label();
@@ -411,10 +498,7 @@ impl Generator {
                     } else {
                         self.emit("xor eax, eax")
                     };
-                    if self.current_throws {
-                        self.emit("xor edx, edx");
-                    }
-                    self.emit(&format!("jmp {}", self.exit))
+                    self.return_jump()
                 }
                 ir::Stmt::If(c, y, n) => {
                     let otherwise = self.label();

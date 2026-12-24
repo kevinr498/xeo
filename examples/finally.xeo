@@ -1,0 +1,21 @@
+import std.io
+
+type BillingError = distinct String
+
+fn calculate() -> Int throws BillingError {
+    try {
+        return 42
+    } finally {
+        io.println("Calculation finished")
+    }
+}
+
+fn main() {
+    try {
+        io.println(calculate())
+    } catch BillingError as error {
+        io.println(unwrap(error))
+    } finally {
+        io.println("Done")
+    }
+}

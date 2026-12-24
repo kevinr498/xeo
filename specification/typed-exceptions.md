@@ -47,3 +47,5 @@ Diagnostics: EXC-001 invalid/duplicate/too many declared error types, main throw
 
 ## Validation
 61 Rust tests passed (four new, 12 positive and 44 rejected source cases; native recursion/multiple effects, nested try/rethrow/generic concrete, partial call/binary stack restoration without side effect replay, fully handled ordinary aggregate result, throw payload may raise other error; checked fatal exit70 uncaught; test-only corrupted exceptional epilogue tag causes SIGILL). Independent 409/409 CLI tests (43 new native exception acceptance cases) including both success and failure, exact nominal effect checks, typed catch bindings, recursion, operand/argument partial failure and no replay, excluded affine/arena/ref resource paths, fatal trap. `examples/exceptions.xeo` 8,688-byte native ELF SHA-256 `a118be067df05137269c33cb078c103b0a82053aaaba0d430859a99e0e4cb6fe`, prints Ada, 99 and Finished. No formal proof, general destructor cleanup or production assurance.
+
+The later [0.12 native finally](finally.md) supersedes the earlier restriction on finally; copy-only exception-mode restriction persists and generalized resource unwinding remains unsupported.

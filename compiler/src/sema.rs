@@ -588,6 +588,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             exception_mode,
             error_tags: &error_tags,
             effects: BTreeSet::new(),
+            in_finally: 0,
         };
         for (param, ty) in f.args.iter().zip(&sig.args) {
             checker.declare(&param.name, ty.clone(), false, &param.span)?;
@@ -659,6 +660,7 @@ struct Checker<'a> {
     exception_mode: bool,
     error_tags: &'a BTreeMap<String, usize>,
     effects: BTreeSet<usize>,
+    in_finally: usize,
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
@@ -806,7 +808,11 @@ impl Checker<'_> {
                 self.effects.insert(tag);
                 (I::Throw(tag, v), true)
             }
-            S::Try { body, catches } => {
+            S::Try {
+                body,
+                catches,
+                finally,
+            } => {
                 let outer = std::mem::take(&mut self.effects);
                 let (protected, body_terminal) = self.block(body, true)?;
                 let protected_effects = std::mem::replace(&mut self.effects, outer);
@@ -856,7 +862,38 @@ impl Checker<'_> {
                 }
                 self.effects
                     .extend(protected_effects.difference(&caught).copied());
-                (I::Try(protected, handlers), terminal)
+                let finalizer = if let Some(finally) = finally {
+                    if self.slots + 3 > 4096 {
+                        return Err(Diagnostic::new(
+                            "TYPE-007",
+                            "finally pending-state slots exceed frame limit",
+                            s.span.clone(),
+                        ));
+                    }
+                    let kind_slot = self.slots;
+                    self.slots += 3;
+                    let saved = std::mem::take(&mut self.effects);
+                    self.in_finally += 1;
+                    let (body, final_terminal) = self.block(finally, true)?;
+                    self.in_finally -= 1;
+                    if final_terminal || !self.effects.is_empty() {
+                        return Err(Diagnostic::new(
+                            "EXC-005",
+                            "finally must complete normally; no escaping recoverable errors",
+                            s.span.clone(),
+                        ));
+                    }
+                    self.effects = saved;
+                    Some(ir::Finalizer {
+                        kind_slot,
+                        payload_slot: kind_slot + 1,
+                        tag_slot: kind_slot + 2,
+                        body,
+                    })
+                } else {
+                    None
+                };
+                (I::Try(protected, handlers, finalizer), terminal)
             }
             S::Bind {
                 name,
@@ -959,6 +996,13 @@ impl Checker<'_> {
                 (I::Expr(v), false)
             }
             S::Return(value) => {
+                if self.in_finally > 0 {
+                    return Err(Diagnostic::new(
+                        "EXC-005",
+                        "return is not permitted inside finally",
+                        s.span.clone(),
+                    ));
+                }
                 let v = if let Some(e) = value {
                     let ret = self.ret.clone();
                     let v = self.expr_expected(e, Some(&ret))?;
