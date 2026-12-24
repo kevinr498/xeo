@@ -48,7 +48,8 @@ for source in "${sources[@]}"; do
   rel_dir="${source_dir#examples}"
   target/release/xeo build "$source"
   cmp "$source_dir/build/$stem" "prebuilt-linux-x86_64/examples$rel_dir/$stem"
-  "$source_dir/build/$stem"
+  # Listener examples are exercised using real loopback clients by listener_acceptance.py.
+  if [[ "$source" != examples/loopback/* ]]; then "$source_dir/build/$stem"; fi
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"

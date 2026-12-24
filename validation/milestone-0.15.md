@@ -1,0 +1,10 @@
+# Verified Xeo 0.15.0 exact one-shot loopback TCP listener — December 2026
+
+Experimental Linux x86-64 native compiler, console and restricted literal loopback listener. Actual one authorized port, no HTTP or public interface bind.
+
+- Strict immediate-parent manifest approves a single canonical decimal TCP port 1–65535. Source requires std.net and exactly matching literal port and one immutable 1–1024 byte UTF-8 payload in one unconditional main. Unused grant does not bind. Trusted startup checks fd0–2, closes inherited fd3+, creates and binds fd3 on 127.0.0.1, listens then installs mandatory seccomp. Post-startup exact poll, accept4, sendto and exit with full high/low argument checks. One nonblocking send; five-second poll, wait failure75, send failure74, startup125; no arbitrary source code, receive, client, connect or raw sockets.
+- Locked Rust **80/80 tests passed**, including 38 actual SIGSYS syscall/argument probes, native loopback address and real TCP payload, inherited fd isolation, separate occupied-port and missing-standard-descriptor failures, unused grant, timeout, invalid seccomp installation, fingerprint and report tamper.
+- Independent **552/552** CLI checks, including **29/29** new listener checks: real UTF-8 bytes, effective policy, occupied and unused grant, canonical format reproducibility, tamper, timeout, missing descriptors, source and manifest rejections. Fresh ports per independent run avoid TCP TIME_WAIT confusing the results.
+- Example `examples/loopback/serve.xeo` with manifest port18080 native static ELF **9,648 bytes**, SHA-256 `2add2152e8976c7679fda94a893ccb146324b1033ac2ffb8a0364eee73fec2ca`; canonical policy SHA-256 `9a08f5681e8196e672687b63cc6adb2950e7ff39cf81fe6dccec7eb2da43277c`; actual local TCP received Hello from Xeo loopback, exit0. Legacy hello 8640 bytes unchanged.
+
+[Exact listener semantics](../specification/loopback-listener.md). One-shot sequence enforced by fixed native routine; BPF checks arguments not history, pollfd contents trusted, no arbitrary socket API, HTTP parser, TLS, production security audit or formal proof.

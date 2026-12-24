@@ -8,8 +8,14 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Program {
     pub stdout: bool,
+    pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,
+}
+#[derive(Debug, Clone)]
+pub struct Listener {
+    pub port: u16,
+    pub payload: String,
 }
 #[derive(Debug, Clone)]
 pub struct Function {

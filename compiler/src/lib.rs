@@ -3,6 +3,8 @@ pub mod codegen;
 pub mod diag;
 pub mod ir;
 mod lexer;
+mod listener;
+mod listener_codegen;
 pub mod manifest;
 mod parser;
 mod sema;
@@ -38,6 +40,9 @@ pub fn check_with_manifest(
         ));
     }
     let ast = parser::parse(tokens)?;
+    if ast.network {
+        return listener::check(&ast, manifest);
+    }
     if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {
         return Err(Diagnostic::new(
             "SEC-005",

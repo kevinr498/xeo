@@ -7,3 +7,5 @@
 /validation/results/
 
 /examples/build/
+
+/examples/**/build/

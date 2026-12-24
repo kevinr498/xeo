@@ -369,3 +369,123 @@ fn manifest_and_source_discovery_fail_closed() {
         .status
         .success());
 }
+
+#[test]
+fn actual_loopback_listener_manifest_and_inherited_descriptor_isolation() {
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        thread,
+        time::{Duration, Instant},
+    };
+    let d = Dir::new();
+    let reserve = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reserve.local_addr().unwrap().port();
+    let source = d.0.join("server.xeo");
+    let manifest = d.0.join("xeo.toml");
+    fs::write(
+        &manifest,
+        format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"),
+    )
+    .unwrap();
+    fs::write(&source, "fn main(){}").unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let binary = d.0.join("build/server");
+    let report = d.0.join("build/server.security.json");
+    let unused = fs::read_to_string(&report).unwrap();
+    assert!(unused.contains("\"inbound_tcp_ports\": []"));
+    assert!(Command::new(&binary).output().unwrap().status.success()); // occupied port, no bind
+    fs::write(
+        &source,
+        format!("import std.net fn main(){{net.serve({port},\"literal payload\")}}"),
+    )
+    .unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let r = fs::read_to_string(&report).unwrap();
+    assert!(r.contains(&format!("\"inbound_tcp_ports\": [{port}]")));
+    assert!(r.contains("\"inbound_bind_address\": \"127.0.0.1\""));
+    let canonical =
+        xeo_compiler::manifest::Manifest::parse(&fs::read_to_string(&manifest).unwrap())
+            .unwrap()
+            .canonical_policy_with_listener(false, Some(port));
+    let evidence = d.0.join("canonical-listener");
+    fs::write(&evidence, &canonical).unwrap();
+    let digest = hash(&evidence);
+    assert_eq!(field(&r, "effective_manifest_sha256"), digest);
+    let marker = format!("XEO_CAPABILITY_POLICY_V1\0{canonical}\0{digest}\0");
+    assert!(fs::read(&binary)
+        .unwrap()
+        .windows(marker.len())
+        .any(|w| w == marker.as_bytes()));
+
+    assert!(r.contains("\"stdout_authorized\": false"));
+    assert_eq!(
+        Command::new(&binary).output().unwrap().status.code(),
+        Some(125)
+    ); // actual bind conflict
+    drop(reserve);
+    for fd in 0..3 {
+        let shell = format!("exec {fd}<&-; exec \"$1\"");
+        assert_eq!(
+            Command::new("sh")
+                .args(["-c", &shell, "test"])
+                .arg(&binary)
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(125)
+        );
+    }
+    // Reports and manifest changed after compilation do not change embedded
+    // native authority: executable still binds exactly original port.
+    fs::write(&manifest, "[security]\ndefault=\"deny\"").unwrap();
+    fs::write(
+        &report,
+        "{\"inbound_tcp_ports\":[1],\"stdout_authorized\":true}",
+    )
+    .unwrap();
+    let mut child = Command::new("sh")
+        .args(["-c", "exec 3</dev/null 4</dev/null; exec \"$1\"", "test"])
+        .arg(&binary)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let hex = format!("0100007F:{port:04X}");
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("listener failed before connection: {status:?}");
+        }
+        let entries = fs::read_to_string("/proc/net/tcp").unwrap();
+        if entries.lines().any(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            fields.get(1) == Some(&hex.as_str()) && fields.get(3) == Some(&"0A")
+        }) {
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("loopback listener never became ready");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(received, b"literal payload");
+    assert!(child.wait().unwrap().success());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}

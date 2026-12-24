@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix="xeo-acceptance-") as d:
         b, exe = build(root / name, source)
         note(name, b["code"] not in (0, None) and not exe.exists(), build=b, artifact_exists=exe.exists())
     b, exe = build(root / "strict-manifest", "fn main() {}")
-    (root / "strict-manifest" / "xeo.toml").write_text("[security]\ndefault = \"deny\"\n[network.inbound]\ntcp = [8080]\n")
+    (root / "strict-manifest" / "xeo.toml").write_text("[security]\ndefault = \"deny\"\n[network.outbound]\ntcp = [8080]\n")
     denied = run([cli, "build", root / "strict-manifest" / "test.xeo"])
     note("unsupported-manifest-fails-closed", denied["code"] not in (0,None), build=denied)
     b, exe = build(root / "overflow", 'import std.io\nfn main() { let n = 9223372036854775807\n io.println(n + 1) }')

@@ -14,6 +14,9 @@ use std::fmt::Write;
 const ARGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
 
 pub fn generate(program: &ir::Program) -> String {
+    if let Some(listener) = &program.listener {
+        return crate::listener_codegen::generate(listener);
+    }
     let mut g = Generator {
         out: String::new(),
         strings: vec![],

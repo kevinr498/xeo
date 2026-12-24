@@ -159,25 +159,30 @@ impl Parser {
     }
     fn program(&mut self) -> Result<Program> {
         let mut stdout = false;
+        let mut network = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
             let (b, end) = self.name()?;
-            if a != "std" || b != "io" {
-                return Err(Diagnostic::new(
-                    "SEC-001",
-                    format!("module '{a}.{b}' has no supported capability implementation"),
-                    span.start..end.end,
-                ));
-            }
-            if stdout {
+            let grant = match (a.as_str(), b.as_str()) {
+                ("std", "io") => &mut stdout,
+                ("std", "net") => &mut network,
+                _ => {
+                    return Err(Diagnostic::new(
+                        "SEC-001",
+                        format!("module '{a}.{b}' has no supported capability implementation"),
+                        span.start..end.end,
+                    ))
+                }
+            };
+            if *grant {
                 return Err(Diagnostic::new(
                     "NAME-001",
-                    "duplicate import std.io",
+                    format!("duplicate import {a}.{b}"),
                     span.start..end.end,
                 ));
             }
-            stdout = true;
+            *grant = true;
             self.eat(&T::Semi);
         }
         let mut functions = Vec::new();
@@ -279,6 +284,7 @@ impl Parser {
         }
         Ok(Program {
             stdout,
+            network,
             distinct,
             structs,
             enums,

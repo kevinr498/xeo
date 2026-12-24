@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as td:
  ('numeric-stdout',BASE+'[console]\nstdout=1'),
  ('string-stdout',BASE+'[console]\nstdout="true"'),
  ('unknown-key',BASE+'anything=true'),
- ('network-unsupported',ALLOW+'[network.inbound]\ntcp=[8080]'),
+ ('network-unsupported',ALLOW+'[network.outbound]\ntcp=[8080]'),
  ('filesystem-unsupported',ALLOW+'[filesystem]\nread=["."]'),
  ('package-unsupported',ALLOW+'[package]\nname="test"'),
  ('global-key','stdout=true\n'+BASE),

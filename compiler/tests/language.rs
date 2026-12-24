@@ -17,7 +17,7 @@ fn positive_type_programs() {
 #[test]
 fn negative_type_programs() {
     for (code, s) in [
-        ("SEC-001", "import std.net fn main(){}"),
+        ("SEC-006", "import std.net fn main(){}"),
         ("SEC-002", "fn main(){io.println(\"secret\")}"),
         ("SEC-003", "fn main(){system.exec(\"program\")}"),
         ("TYPE-001", "fn main(){let x: Any = 1}"),
@@ -1231,7 +1231,6 @@ fn strict_manifest_parser_and_source_import_are_deny_by_default() {
         "[security]\ndefault=\"deny\"\n[console]\nstdout=true false",
         "[security]\ndefault=\"deny\"\n[console]\nstdout = [true]",
         "[security]\ndefault=\"deny\"\n[console]\nstdout = {allow=true}",
-        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[9000]",
         "[security]\ndefault=\"deny\"\n[network.outbound]\nsite=[443]",
         "[security]\ndefault=\"deny\"\n[filesystem]\nread=[]",
         "[security]\ndefault=\"deny\"\n[environment]\nallow=[]",
@@ -1252,4 +1251,100 @@ fn strict_manifest_parser_and_source_import_are_deny_by_default() {
         );
     }
     assert!(Manifest::parse(&"#".repeat(16 * 1024 + 1)).is_err());
+}
+
+#[test]
+fn loopback_listener_requires_exact_manifest_and_unconditional_literal_entry() {
+    use xeo_compiler::{check_with_manifest, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]").unwrap();
+    assert_eq!(m.tcp_port_approved(), Some(8080));
+    let ir = check_with_manifest(
+        "import std.net fn main(){net.serve(8080,\"hello\")}",
+        Some(&m),
+    )
+    .unwrap();
+    assert_eq!(ir.listener.unwrap().port, 8080);
+    assert!(check_with_manifest("fn main(){}", Some(&m))
+        .unwrap()
+        .listener
+        .is_none());
+    let payload = "a".repeat(1024);
+    assert!(check_with_manifest(
+        &format!("import std.net fn main(){{net.serve(8080,\"{payload}\")}}"),
+        Some(&m)
+    )
+    .is_ok());
+    for src in [
+        "import std.net fn main(){}",
+        "fn main(){net.serve(8080,\"hi\")}",
+        "import std.net fn main(){net.serve(8081,\"hi\")}",
+        "import std.net fn main(){net.serve(0,\"hi\")}",
+        "import std.net fn main(){net.serve(-8080,\"hi\")}",
+        "import std.net fn main(){net.serve(8080+0,\"hi\")}",
+        "import std.net fn main(){let p=8080 net.serve(p,\"hi\")}",
+        "import std.net fn main(){net.serve(UInt16(8080),\"hi\")}",
+        "import std.net fn main(){net.serve(8080,\"\")}",
+        "import std.net fn main(){net.serve(8080,1)}",
+        "import std.net fn main(){net.serve(8080,\"hi\",\"more\")}",
+        "import std.net fn main(){net.serve(8080)}",
+        "import std.net fn main(){if true{net.serve(8080,\"hi\")}}",
+        "import std.net fn main(){net.serve(8080,\"hi\") net.serve(8080,\"again\")}",
+        "import std.net fn main(){net.serve(8080,\"hi\") return;}",
+        "import std.net fn extra(){} fn main(){net.serve(8080,\"hi\")}",
+        "import std.net struct X{v:Int} fn main(){net.serve(8080,\"hi\")}",
+        "import std.net enum E{V} fn main(){net.serve(8080,\"hi\")}",
+        "import std.net type Id=distinct Int fn main(){net.serve(8080,\"hi\")}",
+        "import std.net fn main(x:Int){net.serve(8080,\"hi\")}",
+        "import std.net fn main()->Int{net.serve(8080,\"hi\")}",
+        "import std.net import std.io fn main(){net.serve(8080,\"hi\")}",
+        "import std.net import std.net fn main(){net.serve(8080,\"hi\")}",
+        "import std.net fn main(){net.connect(8080,\"hi\")}",
+        "import std.net fn main(){net.serve(port:8080,payload:\"hi\")}",
+    ] {
+        assert!(
+            check_with_manifest(src, Some(&m)).is_err(),
+            "unexpected acceptance: {src}"
+        );
+    }
+    let payload = "é".repeat(513);
+    assert!(check_with_manifest(
+        &format!("import std.net fn main(){{net.serve(8080,\"{payload}\")}}"),
+        Some(&m)
+    )
+    .is_err());
+    assert!(check_with_manifest("import std.net fn main(){net.serve(8080,\"hi\")}", None).is_err());
+    let denied = Manifest::parse("[security]\ndefault=\"deny\"").unwrap();
+    assert!(check_with_manifest(
+        "import std.net fn main(){net.serve(8080,\"hi\")}",
+        Some(&denied)
+    )
+    .is_err());
+    for port in [
+        "[]",
+        "[0]",
+        "[65536]",
+        "[-1]",
+        "[+1]",
+        "[08080]",
+        "[8080,8081]",
+        "[8080,]",
+        "8080",
+        "[\"8080\"]",
+        "[0x1F90]",
+        "[1_000]",
+        "[1.0]",
+    ] {
+        let src = format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp={port}");
+        assert!(Manifest::parse(&src).is_err(), "{src}");
+    }
+    for src in [
+        "[security]\ndefault=\"deny\"\n[network.inbound]",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[1]\ntcp=[2]",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[1]\n[network.inbound]",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[1]\nudp=[1]",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[1]\nbind=\"0.0.0.0\"",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[1]\n[network.outbound]\ntcp=[2]",
+    ] {
+        assert!(Manifest::parse(src).is_err(), "{src}");
+    }
 }

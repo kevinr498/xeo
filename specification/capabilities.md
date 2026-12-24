@@ -43,3 +43,5 @@ All builds including dev/testing preserve baseline security. Permit tighter exec
 
 
 The [0.14 console manifest](capability-manifest.md) is the implemented strict immediate-parent stdout-only policy ceiling. Other target sections remain unsupported.
+
+**0.15 implementation update:** The earlier console-only profile remains available. [One-shot IPv4 loopback listener](loopback-listener.md) adds a separate restricted source entry with one exact approved manifest port, checked literal payload, trusted startup descriptor isolation and exact kernel filter. No general networking, HTTP or public service; prior console-only limitations describe historical milestones. TCP port approval alone does not bind or change firewall rules.

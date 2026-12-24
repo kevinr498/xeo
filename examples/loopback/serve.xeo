@@ -1,0 +1,5 @@
+import std.net
+
+fn main() {
+    net.serve(18080, "Hello from Xeo loopback")
+}

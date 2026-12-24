@@ -4,6 +4,7 @@ pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Manifest {
     stdout: bool,
+    tcp_port: Option<u16>,
 }
 impl Manifest {
     pub fn parse(source: &str) -> std::result::Result<Self, String> {
@@ -20,9 +21,11 @@ impl Manifest {
         enum Table {
             Security,
             Console,
+            Inbound,
         }
         let mut table = None;
         let (mut security, mut console, mut default, mut stdout) = (false, false, false, None);
+        let (mut inbound, mut tcp_port) = (false, None);
         for (index, raw) in source.lines().enumerate() {
             let error = |s: &str| format!("manifest line {}: {s}", index + 1);
             let line = raw
@@ -34,10 +37,29 @@ impl Manifest {
                 continue;
             }
             if line.starts_with('[') {
-                table=Some(match line{
-                    "[security]"=>{if security{return Err(error("duplicate [security] table"));} security=true;Table::Security}
-                    "[console]"=>{if console{return Err(error("duplicate [console] table"));} console=true;Table::Console}
-                    _=>return Err(error("unknown or unsupported table; only [security] and [console] are implemented")),
+                table = Some(match line {
+                    "[security]" => {
+                        if security {
+                            return Err(error("duplicate [security] table"));
+                        }
+                        security = true;
+                        Table::Security
+                    }
+                    "[console]" => {
+                        if console {
+                            return Err(error("duplicate [console] table"));
+                        }
+                        console = true;
+                        Table::Console
+                    }
+                    "[network.inbound]" => {
+                        if inbound {
+                            return Err(error("duplicate [network.inbound] table"));
+                        }
+                        inbound = true;
+                        Table::Inbound
+                    }
+                    _ => return Err(error("unknown or unsupported manifest table")),
                 });
                 continue;
             }
@@ -66,26 +88,71 @@ impl Manifest {
                         _ => return Err(error("console.stdout requires true or false")),
                     });
                 }
+                (Some(Table::Inbound), "tcp") => {
+                    if tcp_port.is_some() {
+                        return Err(error("duplicate network.inbound.tcp"));
+                    }
+                    let digits = value
+                        .strip_prefix('[')
+                        .and_then(|v| v.strip_suffix(']'))
+                        .ok_or_else(|| error("tcp requires exactly one approved port in [N]"))?
+                        .trim_matches([' ', '\t']);
+                    if digits.is_empty()
+                        || digits.starts_with('0')
+                        || !digits.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return Err(error(
+                            "tcp requires exactly one canonical decimal port 1..65535",
+                        ));
+                    }
+                    tcp_port = Some(
+                        digits
+                            .parse::<u16>()
+                            .map_err(|_| error("TCP port must be 1..65535"))?,
+                    );
+                }
                 _ => return Err(error("unknown or out-of-scope manifest key")),
             }
         }
         if !security || !default {
             return Err("manifest requires [security] with default = \"deny\"".into());
         }
+        if inbound && tcp_port.is_none() {
+            return Err("[network.inbound] requires tcp=[N]".into());
+        }
         Ok(Self {
             stdout: stdout.unwrap_or(false),
+            tcp_port,
         })
     }
     pub fn stdout_approved(&self) -> bool {
         self.stdout
     }
+    pub fn tcp_port_approved(&self) -> Option<u16> {
+        self.tcp_port
+    }
     /// Stable semantic encoding, not source formatting. Effective permission
     /// must be reduced by the actual statically checked source import.
     pub fn canonical_policy(&self, effective_stdout: bool) -> String {
+        self.canonical_policy_with_listener(effective_stdout, None)
+    }
+    pub fn canonical_policy_with_listener(
+        &self,
+        effective_stdout: bool,
+        effective_tcp: Option<u16>,
+    ) -> String {
         assert!(
             !effective_stdout || self.stdout,
             "effective policy exceeds permission"
         );
-        format!("xeo-capability-v1\nmode=manifest\nsecurity.default=deny\nconsole.stdout.approved={}\nconsole.stdout.effective={}\n",self.stdout,effective_stdout)
+        assert!(
+            effective_tcp.is_none() || effective_tcp == self.tcp_port,
+            "effective listener exceeds permission"
+        );
+        let mut policy=format!("xeo-capability-v1\nmode=manifest\nsecurity.default=deny\nconsole.stdout.approved={}\nconsole.stdout.effective={}\n",self.stdout,effective_stdout);
+        if let Some(port) = self.tcp_port {
+            policy.push_str(&format!("network.inbound.tcp.approved={port}\nnetwork.inbound.tcp.effective={}\nnetwork.inbound.bind=127.0.0.1\n",effective_tcp.map(|p|p.to_string()).unwrap_or("none".into())));
+        }
+        policy
     }
 }

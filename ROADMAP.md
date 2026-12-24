@@ -20,7 +20,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.13: Exceptional arena cleanup | **Complete (experimental)** | Actual native local arena release on recoverable and through-finally paths; pending error/result preserved, restricted ownership/effect interaction |
 | Broader typed exceptions and effects | Planned | General exception-safe ownership, broader effects and async exceptions |
 | 0.14: Strict console capability manifest | **Complete (experimental)** | Immediate-parent deny-by-default manifest, explicit stdout grant and source import, native seccomp, immutable policy fingerprint |
-| Broader capability security | Planned | Explicit networking/filesystem scopes, package capability attenuation; fail-closed OS enforcement |
+| 0.15: Exact one-shot loopback TCP listener | **Complete (experimental)** | Manifest one approved port, literal source entry, trusted loopback provisioning, descriptor isolation, exact kernel filter and real TCP denial tests |
+| Broader capability security | Planned | General inbound/outbound destinations, multiple ports, filesystem scopes, package attenuation; fail-closed OS enforcement |
 | Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |
 | Native web | Planned | Bounded secure HTTP static serving and embedded assets first, then typed APIs, TLS, SSR and browser target |
 | Native PostgreSQL | Planned | Audited secure connection, typed queries, migrations, bounded pooling and actual RLS/tenant tests |

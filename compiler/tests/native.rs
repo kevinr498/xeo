@@ -1369,3 +1369,115 @@ fn manifest_authority_controls_actual_native_seccomp() {
         }
     }
 }
+
+fn free_loopback_port() -> u16 {
+    let s = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    s.local_addr().unwrap().port()
+}
+fn listener_asm(port: u16) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_manifest(
+        &format!("import std.net fn main(){{net.serve({port},\"hello\")}}"),
+        Some(&m),
+    )
+    .unwrap()
+    .1
+}
+fn listener_probe(instructions: &str) -> Output {
+    let asm = listener_asm(free_loopback_port());
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    assert_eq!(asm.matches(marker).count(), 1);
+    run_asm(&asm.replacen(
+        marker,
+        &format!("{marker}\n{instructions}\n  xor edi, edi\n  jmp .Lexit"),
+        1,
+    ))
+}
+#[test]
+fn listener_seccomp_rejects_unapproved_syscalls_and_high_bits() {
+    for nr in [0, 1, 3, 39, 41, 42, 43, 49, 50, 54, 257, 0x4000002c] {
+        let out = listener_probe(&format!(
+            "  mov eax, {nr}\n  xor edi, edi\n  xor esi, esi\n  xor edx, edx\n  syscall"
+        ));
+        assert_eq!(out.status.signal(), Some(31), "nr={nr}: {:?}", out.status);
+    }
+    let poll = "  mov eax, 7\n  lea rdi, [rip + .Lpollfd]\n  mov esi, 1\n  mov edx, 5000";
+    for bad in [
+        "xor edi, edi",
+        "mov rax, 4294967296\n  add rdi, rax\n  mov eax, 7",
+        "mov esi, 2",
+        "mov rsi, 4294967297",
+        "mov edx, 4999",
+        "mov rdx, 4294972296",
+    ] {
+        let out = listener_probe(&format!("{poll}\n  {bad}\n  syscall"));
+        assert_eq!(
+            out.status.signal(),
+            Some(31),
+            "poll {bad}: {:?}",
+            out.status
+        );
+    }
+    let accept =
+        "  mov eax, 288\n  mov edi, 3\n  xor esi, esi\n  xor edx, edx\n  mov r10d, 0x80800";
+    for bad in [
+        "mov edi, 4",
+        "mov rdi, 4294967299",
+        "mov esi, 1",
+        "mov rsi, 4294967296",
+        "mov edx, 1",
+        "mov rdx, 4294967296",
+        "mov r10d, 0",
+        "mov r10, 4295493632",
+    ] {
+        let out = listener_probe(&format!("{accept}\n  {bad}\n  syscall"));
+        assert_eq!(
+            out.status.signal(),
+            Some(31),
+            "accept {bad}: {:?}",
+            out.status
+        );
+    }
+    let send="  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lpayload]\n  mov edx, 5\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d";
+    for bad in [
+        "mov edi, 3",
+        "mov rdi, 4294967300",
+        "xor esi, esi",
+        "mov rax, 4294967296\n  add rsi, rax\n  mov eax, 44",
+        "mov edx, 4",
+        "mov rdx, 4294967301",
+        "xor r10d, r10d",
+        "mov r10, 4294983680",
+        "mov r8d, 1",
+        "mov r8, 4294967296",
+        "mov r9d, 1",
+        "mov r9, 4294967296",
+    ] {
+        let out = listener_probe(&format!("{send}\n  {bad}\n  syscall"));
+        assert_eq!(
+            out.status.signal(),
+            Some(31),
+            "send {bad}: {:?}",
+            out.status
+        );
+    }
+}
+#[test]
+fn listener_startup_conflict_and_timeout_fail_closed() {
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let asm = listener_asm(occupied.local_addr().unwrap().port());
+    assert_eq!(run_asm(&asm).status.code(), Some(125));
+    let asm = listener_asm(free_loopback_port());
+    assert_eq!(run_asm(&asm).status.code(), Some(75));
+    let asm = listener_asm(free_loopback_port());
+    let invalid = asm.replacen(
+        "  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]",
+        "  mov esi, 99\n  lea rdx, [rip + .Lseccomp_program]",
+        1,
+    );
+    assert_ne!(invalid, asm);
+    assert_eq!(run_asm(&invalid).status.code(), Some(125));
+}

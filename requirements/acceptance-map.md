@@ -66,3 +66,5 @@ Source: Xeo project requirements, sections 1–60 (December 2026). This map is a
 |60|DB roadmap|Foundation through production audit; established protocols/crypto, staged evidence.|
 
 The production goals are extensive. Prototype stages provide useful compiler evidence but must explicitly refuse unsupported features. Neither port declarations nor database manifests imply deployed firewall modifications, credentials or production service access.
+
+0.15 evidence contributes narrowly to sections 7, 8, 10 and 23: one exact explicitly approved nonzero IPv4 loopback port, source activation required, trusted startup descriptor isolation and actual kernel syscall/argument restrictions. Other capabilities and HTTP requirements (29–39) remain incomplete. See [loopback listener](../specification/loopback-listener.md).

@@ -650,6 +650,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     }
     Ok(ir::Program {
         stdout: p.stdout,
+        listener: None,
         functions,
         main,
     })

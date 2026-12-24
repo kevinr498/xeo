@@ -170,6 +170,7 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub stdout: bool,
+    pub network: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,

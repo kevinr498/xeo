@@ -79,3 +79,5 @@ Default output: source directory/build/source stem. Release/profile options same
 The bootstrap's exact limitations are release-visible. Future target grammar is intentionally broader; see other specifications for design acceptance gates, not implied functionality.
 
 The earlier blanket manifest refusal is superseded by the [0.14 strict stdout-only manifest](capability-manifest.md); unsupported entries still fail closed.
+
+**0.15 implementation update:** The earlier console-only profile remains available. [One-shot IPv4 loopback listener](loopback-listener.md) adds a separate restricted source entry with one exact approved manifest port, checked literal payload, trusted startup descriptor isolation and exact kernel filter. No general networking, HTTP or public service; prior console-only limitations describe historical milestones. TCP port approval alone does not bind or change firewall rules.

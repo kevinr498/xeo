@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.14.0 is an experimental console compiler**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict console capability manifests, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.15.0 is an experimental native compiler with console and tightly scoped one-shot TCP listener profiles**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -38,6 +38,10 @@ fn main() {
 }
 ```
 
+### Try the loopback example
+
+Build with `xeo build examples/loopback/serve.xeo`. In one local shell run `./examples/loopback/build/serve`; within its five-second poll window connect from another shell using `nc 127.0.0.1 18080` or another local TCP client. Exact payload: Hello from Xeo loopback (no newline), then exit. Linux close_range support is required; startup fails closed if the port cannot be acquired. No HTTP or public binding.
+
 ## Evidence and security
 
 - Lexing, parsing, name resolution, concrete static types and resolved typed IR.
@@ -52,7 +56,7 @@ fn main() {
 - ArenaBox<T> owns a real compiler-private scalar cell in a 128-slot native arena, with automatic scope/return release, explicit extraction/drop and runtime integrity/exhaustion checks. No general OS heap or new syscall permissions.
 - Typed recoverable throws, throw, try and catch compile to tagged native control flow with static handled/propagated effects. Native finally executes once on supported ordinary, return and recoverable error paths, preserving the pending completion. Local affine and arena owners can now coexist with recoverable errors under conservative scope/whole-expression constraints, with actual abandoned arena scope release. Reference parameters and affine signatures remain excluded in exception mode.
 - Explicit std.io authorization for inherited stdout. No arbitrary FFI, general dynamic values or user pointers in this subset.
-- Linux no_new_privs + seccomp-BPF before user main; without std.io, only exit is allowed; with it, stdout fd1 write and exit. This is a very narrow profile, not the requested general port/path/destination/manifest enforcement. Host-selected stdout is trusted. Unsupported imports and unsupported manifest settings are rejected rather than ignored. A supported immediate-parent xeo.toml must explicitly approve stdout in addition to std.io import; canonical effective policy evidence is embedded in the executable.
+- Console profile: no_new_privs and seccomp before ordinary main; only exit or fd1 write plus exit. Listener profile: trusted standard-fd checks, inherited fd3+ closure, fixed IPv4 loopback bind/listen before mandatory seccomp, exact poll/accept4/sendto/exit only. See [loopback listener](specification/loopback-listener.md). Manifest approval and source import are both required for network use; unused grant does not bind. Unsupported imports and settings fail closed. Canonical policy evidence is embedded in the executable. No arbitrary networking, file access or general operating-system security claim.
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
 - Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
 
@@ -75,14 +79,15 @@ python3 validation/exception_acceptance.py --compiler target/release/xeo --repor
 python3 validation/finally_acceptance.py --compiler target/release/xeo --report validation/results/finally.json
 python3 validation/exception_cleanup_acceptance.py --compiler target/release/xeo --report validation/results/exception-cleanup.json
 python3 validation/manifest_acceptance.py --compiler target/release/xeo --report validation/results/manifest.json
+python3 validation/listener_acceptance.py --compiler target/release/xeo --report validation/results/listener.json
 ```
 
-See [the current verified milestone report](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 
 Follow the [public roadmap](ROADMAP.md) for milestone gates and current status.
 
-General aggregate ownership/regions and heap storage, generic constraints and inference, general exception-safe ownership and broader effect inference, capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
+General aggregate ownership/regions and heap storage, generic constraints and inference, general exception-safe ownership and broader effect inference, broader capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
 
 Apache-2.0 source license. A public source repository does not imply a stable production release, published namespace registration, or trademark clearance.
