@@ -548,6 +548,7 @@ impl std::error::Error for PlanError {}
 pub struct PlanReceipt {
     lookups: usize,
     inserts: usize,
+    recycled: bool,
 }
 impl PlanReceipt {
     pub fn lookups(&self) -> usize {
@@ -556,9 +557,80 @@ impl PlanReceipt {
     pub fn affected_rows(&self) -> usize {
         self.inserts
     }
+    /// True only if the already confirmed transaction's connection passed
+    /// the pool reset gate and was returned to the idle queue.
+    pub fn connection_recycled(&self) -> bool {
+        self.recycled
+    }
     pub fn completed(&self) -> usize {
         self.lookups + self.inserts
     }
+}
+/// Bounded local synchronous pool policy. No minimum idle connections or
+/// automatic retry. All durations are monotonic, finite and explicit.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct PoolConfig {
+    max_connections: usize,
+    max_pending: usize,
+    acquire_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+    max_lifetime: std::time::Duration,
+}
+impl PoolConfig {
+    pub fn new(
+        max_connections: usize,
+        max_pending: usize,
+        acquire_timeout: std::time::Duration,
+        idle_timeout: std::time::Duration,
+        max_lifetime: std::time::Duration,
+    ) -> std::result::Result<Self, PoolError> {
+        use std::time::Duration;
+        let minimum = Duration::from_millis(1);
+        let max = Duration::from_secs(24 * 60 * 60);
+        if !(1..=8).contains(&max_connections)
+            || max_pending > 64
+            || acquire_timeout < minimum
+            || acquire_timeout > Duration::from_secs(30)
+            || idle_timeout < minimum
+            || max_lifetime < minimum
+            || idle_timeout > max_lifetime
+            || max_lifetime > max
+        {
+            return Err(PoolError::Configuration);
+        }
+        Ok(Self {
+            max_connections,
+            max_pending,
+            acquire_timeout,
+            idle_timeout,
+            max_lifetime,
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolError {
+    Configuration,
+    Closed,
+    QueueFull,
+    Timeout,
+    Transaction(PlanError),
+}
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL tenant pool failed: {:?}", self)
+    }
+}
+impl std::error::Error for PoolError {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolStats {
+    pub total: usize,
+    pub idle: usize,
+    pub leased: usize,
+    pub connecting: usize,
+    pub closing: usize,
+    pub pending: usize,
+    pub closed: bool,
 }
 /// No Debug/Display or plaintext getter. Host must supply an approved secret.
 pub struct Password(Vec<u8>);
@@ -763,7 +835,8 @@ mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
     begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_write, read, write_pair,
-    OwnedTransactionPlan, ReadInsertTransaction, TenantTransactionPlan, WriteTransaction,
+    OwnedTransactionPlan, ReadInsertTransaction, TenantPool, TenantTransactionPlan,
+    WriteTransaction,
 };
 
 #[cfg(test)]
@@ -772,6 +845,36 @@ mod tests {
     use xeo_compiler::db::parse_schema;
     fn schema() -> xeo_compiler::db::Schema {
         parse_schema("import std.db type Id=distinct UUID @table(\"t\") model T{@primary id:Id v:UInt8 n:UInt64 text:String flag:Bool}").unwrap()
+    }
+    #[test]
+    fn pool_configuration_is_bounded_and_finite() {
+        use std::time::Duration as D;
+        let valid = |m, p, a, i, l| {
+            PoolConfig::new(
+                m,
+                p,
+                D::from_millis(a),
+                D::from_millis(i),
+                D::from_millis(l),
+            )
+        };
+        assert!(valid(1, 0, 1, 1, 1).is_ok());
+        assert!(valid(8, 64, 30000, 86400000, 86400000).is_ok());
+        for (m, p, a, i, l) in [
+            (0, 1, 1, 1, 1),
+            (9, 1, 1, 1, 1),
+            (1, 65, 1, 1, 1),
+            (1, 1, 0, 1, 1),
+            (1, 1, 30001, 1, 1),
+            (1, 1, 1, 0, 1),
+            (1, 1, 1, 2, 1),
+            (1, 1, 1, 1, 86400001),
+        ] {
+            assert!(matches!(
+                valid(m, p, a, i, l),
+                Err(PoolError::Configuration)
+            ))
+        }
     }
     #[test]
     fn exact_typed_values_and_secret_validation() {

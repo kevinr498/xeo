@@ -26,6 +26,8 @@ type Notice = Option<unsafe extern "C" fn(*mut c_void, *const c_char)>;
 #[link(name = "libpq.so.5", kind = "dylib", modifiers = "+verbatim")]
 extern "C" {
     fn PQlibVersion() -> c_int;
+    fn PQisthreadsafe() -> c_int;
+    fn PQbackendPID(c: *const PgConn) -> c_int;
     fn PQconnectStartParams(
         keys: *const *const c_char,
         vals: *const *const c_char,
@@ -82,6 +84,13 @@ const MAX_ROWS: usize = 256;
 const MAX_CELL: usize = 65536;
 const MAX_BYTES: usize = 1024 * 1024;
 struct Connection(NonNull<PgConn>);
+// SAFETY: every constructor verifies libpq >=17 and PQisthreadsafe()=1.
+// The private PGconn is uniquely owned, non-Clone and never accessed by two
+// threads concurrently. Moving exclusive ownership between threads is
+// supported by libpq; no Sync implementation and no exposed C pointer.
+// As before, host PG* environment/configuration must remain stable.
+unsafe impl Send for Connection {}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         unsafe { PQfinish(self.0.as_ptr()) }
@@ -115,9 +124,27 @@ impl Connection {
         password: &Password,
         app_name: &str,
     ) -> Result<Self> {
+        Self::connect_mode_until(
+            approved,
+            password,
+            app_name,
+            Instant::now() + Duration::from_secs(3),
+        )
+    }
+    fn connect_mode_until(
+        approved: &ApprovedLoopback,
+        password: &Password,
+        app_name: &str,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+        if Instant::now() >= deadline {
+            return Err(Error::Connect);
+        }
         // Fixed settings, no ambient PG* variables or service file selection.
         // Host process configuration must remain stable throughout this call.
         if unsafe { PQlibVersion() } < 170000
+            || unsafe { PQisthreadsafe() } != 1
             || std::env::vars_os().any(|(k, _)| k.as_bytes().starts_with(b"PG"))
         {
             return Err(Error::Configuration);
@@ -155,7 +182,6 @@ impl Connection {
         unsafe {
             PQsetNoticeProcessor(c.ptr(), Some(ignore_notice), ptr::null_mut());
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if Instant::now() >= deadline {
                 return Err(Error::Connect);
@@ -183,7 +209,12 @@ impl Connection {
                 return Err(Error::Connect);
             }
         }
-        let p = c.ptr();
+        c.secure_idle_identity(approved)?;
+        Ok(c)
+    }
+    fn secure_idle_identity(&self, approved: &ApprovedLoopback) -> Result<()> {
+        let p = self.ptr();
+        let port = approved.port.to_string();
         let ssl = unsafe { PQsslAttribute(p, b"protocol\0".as_ptr().cast()) };
         if unsafe { PQstatus(p) } != 0
             || unsafe { PQsslInUse(p) } != 1
@@ -201,13 +232,12 @@ impl Connection {
                 unsafe { PQparameterStatus(p, b"server_encoding\0".as_ptr().cast()) },
                 b"UTF8",
             )
-            || c.status() != PQTRANS_IDLE
+            || self.status() != PQTRANS_IDLE
         {
             return Err(Error::Connect);
         }
-        // Blocking command API expects blocking mode; connection startup does not
-        // change libpq's default synchronous mode.
-        Ok(c)
+
+        Ok(())
     }
     fn command(&self, sql: &'static [u8], tag: &'static [u8]) -> Result<()> {
         let r = Reply(
@@ -243,6 +273,9 @@ impl Connection {
         self.check_setting(b"SHOW transaction_read_only\0", expected)
     }
     fn check_setting(&self, sql: &[u8], expected: &[u8]) -> Result<()> {
+        self.check_setting_at(sql, expected, PQTRANS_INTRANS)
+    }
+    fn check_setting_at(&self, sql: &[u8], expected: &[u8], status: c_int) -> Result<()> {
         // Fixed private query inside the transaction, not arbitrary application SQL.
         let r = Reply(
             NonNull::new(unsafe { PQexec(self.ptr(), sql.as_ptr().cast()) }).ok_or(Error::Begin)?,
@@ -254,13 +287,16 @@ impl Connection {
             || unsafe { PQgetisnull(p, 0, 0) } != 0
             || unsafe { PQgetlength(p, 0, 0) } != expected.len() as c_int
             || !equal(unsafe { PQgetvalue(p, 0, 0) }, expected)
-            || self.status() != PQTRANS_INTRANS
+            || self.status() != status
         {
             return Err(Error::Begin);
         }
         Ok(())
     }
     fn restricted_role(&self, approved: &ApprovedLoopback) -> Result<()> {
+        self.restricted_role_at(approved, PQTRANS_INTRANS)
+    }
+    fn restricted_role_at(&self, approved: &ApprovedLoopback, status: c_int) -> Result<()> {
         let r=Reply(NonNull::new(unsafe{PQexec(self.ptr(),b"SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolreplication, current_user::text, session_user::text, current_database() FROM pg_catalog.pg_roles WHERE rolname = current_user\0".as_ptr().cast())}).ok_or(Error::Begin)?);
         let p = r.0.as_ptr();
         if unsafe { PQresultStatus(p) } != PGRES_TUPLES_OK
@@ -288,7 +324,7 @@ impl Connection {
                 return Err(Error::Begin);
             }
         }
-        if self.status() != PQTRANS_INTRANS {
+        if self.status() != status {
             return Err(Error::Begin);
         }
         Ok(())
@@ -915,6 +951,10 @@ fn begin_serializable(
 ) -> MixedResult<Connection> {
     let c = Connection::connect_mode(endpoint, password, application_name)
         .map_err(MixedError::Connect)?;
+    begin_serializable_on(&c, endpoint)?;
+    Ok(c)
+}
+fn begin_serializable_on(c: &Connection, endpoint: &ApprovedLoopback) -> MixedResult<()> {
     let mut begun = false;
     let result = (|| {
         c.command(b"BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE\0", b"BEGIN")?;
@@ -932,7 +972,7 @@ fn begin_serializable(
         });
     }
 
-    Ok(c)
+    Ok(())
 }
 pub fn begin_read_insert(
     approved: &ApprovedReadInsert,
@@ -1107,9 +1147,30 @@ impl ReadInsertTransaction {
     }
 }
 type PlanResult<T> = std::result::Result<T, PlanError>;
+enum PlanConnection {
+    Direct(Connection),
+    Pooled(tenant_pool::PoolLease),
+}
+impl std::ops::Deref for PlanConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Direct(c) => c,
+            Self::Pooled(c) => c.connection(),
+        }
+    }
+}
+impl PlanConnection {
+    fn finish_committed(self) -> bool {
+        match self {
+            Self::Direct(_) => false,
+            Self::Pooled(lease) => lease.recycle(),
+        }
+    }
+}
 enum PlanState {
     Active {
-        connection: Connection,
+        connection: PlanConnection,
         completed: usize,
     },
     Failed {
@@ -1155,7 +1216,7 @@ pub fn begin_transaction_plan(
         steps: approved.steps.clone(),
         tenant: None,
         state: PlanState::Active {
-            connection: c,
+            connection: PlanConnection::Direct(c),
             completed: 0,
         },
     })
@@ -1330,9 +1391,11 @@ impl OwnedTransactionPlan {
                     .iter()
                     .filter(|s| s.kind() == StepKind::Lookup)
                     .count();
+                let recycled = connection.finish_committed();
                 Ok(PlanReceipt {
                     lookups,
                     inserts: completed - lookups,
+                    recycled,
                 })
             }
         }
@@ -1409,6 +1472,17 @@ impl TenantTransactionPlan {
     pub fn rollback_status(&self) -> Option<RollbackCertainty> {
         self.0.rollback_status()
     }
+    /// Trusted host diagnostic PID of the currently owned backend, if active.
+    /// Not exposed to native Xeo or usable as an operation capability.
+    pub fn backend_pid(&self) -> Option<i32> {
+        match &self.0.state {
+            PlanState::Active { connection, .. } => {
+                let pid = unsafe { PQbackendPID(connection.ptr()) };
+                (pid > 0).then_some(pid)
+            }
+            PlanState::Failed { .. } => None,
+        }
+    }
     pub fn lookup_next(&mut self, p: &[TypedValue]) -> PlanResult<TypedValue> {
         self.0.lookup_next(p)
     }
@@ -1432,6 +1506,12 @@ pub fn begin_tenant_plan(
             MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
             _ => unreachable!(),
         })?;
+    finish_tenant_begin(PlanConnection::Direct(c), approved)
+}
+fn finish_tenant_begin(
+    c: PlanConnection,
+    approved: &ApprovedTenantPlan,
+) -> PlanResult<TenantTransactionPlan> {
     if let Err(reason) = tenant_catalog::verify(&c, approved) {
         return Err(PlanError::TenantCatalog {
             reason,
@@ -1447,6 +1527,9 @@ pub fn begin_tenant_plan(
         },
     }))
 }
+#[path = "tenant_pool.rs"]
+mod tenant_pool;
+pub use tenant_pool::TenantPool;
 #[path = "tenant_catalog.rs"]
 mod tenant_catalog;
 #[cfg(test)]
