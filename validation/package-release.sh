@@ -26,7 +26,7 @@ for source in "${sources[@]}"; do
   # This example has no standalone executable or schema-only artifact. The
   # mandatory postgresql_native_acceptance.py harness executes the exact source
   # through the optional broker, in both original and pristine rebuild.
-  if [[ "$source" == examples/postgresql_native/* || "$source" == examples/postgresql_native_handler/* ]]; then continue; fi
+  if [[ "$source" == examples/postgresql_native/* || "$source" == examples/postgresql_native_handler/* || "$source" == examples/postgresql_native_transaction/* ]]; then continue; fi
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
@@ -56,7 +56,7 @@ for source in "${sources[@]}"; do
   # This example has no standalone executable or schema-only artifact. The
   # mandatory postgresql_native_acceptance.py harness executes the exact source
   # through the optional broker, in both original and pristine rebuild.
-  if [[ "$source" == examples/postgresql_native/* || "$source" == examples/postgresql_native_handler/* ]]; then continue; fi
+  if [[ "$source" == examples/postgresql_native/* || "$source" == examples/postgresql_native_handler/* || "$source" == examples/postgresql_native_transaction/* ]]; then continue; fi
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"

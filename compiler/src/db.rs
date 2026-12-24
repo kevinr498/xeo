@@ -340,7 +340,7 @@ pub fn parse_schema(source: &str) -> Result<Schema> {
         ));
     }
     let mut parser = Parser { tokens, i: 4 };
-    parser.parse(false).map(|(schema, _)| schema)
+    parser.parse(false, false).map(|(schema, _, _)| schema)
 }
 struct Parser {
     tokens: Vec<Token>,
@@ -386,13 +386,18 @@ impl Parser {
             Ok(span)
         }
     }
-    fn parse(&mut self, application: bool) -> Result<(Schema, Option<RawInvocation>)> {
+    fn parse(
+        &mut self,
+        application: bool,
+        write: bool,
+    ) -> Result<(Schema, Option<RawInvocation>, Option<RawWriteInvocation>)> {
         self.eat(&T::Semi);
         let mut models = Vec::new();
         let mut nominals = Vec::new();
         let mut queries = Vec::new();
         let mut inserts = Vec::new();
         let mut invocation = None;
+        let mut write_invocation = None;
         let mut handler = None;
         while self.current().kind != T::Eof {
             if self.eat(&T::Type) {
@@ -454,6 +459,13 @@ impl Parser {
                 }
                 self.eat(&T::Semi);
             } else if matches!(&self.current().kind, T::Ident(n) if n == "query") {
+                if write {
+                    return Err(err(
+                        "DB-012",
+                        "write transaction profile forbids read query declarations",
+                        self.current().span.clone(),
+                    ));
+                }
                 queries.push(self.query()?);
                 if queries.len() + inserts.len() > MAX_QUERIES {
                     return Err(err(
@@ -465,7 +477,11 @@ impl Parser {
                 self.eat(&T::Semi);
             } else if matches!(&self.current().kind,T::Ident(n) if n=="insert") {
                 if application {
-                    return Err(err("DB-011","INSERT declarations are offline/host-only; native application write execution unsupported",self.current().span.clone()));
+                    return Err(err(
+                        "DB-011",
+                        "INSERT declarations require the separate native write transaction profile",
+                        self.current().span.clone(),
+                    ));
                 }
                 inserts.push(self.insert()?);
                 if queries.len() + inserts.len() > MAX_QUERIES {
@@ -476,6 +492,10 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
+            } else if write && self.eat(&T::Fn) {
+                write_invocation = Some(self.write_invocation()?);
+                self.expect(&T::Eof, "end of source after sole transaction entry")?;
+                break;
             } else if application && self.current().kind == T::Fn {
                 if matches!(self.tokens.get(self.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
                 {
@@ -511,7 +531,75 @@ impl Parser {
                 return Err(err("DB-002","schema-only source supports distinct scalar types, @table models, and static query and INSERT declarations; no executable code or other imports",self.current().span.clone()));
             }
         }
-        Ok((resolve(nominals, models, queries, inserts)?, invocation))
+        Ok((
+            resolve(nominals, models, queries, inserts)?,
+            invocation,
+            write_invocation,
+        ))
+    }
+    fn write_invocation(&mut self) -> Result<RawWriteInvocation> {
+        let span = self.keyword("main")?;
+        self.expect(&T::LParen, "'('")?;
+        self.expect(&T::RParen, "')'")?;
+        self.expect(&T::LBrace, "'{'")?;
+        self.keyword("transaction")?;
+        self.keyword("db")?;
+        self.expect(&T::LBrace, "'{'")?;
+        let first = self.write_call()?;
+        self.eat(&T::Semi);
+        let second = self.write_call()?;
+        self.eat(&T::Semi);
+        self.expect(&T::RBrace, "'}' after exactly two INSERT calls")?;
+        self.expect(&T::RBrace, "'}' after transaction")?;
+        Ok(RawWriteInvocation {
+            first,
+            second,
+            span,
+        })
+    }
+    fn write_call(&mut self) -> Result<RawWriteCall> {
+        self.keyword("db")?;
+        self.expect(&T::Dot, "'.'")?;
+        self.keyword("insert")?;
+        self.expect(&T::LParen, "'('")?;
+        let (name, span) = self.ident()?;
+        let mut values = Vec::new();
+        while self.eat(&T::Comma) {
+            let (ty, at) = self.ident()?;
+            self.expect(&T::LParen, "'('")?;
+            let negative = self.eat(&T::Minus);
+            let token = self.current().clone();
+            let value = match token.kind {
+                T::Number(n) => {
+                    let n = n
+                        .parse::<i128>()
+                        .map_err(|_| err("DB-012", "invalid typed integer literal", at.clone()))?;
+                    RawWriteValue::Integer(if negative { -n } else { n })
+                }
+                T::True if !negative => RawWriteValue::Bool(true),
+                T::False if !negative => RawWriteValue::Bool(false),
+                T::Str(v) if !negative => RawWriteValue::Text(v),
+                _ => {
+                    return Err(err(
+                        "DB-012",
+                        "only explicitly typed scalar literals are supported in transaction",
+                        token.span,
+                    ))
+                }
+            };
+            self.i += 1;
+            self.expect(&T::RParen, "')'")?;
+            values.push((ty, value));
+            if values.len() > MAX_PARAMS {
+                return Err(err(
+                    "DB-012",
+                    "transaction INSERT exceeds 16 parameters",
+                    span,
+                ));
+            }
+        }
+        self.expect(&T::RParen, "')'")?;
+        Ok(RawWriteCall { name, values, span })
     }
     fn literal(&mut self) -> Result<(String, i128)> {
         let (ty, span) = self.ident()?;
@@ -1342,7 +1430,7 @@ pub fn parse_application(source: &str) -> Result<Application> {
             0..0,
         ));
     }
-    let (schema, invocation) = Parser { tokens, i: 4 }.parse(true)?;
+    let (schema, invocation, _) = Parser { tokens, i: 4 }.parse(true, false)?;
     let raw = invocation.ok_or_else(|| {
         err(
             "DB-008",
@@ -1583,5 +1671,200 @@ fn check_handler(
     }
     Ok(CheckedHandler {
         function: f.clone(),
+    })
+}
+
+enum RawWriteValue {
+    Integer(i128),
+    Bool(bool),
+    Text(String),
+}
+struct RawWriteCall {
+    name: String,
+    values: Vec<(String, RawWriteValue)>,
+    span: Span,
+}
+struct RawWriteInvocation {
+    first: RawWriteCall,
+    second: RawWriteCall,
+    span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteValue {
+    Integer(i128),
+    Bool(bool),
+    Text(String),
+    Uuid([u8; 16]),
+}
+/// Sealed, typed transaction source. Exactly two resolved immutable plans and
+/// their checked literal values, no dynamic SQL or transaction escape.
+pub struct WriteApplication {
+    schema: Schema,
+    names: [String; 2],
+    values: [Vec<WriteValue>; 2],
+}
+impl WriteApplication {
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    pub fn plans(&self) -> [&Insert; 2] {
+        [&self.names[0], &self.names[1]].map(|name| {
+            self.schema
+                .inserts
+                .iter()
+                .find(|p| p.name() == name)
+                .expect("checked plan")
+        })
+    }
+    pub fn values(&self) -> [&[WriteValue]; 2] {
+        [&self.values[0], &self.values[1]]
+    }
+    /// Binary length-framed identity of the ordered logical types and values.
+    pub fn canonical_arguments(&self) -> Vec<u8> {
+        fn field(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        let mut out = b"xeo-write-arguments-v1\0".to_vec();
+        for (plan, values) in self.plans().into_iter().zip(self.values()) {
+            field(&mut out, plan.name().as_bytes());
+            out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+            for (p, v) in plan.parameters().iter().zip(values) {
+                field(&mut out, p.ty.name().as_bytes());
+                field(&mut out, p.ty.scalar.logical_name().as_bytes());
+                match v {
+                    WriteValue::Integer(n) => {
+                        out.push(0);
+                        field(&mut out, &n.to_le_bytes());
+                    }
+                    WriteValue::Bool(b) => {
+                        out.push(1);
+                        field(&mut out, &[u8::from(*b)]);
+                    }
+                    WriteValue::Text(t) => {
+                        out.push(2);
+                        field(&mut out, t.as_bytes());
+                    }
+                    WriteValue::Uuid(id) => {
+                        out.push(3);
+                        field(&mut out, id);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+/// Select the closed write grammar by its exact terminal main prefix, never
+/// by retrying another grammar or inspecting executable SQL strings.
+pub fn is_write_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(7).any(|w|matches!(w,[Token{kind:T::Fn,..},Token{kind:T::Ident(a),..},Token{kind:T::LParen,..},Token{kind:T::RParen,..},Token{kind:T::LBrace,..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="main"&&b=="transaction"&&c=="db")))
+}
+fn canonical_uuid(s: &str) -> Option<[u8; 16]> {
+    let b = s.as_bytes();
+    if b.len() != 36 || [8, 13, 18, 23].iter().any(|&p| b[p] != b'-') {
+        return None;
+    }
+    let hex = |x: u8| match x {
+        b'0'..=b'9' => Some(x - b'0'),
+        b'a'..=b'f' => Some(x - b'a' + 10),
+        _ => None,
+    };
+    let mut id = [0; 16];
+    let mut p = 0;
+    for (i, byte) in id.iter_mut().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            p += 1;
+        }
+        *byte = hex(b[p])? * 16 + hex(b[p + 1])?;
+        p += 2;
+    }
+    Some(id)
+}
+pub fn parse_write_application(source: &str) -> Result<WriteApplication> {
+    let tokens = lex_bounded(source)?;
+    if !schema_tokens(&tokens) {
+        return Err(err(
+            "DB-012",
+            "write transaction application must begin with import std.db",
+            0..0,
+        ));
+    }
+    let (schema, _, raw) = Parser { tokens, i: 4 }.parse(false, true)?;
+    let raw = raw.ok_or_else(|| {
+        err(
+            "DB-012",
+            "write application requires exactly one terminal transaction db entry",
+            0..0,
+        )
+    })?;
+    if raw.first.name == raw.second.name {
+        return Err(err(
+            "DB-012",
+            "write transaction requires two distinct INSERT plans",
+            raw.span,
+        ));
+    }
+    let mut total = 0usize;
+    let mut checked = [Vec::new(), Vec::new()];
+    let names = [raw.first.name.clone(), raw.second.name.clone()];
+    for (call, values) in [raw.first, raw.second].into_iter().zip(&mut checked) {
+        let fail = |msg: &str| err("DB-012", msg, call.span.clone());
+        let plan = schema
+            .inserts
+            .iter()
+            .find(|p| p.name() == call.name)
+            .ok_or_else(|| fail("unknown INSERT plan in transaction"))?;
+        if call.values.len() != plan.parameters.len() {
+            return Err(fail(
+                "INSERT literal parameter count differs from checked declaration",
+            ));
+        }
+        for ((name, v), param) in call.values.into_iter().zip(&plan.parameters) {
+            let matches = if let Some(n) = &param.ty.nominal {
+                *n == name
+            } else {
+                Scalar::from_name(&name).as_ref() == Some(&param.ty.scalar)
+            };
+            if !matches {
+                return Err(fail(
+                    "INSERT literal constructor requires exact logical parameter type",
+                ));
+            }
+            let (v, size) = match (&param.ty.scalar, v) {
+                (Scalar::Integer(i), RawWriteValue::Integer(n)) if i.contains(n) => {
+                    (WriteValue::Integer(n), 16)
+                }
+                (Scalar::Bool, RawWriteValue::Bool(b)) => (WriteValue::Bool(b), 1),
+                (Scalar::String, RawWriteValue::Text(t))
+                    if t.len() <= 4096 && !t.as_bytes().contains(&0) =>
+                {
+                    let n = t.len();
+                    (WriteValue::Text(t), n)
+                }
+                (Scalar::Uuid, RawWriteValue::Text(t)) => (
+                    WriteValue::Uuid(canonical_uuid(&t).ok_or_else(|| {
+                        fail("UUID literal requires canonical lowercase hyphenated hexadecimal")
+                    })?),
+                    16,
+                ),
+                _ => {
+                    return Err(fail(
+                        "invalid scalar literal, width, String byte limit or embedded NUL",
+                    ))
+                }
+            };
+            total += size;
+            if total > 16 * 1024 {
+                return Err(fail("transaction typed literal payload exceeds 16 KiB"));
+            }
+            values.push(v);
+        }
+    }
+    Ok(WriteApplication {
+        schema,
+        names,
+        values: checked,
     })
 }

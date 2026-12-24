@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Native source write transaction, strict manifest, actual PostgreSQL TLS."""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import signal
+import subprocess
+import tempfile
+import time
+
+ap=argparse.ArgumentParser()
+ap.add_argument("--compiler",type=pathlib.Path,required=True)
+ap.add_argument("--report",type=pathlib.Path,required=True)
+a=ap.parse_args()
+root=pathlib.Path(__file__).resolve().parents[1]
+cli=a.compiler.resolve()
+results=[]
+def record(label,ok):
+    results.append(dict(test=label,passed=bool(ok)))
+    print("PASS" if ok else "FAIL",label,flush=True)
+    if not ok:raise RuntimeError(label)
+def run(args,env=None,timeout=120):
+    return subprocess.run([str(x) for x in args],cwd=root,env=env,capture_output=True,timeout=timeout)
+if os.environ.get("XEO_TEST_PG_TLS_DISPOSABLE")!="1":
+    raise SystemExit("explicit isolated local TLS fixture required")
+psql=pathlib.Path(os.environ["XEO_TEST_PSQL"]).resolve(strict=True)
+ca=pathlib.Path(os.environ["XEO_TEST_PG_TLS_CA"]).resolve(strict=True)
+wrong_ca=pathlib.Path(os.environ["XEO_TEST_PG_TLS_WRONG_CA"]).resolve(strict=True)
+secret=pathlib.Path(os.environ["XEO_TEST_PG_TLS_WRITER_PASSWORD_FILE"]).resolve(strict=True)
+reader_secret=pathlib.Path(os.environ["XEO_TEST_PG_TLS_PASSWORD_FILE"]).resolve(strict=True)
+passfile=pathlib.Path(os.environ["XEO_TEST_PG_TLS_ADMIN_PGPASS"]).resolve(strict=True)
+clean={k:v for k,v in os.environ.items() if not k.startswith("PG")}
+admin=dict(clean,PGPASSFILE=str(passfile),PGSSLMODE="verify-full",PGSSLROOTCERT=str(ca),
+           PGCHANNELBINDING="require",PGREQUIREAUTH="scram-sha-256")
+def pg(db,sql=None,file=None):
+    args=[psql,"-X","-w","-h","localhost","-p","55433","-U","xeo_test_admin","-d",db,"-v","ON_ERROR_STOP=1","-At"]
+    args+=["-f",file] if file is not None else ["-c",sql]
+    return run(args,env=admin,timeout=20)
+probe=pg("postgres","SELECT current_user,host(inet_server_addr()),current_setting('server_version_num'),ssl,version FROM pg_stat_ssl WHERE pid=pg_backend_pid()")
+record("native-write-isolated-TLS17",probe.returncode==0 and re.fullmatch(rb"xeo_test_admin\|127\.0\.0\.1\|17[0-9]{4}\|t\|TLSv1\.[23]\n",probe.stdout) is not None)
+role=pg("postgres","SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname='xeo_test_writer'")
+record("writer-role-restricted",role.returncode==0 and role.stdout.strip()==b"t")
+db="xeo_native_write_"+secrets.token_hex(6)
+assert re.fullmatch(r"xeo_native_write_[0-9a-f]{12}",db)
+record("disposable-native-write-db-created",pg("postgres","CREATE DATABASE "+db).returncode==0)
+try:
+    with tempfile.TemporaryDirectory(prefix="xeo-native-write-") as tmp:
+        stage=pathlib.Path(tmp)
+        schema=stage/"billing.xeo"
+        schema.write_bytes((root/"examples/postgresql_atomic_writes/billing.xeo").read_bytes())
+        record("compile-offline-schema",run([cli,"db","generate",schema],env=clean).returncode==0)
+        record("apply-exact-generated-DDL",pg(db,file=stage/"build/billing.schema.sql").returncode==0)
+        record("restrict-writer-grants",pg(db,"ALTER TABLE public.invoices ADD CHECK (installments<=100); REVOKE CREATE ON SCHEMA public FROM PUBLIC; GRANT USAGE ON SCHEMA public TO xeo_test_writer,xeo_test_reader; GRANT INSERT ON public.customers,public.invoices TO xeo_test_writer; GRANT SELECT ON public.customers,public.invoices TO xeo_test_reader").returncode==0)
+        target=stage/"cargo"
+        record("optional-broker-build",run(["cargo","build","--offline","--locked","-p","xeo-cli","--features","libpq","--target-dir",target],env=clean).returncode==0)
+        exe=target/"debug/xeo"
+        default_link=run(["readelf","-d",cli],env=clean)
+        record("standard-cli-no-libpq-link",default_link.returncode==0 and b"libpq" not in default_link.stdout)
+        app=stage/"app";app.mkdir()
+        src=app/"atomic.xeo";manifest=app/"xeo.toml"
+        base=(root/"examples/postgresql_native_transaction/atomic.xeo").read_text()
+        defs=(root/"examples/postgresql_atomic_writes/billing.xeo").read_text()
+        def uid(n):
+            h=f"{n:02x}"*16
+            return "-".join((h[:8],h[8:12],h[12:16],h[16:20],h[20:]))
+        def source(c,i,fk,email="valid",installments=42):
+            # Fixed typed literals; this is test generation, not an executable SQL string.
+            return defs+f'''\nfn main(){{transaction db {{
+              db.insert(add_customer,CustomerId("{uid(c)}"),String({json.dumps(email)}));
+              db.insert(add_invoice,InvoiceId("{uid(i)}"),CustomerId("{uid(fk)}"),UInt64(18446744073709551615),UInt8({installments}));
+            }}}}\n'''
+        def policy(cert=ca,role="xeo_test_writer",first="add_customer",second="add_invoice"):
+            return f'''[security]
+default="deny"
+[database.writer]
+port=55433
+database="{db}"
+role="{role}"
+ca_sha256="{hashlib.sha256(cert.read_bytes()).hexdigest()}"
+first="{first}"
+second="{second}"
+'''
+        def prepare(text,pol=None,cert=ca,pw=secret,bin=exe):
+            src.write_text(text);manifest.write_text(policy() if pol is None else pol)
+            return [bin,"db","run",src,"--ca",cert,"--secret-file",pw]
+        def execute(text,pol=None,cert=ca,pw=secret,bin=exe):
+            return run(prepare(text,pol,cert,pw,bin),env=clean,timeout=60)
+        def expect(label,text,status,pol=None,cert=ca,pw=secret,bin=exe):
+            result=execute(text,pol,cert,pw,bin)
+            record(label,result.returncode==status)
+            return result
+        def reject(label,text,pol=None,cert=ca,pw=secret,bin=exe):
+            result=execute(text,pol,cert,pw,bin)
+            record(label,result.returncode!=0)
+            return result
+        def intact(label,n):
+            z=pg(db,"SELECT (SELECT count(*) FROM public.customers),(SELECT count(*) FROM public.invoices),(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer')")
+            record(label,z.returncode==0 and z.stdout.strip()==f"{n}|{n}|0".encode())
+        success=expect("actual-native-source-atomic-commit",base,0)
+        record("native-confirmed-commit-receipt",re.fullmatch(rb"Native DB transaction confirmed committed \(plan SHA-256 [a-f0-9]{64}; affected rows \[1, 1\]\)\.\n",success.stdout) is not None)
+        intact("atomic-source-both-rows-committed",1)
+        values=pg(db,"SELECT id::text,email,COALESCE(note,'NULL') FROM public.customers")
+        record("literal-SQL-shaped-data-not-executed",values.returncode==0 and values.stdout.strip()==b"01010101-0101-0101-0101-010101010101|x'; DROP TABLE customers; --|NULL")
+        values=pg(db,"SELECT id::text,customer_id::text,amount_cents::text,installments FROM public.invoices")
+        record("actual-committed-nominal-UUID-and-UInt64-max",values.returncode==0 and values.stdout.strip()==b"02020202-0202-0202-0202-020202020202|01010101-0101-0101-0101-010101010101|18446744073709551615|42")
+        expect("native-first-duplicate-confirmed-rollback",source(1,3,1,"first-duplicate"),85)
+        expect("native-second-FK-confirmed-rollback",source(4,5,99,"fk"),86)
+        expect("native-second-unique-confirmed-rollback",source(6,2,6,"duplicate"),86)
+        expect("native-second-check-confirmed-rollback",source(7,8,7,"check",200),86)
+        intact("failed-native-pairs-leave-no-partial-rows",1)
+        record("revoke-second-table",pg(db,"REVOKE INSERT ON public.invoices FROM xeo_test_writer").returncode==0)
+        try:
+            expect("native-second-permission-confirmed-rollback",source(9,10,9,"permission"),86)
+            intact("permission-failure-rolled-back-first",1)
+        finally:
+            record("restore-second-table",pg(db,"GRANT INSERT ON public.invoices TO xeo_test_writer").returncode==0)
+        reject("native-writer-wrong-CA-hash",source(11,12,11),cert=wrong_ca)
+        expect("native-writer-verified-CA-failure-no-dispatch",source(11,12,11),83,pol=policy(wrong_ca),cert=wrong_ca)
+        expect("reader-credentials-cannot-insert-through-writer-broker",source(11,12,11),85,pol=policy(role="xeo_test_reader"),pw=reader_secret)
+        reject("native-writer-order-not-authorized",source(11,12,11),pol=policy(first="add_invoice",second="add_customer"))
+        reject("native-writer-read-manifest-not-authority",source(11,12,11),pol=policy().replace("[database.writer]","[database.primary]"))
+        reject("native-writer-mixed-network-authority",source(11,12,11),pol=policy()+"[network.inbound]\ntcp=[8080]\n")
+        reject("native-writer-outside-transaction",source(11,12,11).replace("transaction db {","").replace("}}","}"))
+        reject("native-writer-wrong-nominal",source(11,12,11).replace("CustomerId(","InvoiceId(",1))
+        reject("native-writer-noncanonical-UUID",source(11,12,11).replace(uid(11),"ABABABAB-ABAB-ABAB-ABAB-ABABABABABAB",1))
+        reject("native-writer-wrong-width",source(11,12,11).replace("UInt8(42)","UInt16(42)"))
+        reject("native-writer-overflow",source(11,12,11).replace("UInt8(42)","UInt8(256)"))
+        reject("native-writer-SQL-as-operation",source(11,12,11).replace("db.insert(add_customer",'db.insert("INSERT INTO customers"'))
+        reject("native-writer-offline-mode-disabled",source(11,12,11),bin=cli)
+        # Strict existing commands cannot execute an application transaction.
+        src.write_text(source(11,12,11));manifest.write_text(policy())
+        for command in (["check"],["build"],["run"],["verify"],["db","generate"]):
+            v=run([exe,*command,src],env=clean,timeout=20)
+            record("ordinary-mode-denies-native-write-"+"-".join(command),v.returncode!=0)
+        intact("all-source-and-capability-denials-no-partial-rows",1)
+        # Actual disconnect during COMMIT: same delegated runtime outcome must
+        # survive native acknowledgement failure. Only the exact disposable
+        # writer session and its own native child may be terminated.
+        record("deferred-COMMIT-pause-installed",pg(db,"CREATE FUNCTION public.test_commit_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(3); RETURN NULL; END; $$; CREATE CONSTRAINT TRIGGER test_commit_pause AFTER INSERT ON public.invoices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_commit_pause()").returncode==0)
+        def during_commit(text,kill_db=False,kill_child=False):
+            proc=subprocess.Popen([str(x) for x in prepare(text)],cwd=root,env=clean,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                deadline=time.monotonic()+15
+                pid=""
+                while time.monotonic()<deadline and proc.poll() is None:
+                    v=pg(db,"SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND usename='xeo_test_writer' AND application_name='xeo-experimental-write-pair' AND query='COMMIT' AND wait_event='PgSleep'")
+                    pid=v.stdout.decode().strip()
+                    if v.returncode==0 and re.fullmatch(r"[0-9]+",pid):break
+                    time.sleep(.05)
+                record("writer-in-COMMIT-"+str(kill_db)+"-"+str(kill_child),re.fullmatch(r"[0-9]+",pid) is not None)
+                if kill_child:
+                    # Some Linux kernels do not expose task/*/children. Use the
+                    # process table and check exact parent plus executable path.
+                    table=run(["ps","-eo","pid=,ppid="],env=clean,timeout=3)
+                    children=[line.split()[0] for line in table.stdout.decode().splitlines()
+                              if len(line.split())==2 and line.split()[1]==str(proc.pid)]
+                    exact=[]
+                    for child in children:
+                        try:
+                            path=pathlib.Path(os.readlink(f"/proc/{int(child)}/exe"))
+                            if path.name=="child" and path.parent.name.startswith(".xeo-db-stage-") and path.parent.parent==app:
+                                exact.append(int(child))
+                        except (OSError,ValueError):pass
+                    record("exact-own-native-child-identified-"+str(kill_db),len(exact)==1)
+                    os.kill(exact[0],signal.SIGKILL)
+                if kill_db:
+                    t=pg(db,f"SELECT pg_terminate_backend({int(pid)}) FROM pg_stat_activity WHERE pid={int(pid)} AND datname=current_database() AND usename='xeo_test_writer' AND query='COMMIT' AND wait_event='PgSleep'")
+                    record("controlled-write-commit-killed-"+str(kill_child),t.returncode==0 and t.stdout.strip()==b"t")
+                out,err=proc.communicate(timeout=20)
+                return proc.returncode,out,err
+            finally:
+                if proc.poll() is None:proc.kill();proc.communicate()
+        try:
+            status,out,err=during_commit(source(13,14,13,"unknown"),kill_db=True)
+            record("native-actual-COMMIT-disconnect-unknown",status==88)
+            intact("unknown-precommit-disconnect-no-partial-rows",1)
+            status,out,err=during_commit(source(15,16,15,"committed-receipt-lost"),kill_child=True)
+            record("confirmed-commit-native-receipt-loss-not-rollback",status==89 and b"confirmed committed" in err and b"do not retry" in err)
+            intact("commit-actually-retained-despite-native-receipt-loss",2)
+            status,out,err=during_commit(source(17,18,17,"unknown-receipt-lost"),kill_db=True,kill_child=True)
+            record("unknown-commit-native-receipt-loss-not-rollback",status==89 and b"unknown" in err.lower() and b"do not retry" in err)
+            intact("controlled-unknown-receipt-loss-no-partial-rows",2)
+        finally:
+            record("deferred-COMMIT-pause-removed",pg(db,"DROP TRIGGER test_commit_pause ON public.invoices; DROP FUNCTION public.test_commit_pause()").returncode==0)
+        record("test-disconnect-trigger-installed",pg(db,"CREATE FUNCTION public.test_disconnect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()); RETURN NEW; END; $$; CREATE TRIGGER test_disconnect BEFORE INSERT ON public.invoices FOR EACH ROW EXECUTE FUNCTION public.test_disconnect()").returncode==0)
+        try:
+            expect("native-unconfirmed-rollback-distinct",source(19,20,19,"disconnect"),87)
+            intact("server-aborted-disconnected-write",2)
+        finally:
+            record("test-disconnect-trigger-removed",pg(db,"DROP TRIGGER test_disconnect ON public.invoices; DROP FUNCTION public.test_disconnect()").returncode==0)
+        record("no-persistent-stage-or-credential-copy",sorted(p.name for p in app.iterdir())==["atomic.xeo","xeo.toml"])
+finally:
+    record("native-write-disposable-db-dropped",pg("postgres","DROP DATABASE "+db).returncode==0)
+summary=dict(total=len(results),passed=sum(x["passed"] for x in results),results=results)
+a.report.parent.mkdir(parents=True,exist_ok=True)
+a.report.write_text(json.dumps(summary,indent=2))
+print(summary["passed"],"/",summary["total"])

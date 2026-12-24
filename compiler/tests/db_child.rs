@@ -345,3 +345,179 @@ fn actual_native_optional_handler_result_branches_arithmetic_and_nominal() {
     );
     assert_eq!(run_handler(&ctor, 0, 0), 0);
 }
+
+const WRITE: &str = include_str!("../../examples/postgresql_native_transaction/atomic.xeo");
+#[test]
+fn source_transaction_exact_two_typed_insert_calls() {
+    let app = db::parse_write_application(WRITE).unwrap();
+    assert!(db::is_write_application(WRITE).unwrap());
+    assert_eq!(app.plans()[0].name(), "add_customer");
+    assert_eq!(app.plans()[1].name(), "add_invoice");
+    assert_eq!(app.values()[0][0], db::WriteValue::Uuid([1; 16]));
+    assert_eq!(
+        app.values()[0][1],
+        db::WriteValue::Text("x'; DROP TABLE customers; --".into())
+    );
+    assert_eq!(
+        app.values()[1][2],
+        db::WriteValue::Integer(u64::MAX as i128)
+    );
+    assert!(db::parse_application(WRITE).is_err());
+    assert!(db::parse_schema(WRITE).is_err());
+    for (old,new) in [
+        ("transaction db {","transaction other {"),
+        ("transaction db {","db {"),
+        ("db.insert(add_customer","db.insert(add_invoice"),
+        ("db.insert(add_invoice","db.insert(add_customer"),
+        ("db.insert(add_invoice","db.insert(missing"),
+        ("CustomerId(\"01010101","InvoiceId(\"01010101"),
+        ("CustomerId(\"01010101","UUID(\"01010101"),
+        ("01010101-0101-0101-0101-010101010101","AAAAAAAA-0101-0101-0101-010101010101"),
+        ("01010101-0101-0101-0101-010101010101","01010101010101010101010101010101"),
+        ("UInt64(18446744073709551615)","UInt64(18446744073709551616)"),
+        ("UInt64(18446744073709551615)","UInt64(-1)"),
+        ("UInt8(42)","UInt16(42)"),
+        ("UInt8(42)","UInt8(256)"),
+        ("UInt8(42)","42"),
+        ("UInt8(42)","UInt8(1+1)"),
+        ("UInt8(42)","Bool(true)"),
+        ("UInt8(42)","UInt8(x)"),
+        ("String(\"x'; DROP TABLE customers; --\")","String(\"bad\\0text\")"),
+        ("String(\"x'; DROP TABLE customers; --\")","Optional<String>(\"x\")"),
+        ("UInt8(42));","UInt8(42)); db.insert(add_customer,CustomerId(\"01010101-0101-0101-0101-010101010101\"),String(\"again\"));"),
+        ("db.insert(add_customer","if true { db.insert(add_customer"),
+    ]{
+        assert!(db::parse_write_application(&WRITE.replace(old,new)).is_err(),"accepted {old}->{new}");
+    }
+    let no_read = WRITE.replace(
+        "fn main()",
+        "query read(id:CustomerId){SELECT id FROM Customer WHERE id=:id} fn main()",
+    );
+    assert!(db::parse_write_application(&no_read).is_err());
+    let changed = db::parse_write_application(&WRITE.replace("UInt8(42)", "UInt8(43)")).unwrap();
+    assert_ne!(app.canonical_arguments(), changed.canonical_arguments());
+    let changed = db::parse_write_application(&WRITE.replace(
+        "String(\"x'; DROP TABLE customers; --\")",
+        "String(\"x'; DROP TABLE customers; --\\n\")",
+    ))
+    .unwrap();
+    assert_ne!(app.canonical_arguments(), changed.canonical_arguments());
+    let eq = db::parse_write_application(&WRITE.replace("UInt8(42)", "UInt8(042)"));
+    if let Ok(eq) = eq {
+        assert_eq!(app.canonical_arguments(), eq.canonical_arguments());
+    }
+    let large = WRITE.replace("x'; DROP TABLE customers; --", &"a".repeat(4097));
+    assert!(db::parse_write_application(&large).is_err());
+    let valid = WRITE.replace("x'; DROP TABLE customers; --", &"é".repeat(2048));
+    assert!(db::parse_write_application(&valid).is_ok());
+    let typed = r#"import std.db type Flag=distinct Bool type S=distinct String
+@table("t") model T{@primary id:Int64 enabled:Flag label:S}
+insert a(id:Int64,enabled:Flag,label:S){INSERT INTO T(id,enabled,label) VALUES(:id,:enabled,:label)}
+insert b(id:Int64,enabled:Flag,label:S){INSERT INTO T(id,enabled,label) VALUES(:id,:enabled,:label)}
+fn main(){transaction db {db.insert(a,Int(-9223372036854775808),Flag(true),S("")); db.insert(b,Int64(9223372036854775807),Flag(false),S("λ"))}}"#;
+    let typed_app = db::parse_write_application(typed).unwrap();
+    assert_eq!(
+        typed_app.values()[0][0],
+        db::WriteValue::Integer(i64::MIN as i128)
+    );
+    assert_eq!(typed_app.values()[0][1], db::WriteValue::Bool(true));
+    assert_eq!(typed_app.values()[1][2], db::WriteValue::Text("λ".into()));
+    assert!(db::parse_write_application(&typed.replace("Flag(true)", "Bool(true)")).is_err());
+}
+#[test]
+fn actual_native_write_child_exact_outcomes_protocol_and_kernel_denial() {
+    use xeo_compiler::db_write_child as w;
+    let app = db::parse_write_application(WRITE).unwrap();
+    let plan = [7; 32];
+    let asm = w::generate(&app, &plan);
+    let (_d, x) = compile(&asm);
+    let mut cases = vec![];
+    for outcome in [
+        w::Outcome::Committed,
+        w::Outcome::NoDispatch,
+        w::Outcome::BeginFailed,
+        w::Outcome::FirstRolledBack,
+        w::Outcome::SecondRolledBack,
+        w::Outcome::RollbackUnconfirmed,
+        w::Outcome::CommitUnknown,
+    ] {
+        cases.push((w::response(&plan, outcome).to_vec(), outcome.exit_code()));
+    }
+    let mut bad = w::response(&plan, w::Outcome::Committed).to_vec();
+    bad[40] = 7;
+    cases.push((bad, 81));
+    let mut bad = w::response(&plan, w::Outcome::Committed).to_vec();
+    bad[47] = 1;
+    cases.push((bad, 81));
+    let mut bad = w::response(&plan, w::Outcome::Committed).to_vec();
+    bad.push(1);
+    cases.push((bad, 81));
+    cases.push((w::response(&[0; 32], w::Outcome::Committed).to_vec(), 81));
+    cases.push((db_child::response(&plan, 0, 0).to_vec(), 81));
+    cases.push((vec![0; 10], 81));
+    for (reply, want) in cases {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut req = Vec::new();
+        c.stdout.take().unwrap().read_to_end(&mut req).unwrap();
+        assert_eq!(req, w::request(&plan));
+        c.stdin.take().unwrap().write_all(&reply).unwrap();
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    }
+    // Actual kernel-denied syscalls use the production v3 filter, only
+    // replacing the instructions executed after mandatory sandbox setup.
+    for probe in [
+        "mov eax,41\n mov edi,2\n mov esi,1\n xor edx,edx",
+        "mov eax,257\n xor edi,edi",
+        "mov eax,59\n xor edi,edi",
+        "mov eax,39",
+        "mov eax,0x40000001",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest]\n mov edx,40",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest+1]\n mov edx,40",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest]\n mov edx,48",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest]\n mov edx,40",
+        "mov eax,0\n mov edi,1\n lea rsi,[rip+.Lresponse]\n mov edx,48",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,48",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse]\n mov edx,56",
+        "mov eax,3\n xor edi,edi",
+        "mov eax,3\n movabs rdi,4294967297",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd+1]\n mov esi,1\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,2\n mov edx,30000",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n mov esi,1\n mov edx,1",
+        "mov eax,7\n lea rdi,[rip+.Lpollfd]\n movabs rsi,4294967297\n mov edx,30000",
+    ] {
+        let modified = asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        );
+        let (_d, x) = compile(&modified);
+        let c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        );
+    }
+    let (_d, x) = compile(&asm.replace("30000", "10"));
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = c.stdin.take().unwrap();
+    let mut request = Vec::new();
+    c.stdout.take().unwrap().read_to_end(&mut request).unwrap();
+    assert_eq!(request, w::request(&plan));
+    assert_eq!(c.wait().unwrap().code(), Some(81));
+    drop(input);
+}

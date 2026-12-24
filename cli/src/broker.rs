@@ -16,9 +16,11 @@ use std::{
 };
 use xeo_compiler::{
     db::{self, LogicalType, Scalar},
-    db_child,
+    db_child, db_write_child,
 };
-use xeo_postgres::{ApprovedLoopback, Password, TypedValue, Value};
+use xeo_postgres::{
+    ApprovedLoopback, ApprovedWritePair, Password, TypedValue, Value, WriteError, WriteStage,
+};
 type Result<T> = std::result::Result<T, String>;
 fn fail(msg: &str) -> String {
     format!("error[DB-009]: {msg}")
@@ -239,7 +241,13 @@ impl Drop for ChildGuard {
         let _ = self.0.wait();
     }
 }
-fn request_from(child: &mut ChildGuard, expected: &[u8; db_child::REQUEST_BYTES]) -> Result<()> {
+fn request_from(child: &mut ChildGuard, expected: &[u8]) -> Result<()> {
+    if !matches!(
+        expected.len(),
+        db_child::REQUEST_BYTES | db_write_child::REQUEST_BYTES
+    ) {
+        return Err(fail("invalid native request length"));
+    }
     let mut out = child
         .0
         .stdout
@@ -266,7 +274,13 @@ fn request_from(child: &mut ChildGuard, expected: &[u8; db_child::REQUEST_BYTES]
     }
     Ok(())
 }
-fn finish(child: &mut ChildGuard, reply: &[u8; db_child::RESPONSE_BYTES]) -> Result<i32> {
+fn finish(child: &mut ChildGuard, reply: &[u8]) -> Result<i32> {
+    if !matches!(
+        reply.len(),
+        db_child::RESPONSE_BYTES | db_write_child::RESPONSE_BYTES
+    ) {
+        return Err(fail("invalid native response length"));
+    }
     let mut input = child
         .0
         .stdin
@@ -309,6 +323,15 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_write_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
+        return run_write(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+        );
+    }
     let app =
         db::parse_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
     let (_, raw) =
@@ -467,6 +490,299 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     Ok(exit)
 }
 
+struct WriterPolicy {
+    port: u16,
+    database: String,
+    role: String,
+    ca_sha256: String,
+    first: String,
+    second: String,
+}
+fn parse_writer_policy(raw: &[u8]) -> Result<WriterPolicy> {
+    let text = std::str::from_utf8(raw).map_err(|_| fail("invalid writer manifest UTF-8"))?;
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return Err(fail("writer manifest requires ASCII subset"));
+    }
+    let mut section = "";
+    let mut tables = std::collections::BTreeSet::new();
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let line = line
+            .split_once('#')
+            .map(|x| x.0)
+            .unwrap_or(line)
+            .trim_matches([' ', '\t']);
+        if line.is_empty() {
+            continue;
+        }
+        if matches!(line, "[security]" | "[database.writer]") {
+            if !tables.insert(line) {
+                return Err(fail("duplicate writer manifest table"));
+            }
+            section = line;
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| fail("invalid writer manifest assignment"))?;
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
+        if !matches!(
+            (section, k),
+            ("[security]", "default")
+                | (
+                    "[database.writer]",
+                    "port" | "database" | "role" | "ca_sha256" | "first" | "second"
+                )
+        ) {
+            return Err(fail(
+                "unknown writer manifest table/key or mixed capability",
+            ));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(fail("duplicate writer manifest key"));
+        }
+    }
+    if tables.len() != 2 || fields.len() != 7 || fields.get("default") != Some(&"\"deny\"") {
+        return Err(fail(
+            "complete deny-by-default writer-only manifest required",
+        ));
+    }
+    let raw_port = fields["port"];
+    let port = raw_port
+        .parse::<u16>()
+        .map_err(|_| fail("invalid writer loopback port"))?;
+    if port == 0 || port.to_string() != raw_port {
+        return Err(fail("invalid canonical writer loopback port"));
+    }
+    let quoted = |key: &str| -> Result<String> {
+        let v = fields[key]
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("writer manifest string literal required"))?;
+        if v.is_empty()
+            || v.len() > 64
+            || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(fail("invalid writer manifest literal"));
+        }
+        Ok(v.into())
+    };
+    let ca_sha256 = quoted("ca_sha256")?;
+    if ca_sha256.len() != 64
+        || !ca_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(fail("exact lowercase CA SHA-256 required"));
+    }
+    let first = quoted("first")?;
+    let second = quoted("second")?;
+    if first == second {
+        return Err(fail("writer approval requires two distinct ordered plans"));
+    }
+    Ok(WriterPolicy {
+        port,
+        database: quoted("database")?,
+        role: quoted("role")?,
+        ca_sha256,
+        first,
+        second,
+    })
+}
+fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
+    match v {
+        db::WriteValue::Integer(n) => value(ty, *n),
+        db::WriteValue::Bool(b) => {
+            TypedValue::new(ty, Value::Bool(*b)).map_err(|_| fail("invalid checked Bool parameter"))
+        }
+        db::WriteValue::Text(t) => TypedValue::new(ty, Value::Text(t.clone()))
+            .map_err(|_| fail("invalid checked String parameter")),
+        db::WriteValue::Uuid(id) => TypedValue::new(ty, Value::Uuid(*id))
+            .map_err(|_| fail("invalid checked UUID parameter")),
+    }
+}
+fn write_outcome(error: WriteError) -> db_write_child::Outcome {
+    use db_write_child::Outcome as O;
+    match error {
+        WriteError::Approval | WriteError::Preflight { .. } | WriteError::Connect(_) => {
+            O::NoDispatch
+        }
+        WriteError::Begin => O::BeginFailed,
+        WriteError::Statement {
+            stage: WriteStage::First,
+            ..
+        } => O::FirstRolledBack,
+        WriteError::Statement {
+            stage: WriteStage::Second,
+            ..
+        } => O::SecondRolledBack,
+        WriteError::Statement {
+            stage: WriteStage::Begin,
+            ..
+        }
+        | WriteError::RollbackFailed { .. } => O::RollbackUnconfirmed,
+        WriteError::CommitUnknown => O::CommitUnknown,
+    }
+}
+/// Preserve the trusted runtime outcome independently of native receipt delivery.
+fn receipt_failure(outcome: db_write_child::Outcome, receipt: Result<i32>) -> Option<String> {
+    match receipt{
+        Ok(code) if code==outcome.exit_code()=>None,
+        _=>Some(format!("error[DB-012]: database outcome: {}; native receipt failed; do not retry automatically",outcome.description())),
+    }
+}
+fn run_write(
+    source: &Path,
+    parent: &Path,
+    text: &str,
+    ca_path: &Path,
+    secret_path: &Path,
+) -> Result<i32> {
+    let app =
+        db::parse_write_application(text).map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let (_, raw) =
+        crate::policy::discover_raw(parent)?.ok_or_else(|| fail("writer manifest required"))?;
+    let policy = parse_writer_policy(&raw)?;
+    let plans = app.plans();
+    if policy.first != plans[0].name() || policy.second != plans[1].name() {
+        return Err(fail(
+            "transaction INSERT order differs from explicit writer approval",
+        ));
+    }
+    let [first, second] = app.values();
+    let bind = |p: &db::Insert, values: &[db::WriteValue]| -> Result<Vec<TypedValue>> {
+        if p.parameters().len() != values.len() {
+            return Err(fail("invalid checked INSERT parameter count"));
+        }
+        p.parameters()
+            .iter()
+            .zip(values)
+            .map(|(p, v)| bind_write_value(&p.ty, v))
+            .collect()
+    };
+    let first = bind(plans[0], first)?;
+    let second = bind(plans[1], second)?;
+    let stage = Stage::new(parent)?;
+    let ca = stage.0.join("approved-ca");
+    fs::write(&ca, snapshot(ca_path, 256 * 1024, false)?)
+        .map_err(|_| fail("cannot stage writer CA snapshot"))?;
+    if digest(&ca)? != policy.ca_sha256 {
+        return Err(fail("writer CA digest mismatch"));
+    }
+    let approved = ApprovedWritePair::new(
+        policy.port,
+        &policy.database,
+        &policy.role,
+        &ca,
+        app.schema(),
+        &policy.first,
+        &policy.second,
+    )
+    .map_err(|_| fail("invalid approved writer endpoint or plans"))?;
+    let mut bytes = snapshot(secret_path, 4098, true)?;
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    let pass = Password::new(&bytes);
+    for b in &mut bytes {
+        unsafe { std::ptr::write_volatile(b, 0) }
+    }
+    let pass = pass.map_err(|_| fail("invalid writer password secret"))?;
+    let source_file = stage.0.join("source.input");
+    fs::write(&source_file, text.as_bytes())
+        .map_err(|_| fail("cannot stage write source identity"))?;
+    let schema_file = stage.0.join("schema.input");
+    fs::write(&schema_file, app.schema().snapshot_json())
+        .map_err(|_| fail("cannot stage write schema identity"))?;
+    let args_file = stage.0.join("arguments.input");
+    fs::write(&args_file, app.canonical_arguments())
+        .map_err(|_| fail("cannot stage checked write arguments identity"))?;
+    let canonical=format!("xeo-db-broker-v3\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nfirst={}\nsecond={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\n",policy.port,policy.database,policy.role,policy.ca_sha256,policy.first,policy.second,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?);
+    let plan_file = stage.0.join("plan");
+    fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage write plan"))?;
+    let h = digest(&plan_file)?;
+    let mut fp = [0; 32];
+    for (i, b) in fp.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| fail("invalid write plan digest"))?;
+    }
+    let a = stage.0.join("child.S");
+    let o = stage.0.join("child.o");
+    let exe = stage.0.join("child");
+    fs::write(&a, db_write_child::generate(&app, &fp))
+        .map_err(|_| fail("cannot stage write child assembly"))?;
+    tool(
+        Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
+        "GNU assembler",
+    )?;
+    tool(
+        Command::new("ld")
+            .args([
+                "-m",
+                "elf_x86_64",
+                "--build-id=none",
+                "-static",
+                "-z",
+                "noexecstack",
+                "-s",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&o),
+        "GNU linker",
+    )?;
+    validate_elf(&exe)?;
+    let mut child = ChildGuard(
+        Command::new(&exe)
+            .env_clear()
+            .current_dir(&stage.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| fail("cannot start native write child"))?,
+    );
+    request_from(&mut child, &db_write_child::request(&fp))?;
+    if child
+        .0
+        .try_wait()
+        .map_err(|_| fail("native child state unavailable"))?
+        .is_some()
+    {
+        return Err(fail("native child exited before write transaction"));
+    }
+    // Exactly one invocation of the sealed transaction API, never a retry.
+    let outcome = match xeo_postgres::write_pair(&approved, &pass, &first, &second) {
+        Ok(_receipt) => db_write_child::Outcome::Committed,
+        Err(error) => {
+            eprintln!("error[DB-012]: {error}");
+            write_outcome(error)
+        }
+    };
+    if let Some(message) = receipt_failure(
+        outcome,
+        finish(&mut child, &db_write_child::response(&fp, outcome)),
+    ) {
+        eprintln!("{message}");
+        return Ok(89);
+    }
+    if outcome == db_write_child::Outcome::Committed {
+        println!(
+            "Native DB transaction confirmed committed (plan SHA-256 {h}; affected rows [1, 1])."
+        );
+    } else {
+        eprintln!(
+            "error[DB-012]: database outcome: {} (native status {}; no automatic retry)",
+            outcome.description(),
+            outcome.exit_code()
+        );
+    }
+    Ok(outcome.exit_code())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +824,106 @@ mod tests {
                     .unwrap(),
             );
             assert!(request_from(&mut child, &[0; db_child::REQUEST_BYTES]).is_err());
+        }
+    }
+    #[test]
+    fn exact_writer_manifest_order_and_authority() {
+        let valid=format!("[security]\ndefault=\"deny\"\n[database.writer]\nport=55433\ndatabase=\"sample\"\nrole=\"writer\"\nca_sha256=\"{HASH}\"\nfirst=\"a\"\nsecond=\"b\"");
+        let p = parse_writer_policy(valid.as_bytes()).unwrap();
+        assert_eq!((p.first.as_str(), p.second.as_str()), ("a", "b"));
+        assert!(parse_policy(valid.as_bytes()).is_err());
+        for text in [
+            valid.replace("deny", "allow"),
+            valid.replace("55433", "055433"),
+            valid.replace("55433", "0"),
+            valid.replace("second=\"b\"", "second=\"a\""),
+            valid.replace("second=\"b\"", "query=\"b\""),
+            valid.replace("first=\"a\"", "first=\"a;DROP\""),
+            valid.replace(HASH, "ABC"),
+            valid.replace("[database.writer]", "[database.primary]"),
+            format!("{valid}\nsecond=\"c\""),
+            format!("{valid}\n[console]\nstdout=true"),
+            format!("{valid}\n[database.primary]\nquery=\"read\""),
+            format!("{valid}\n[database.writer]"),
+        ] {
+            assert!(parse_writer_policy(text.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn write_receipt_failure_does_not_change_actual_outcome() {
+        use db_write_child::Outcome as O;
+        use xeo_postgres::{Error, WriteReason};
+        for (e, want) in [
+            (WriteError::Approval, O::NoDispatch),
+            (
+                WriteError::Preflight {
+                    stage: WriteStage::Second,
+                    error: Error::ParameterType,
+                },
+                O::NoDispatch,
+            ),
+            (WriteError::Connect(Error::Connect), O::NoDispatch),
+            (WriteError::Begin, O::BeginFailed),
+            (
+                WriteError::Statement {
+                    stage: WriteStage::First,
+                    reason: WriteReason::Unique,
+                },
+                O::FirstRolledBack,
+            ),
+            (
+                WriteError::Statement {
+                    stage: WriteStage::Second,
+                    reason: WriteReason::ForeignKey,
+                },
+                O::SecondRolledBack,
+            ),
+            (
+                WriteError::RollbackFailed {
+                    stage: WriteStage::Second,
+                },
+                O::RollbackUnconfirmed,
+            ),
+            (WriteError::CommitUnknown, O::CommitUnknown),
+        ] {
+            assert_eq!(write_outcome(e), want);
+        }
+        for outcome in [
+            O::Committed,
+            O::NoDispatch,
+            O::BeginFailed,
+            O::FirstRolledBack,
+            O::SecondRolledBack,
+            O::RollbackUnconfirmed,
+            O::CommitUnknown,
+        ] {
+            assert!(receipt_failure(outcome, Ok(outcome.exit_code())).is_none());
+            for result in [Ok(81), Err("pipe failed".into())] {
+                let msg = receipt_failure(outcome, result).unwrap();
+                assert!(msg.contains(outcome.description()));
+                assert!(msg.contains("do not retry automatically"));
+                if matches!(outcome, O::Committed | O::CommitUnknown) {
+                    assert!(!msg.contains("rollback"));
+                }
+            }
+        }
+        // Malformed write request is rejected before any dispatch, including
+        // a complete but wrong digest and trailing bytes.
+        for script in [
+            "printf 'XEOQ0003'",
+            "printf '0000000000000000000000000000000000000000'",
+            "printf '00000000000000000000000000000000000000000'",
+        ] {
+            let mut child = ChildGuard(
+                Command::new("sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(request_from(&mut child, &db_write_child::request(&[0; 32])).is_err());
         }
     }
 }
