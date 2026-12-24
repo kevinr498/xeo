@@ -26,6 +26,8 @@ pub struct Proof {
     pub expression_nodes: usize,
     pub evaluated_nodes: usize,
     pub affine: Option<AffineEvidence>,
+    /// Exact checked finite postcondition for target rechecking; no runtime evaluation.
+    pub finite_postcondition: Option<ir::Expr>,
 }
 #[derive(Default)]
 pub struct Budget {
@@ -217,29 +219,54 @@ pub fn verify(
     if !(args.iter().all(finite) && finite(ret)) {
         return affine::verify(f, args, ret, body, pre, post, budget);
     }
+    let ctx = FiniteContext {
+        name: &f.name,
+        parameters: f.args.iter().map(|p| p.name.clone()).collect(),
+        span: f.span.clone(),
+        pre_span: f.requires.as_ref().map(|e|e.span.clone()),
+        post_span: f.ensures.as_ref().map(|e|e.span.clone()),
+    };
+    verify_finite(&ctx,args,ret,body,pre,post,budget)
+}
+struct FiniteContext<'a> {
+    name: &'a str,
+    parameters: Vec<String>,
+    span: ast::Span,
+    pre_span: Option<ast::Span>,
+    post_span: Option<ast::Span>,
+}
+fn verify_finite(
+    ctx: &FiniteContext<'_>,args:&[Type],ret:&Type,body:&ir::Expr,
+    pre:Option<&ir::Expr>,post:&ir::Expr,budget:&mut Budget,
+)->Result<Proof>{
+    let unsupported=|msg:&str|Diagnostic::new("VERIFY-001",format!("{}: {msg}",ctx.name),ctx.span.clone());
+    if args.len()>2 || !args.iter().all(finite) || !finite(ret) || ctx.parameters.len()!=args.len()
+        || body.ty!=*ret || post.ty!=Type::BOOL || pre.is_some_and(|e|e.ty!=Type::BOOL) {
+        return Err(unsupported("invalid finite checked model signature"));
+    }
     let mut locals = args.to_vec();
     locals.push(ret.clone());
     let pre_nodes = pre
         .map(|e| shape(e, args))
         .transpose()
-        .map_err(|e| unsupported(f, e))?
+        .map_err(|e| unsupported(e))?
         .unwrap_or(0);
     let n = shape(body, args)
         .and_then(|a| shape(post, &locals).map(|b| a + b + pre_nodes))
-        .map_err(|e| unsupported(f, e))?;
+        .map_err(|e| unsupported(e))?;
     let domains = args.iter().map(domain).collect::<Vec<_>>();
     let valuations = domains.iter().map(Vec::len).product::<usize>();
     let required = valuations.checked_mul(n).ok_or_else(|| {
         Diagnostic::new(
             "VERIFY-003",
             "finite model work budget overflow",
-            f.span.clone(),
+            ctx.span.clone(),
         )
     })?;
     if budget.obligations >= MAX_OBLIGATIONS
         || required > MAX_MODEL_NODES.saturating_sub(budget.nodes)
     {
-        return Err(Diagnostic::new("VERIFY-003",format!("finite model proof budget exhausted (max {MAX_OBLIGATIONS} obligations and {MAX_MODEL_NODES} worst-case evaluated IR nodes)"),f.span.clone()));
+        return Err(Diagnostic::new("VERIFY-003",format!("finite model proof budget exhausted (max {MAX_OBLIGATIONS} obligations and {MAX_MODEL_NODES} worst-case evaluated IR nodes)"),ctx.span.clone()));
     }
     budget.obligations += 1;
     budget.nodes += required;
@@ -256,10 +283,10 @@ pub fn verify(
         }
         values.reverse();
         let input = |values: &[Value]| {
-            f.args
+            ctx.parameters
                 .iter()
                 .zip(values)
-                .map(|(p, v)| format!("{}={v}", p.name))
+                .map(|(p, v)| format!("{p}={v}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -273,10 +300,10 @@ pub fn verify(
                         "VERIFY-002",
                         format!(
                             "{} counterexample ({}): precondition traps: {trap}",
-                            f.name,
+                            ctx.name,
                             input(&values)
                         ),
-                        f.requires.as_ref().unwrap().span.clone(),
+                        ctx.pre_span.clone().unwrap_or_else(||ctx.span.clone()),
                     )
                 })?;
             pre_steps += steps - before;
@@ -290,10 +317,10 @@ pub fn verify(
                 "VERIFY-002",
                 format!(
                     "{} counterexample ({}): body traps: {trap}",
-                    f.name,
+                    ctx.name,
                     input(&values)
                 ),
-                f.span.clone(),
+                ctx.span.clone(),
             )
         })?;
         values.push(result);
@@ -304,10 +331,10 @@ pub fn verify(
                     "VERIFY-002",
                     format!(
                         "{} counterexample ({}), result={result}: postcondition traps: {trap}",
-                        f.name,
+                        ctx.name,
                         input(&values)
                     ),
-                    f.ensures.as_ref().unwrap().span.clone(),
+                    ctx.post_span.clone().unwrap_or_else(||ctx.span.clone()),
                 )
             })?;
         if !ok {
@@ -315,10 +342,10 @@ pub fn verify(
                 "VERIFY-002",
                 format!(
                     "{} counterexample ({}), result={result}: postcondition is false",
-                    f.name,
+                    ctx.name,
                     input(&values)
                 ),
-                f.ensures.as_ref().unwrap().span.clone(),
+                ctx.post_span.clone().unwrap_or_else(||ctx.span.clone()),
             ));
         }
     }
@@ -327,20 +354,19 @@ pub fn verify(
             "VERIFY-002",
             format!(
                 "{}: precondition admits no finite input; vacuous proof rejected",
-                f.name
+                ctx.name
             ),
-            f.requires.as_ref().unwrap().span.clone(),
+            ctx.pre_span.clone().unwrap_or_else(||ctx.span.clone()),
         ));
     }
     debug_assert_eq!(evaluated, valuations);
     debug_assert!(steps <= required);
     Ok(Proof {
-        function: f.name.clone(),
-        parameters: f
-            .args
+        function: ctx.name.to_owned(),
+        parameters: ctx.parameters
             .iter()
             .zip(args)
-            .map(|(p, t)| (p.name.clone(), t.clone()))
+            .map(|(p, t)| (p.clone(), t.clone()))
             .collect(),
         return_type: ret.clone(),
         valuations: evaluated,
@@ -351,5 +377,31 @@ pub fn verify(
         expression_nodes: n,
         evaluated_nodes: steps,
         affine: None,
+        finite_postcondition: Some(post.clone()),
     })
+}
+
+
+/// Recheck the exact resolved model from retained target-independent metadata.
+/// This is the same bounded model kernel, not a second implementation or a
+/// proof of the native machine code. No source AST is reinterpreted.
+pub(crate) fn recheck_finite(f:&ir::Function,proof:&Proof,budget:&mut Budget)->Result<()>{
+    let bad=||Diagnostic::new("TARGET-002","invalid or unsupported AArch64 finite proof metadata",0..0);
+    let [ir::Stmt::Return(Some(body))]=f.body.as_slice() else{return Err(bad())};
+    let post=proof.finite_postcondition.as_ref().ok_or_else(bad)?;
+    let names=proof.parameters.iter().map(|(n,_)|n.clone()).collect::<Vec<_>>();
+    if proof.affine.is_some() || proof.function!=f.name || f.name=="main"
+        || !f.throws.is_empty() || f.args.len()>2 || f.locals!=f.args.len() || f.scratch!=0
+        || !f.arena_slots.is_empty() || !f.heap_slots.is_empty()
+        || proof.return_type!=f.result || proof.has_requires!=f.requires.is_some()
+        || proof.parameters.iter().map(|(_,t)|t).ne(f.args.iter())
+        || names.iter().any(|n|n=="result"||n.is_empty())
+        || names.iter().collect::<std::collections::BTreeSet<_>>().len()!=names.len(){
+        return Err(bad());
+    }
+    let ctx=FiniteContext{name:&f.name,parameters:names,span:0..0,pre_span:None,post_span:None};
+    let fresh=verify_finite(&ctx,&f.args,&f.result,body,f.requires.as_ref(),post,budget)?;
+    if (fresh.valuations,fresh.admitted,fresh.excluded,fresh.has_requires,fresh.requires_evaluated_nodes,fresh.expression_nodes,fresh.evaluated_nodes)
+        !=(proof.valuations,proof.admitted,proof.excluded,proof.has_requires,proof.requires_evaluated_nodes,proof.expression_nodes,proof.evaluated_nodes) {return Err(bad());}
+    Ok(())
 }

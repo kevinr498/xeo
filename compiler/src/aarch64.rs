@@ -548,11 +548,12 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         p.listener.is_none(),
         "network and web profiles are unsupported",
     )?;
-    require(
-        p.proofs.is_empty(),
-        "contracts and native proof evidence are unsupported",
-    )?;
+    let finite=!p.proofs.is_empty();
     let exception = uses_exceptions(p);
+    if finite {
+        require(!exception && !uses_arena(p),"finite verification requires copy-only ordinary console")?;
+        require(p.proofs.len()<=crate::verifier::MAX_OBLIGATIONS && p.proofs.iter().all(|proof|proof.affine.is_none()),"only bounded exhaustive finite proofs are admitted; affine proofs unsupported")?;
+    }
     valid_error_table(p)?;
     let main = p
         .functions
@@ -582,10 +583,11 @@ pub fn validate(p: &ir::Program) -> Result<()> {
                 "throwing aggregate result is unsupported",
             )?;
         }
-        require(
-            f.requires.is_none(),
-            "native precondition gates are unsupported",
-        )?;
+        if finite {
+            require(f.args.iter().all(copy_value) && (f.result==Type::Unit || copy_value(&f.result)),
+                "finite verification profile forbids owner and reference signatures")?;
+        }
+        require(f.requires.is_none() || finite,"native precondition requires finite proof metadata")?;
         require(f.heap_slots.is_empty(), "owned heap storage is unsupported")?;
         require(
             f.args.len() <= ABI_ARGS && f.args.iter().all(parameter),
@@ -640,6 +642,36 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             ir::scratch_words(&f.body) == f.scratch,
             "invalid aggregate scratch plan",
         )?;
+    }
+    if finite {
+        let mut budget=crate::verifier::Budget::default();
+        let mut names=BTreeSet::new();
+        for proof in &p.proofs {
+            require(names.insert(&proof.function),"duplicate proof identity")?;
+            let mut matches=p.functions.iter().filter(|f|f.name==proof.function);
+            let f=matches.next().ok_or_else(||unsupported("proof has no matching function"))?;
+            require(matches.next().is_none() && f.name!="main","ambiguous or entry proof identity")?;
+            let [S::Return(Some(body))]=f.body.as_slice() else{return Err(unsupported("verified function requires a direct return"))};
+            let mut slots=vec![None;f.args.len()+1];
+            for (i,t) in f.args.iter().enumerate(){
+                require(matches!(t,Type::Primitive(Primitive::Bool | Primitive::Integer(Integer{bits:8,..}))),"unsupported finite parameter")?;
+                set_slot(&mut slots,i,t,true)?;
+            }
+            require(matches!(f.result,Type::Primitive(Primitive::Bool | Primitive::Integer(Integer{bits:8,..}))),"unsupported finite result")?;
+            if let Some(pre)=&f.requires {
+                require(pre.ty==Type::BOOL,"invalid finite precondition result")?;
+                validate_expr(p,&mut slots,pre)?;
+            }
+            validate_expr(p,&mut slots,body)?;
+            set_slot(&mut slots,f.args.len(),&f.result,true)?;
+            let post=proof.finite_postcondition.as_ref().ok_or_else(||unsupported("missing retained finite postcondition"))?;
+            require(post.ty==Type::BOOL,"invalid finite postcondition result")?;
+            validate_expr(p,&mut slots,post)?;
+            crate::verifier::recheck_finite(f,proof,&mut budget)?;
+        }
+        for f in &p.functions{
+            require(f.requires.is_none()||names.contains(&f.name),"unguarded or unmatched finite proof metadata")?;
+        }
     }
     Ok(())
 }
@@ -706,6 +738,7 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
         value(&e.ty) || e.ty == Type::Unit,
         "unsupported expression representation",
     )?;
+    if !p.proofs.is_empty(){require(copy_value(&e.ty)||e.ty==Type::Unit,"finite verification profile forbids owner and reference expressions")?;}
     match &e.kind {
         E::Int(n) => {
             let i =
@@ -1267,6 +1300,9 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     };
     writeln!(g.out, "  bl .Lfn{}\n  mov x0, #0\n  b .Lexit", p.main).unwrap();
     g.out.push_str(FAILURES);
+    if p.functions.iter().any(|f| f.requires.is_some()){
+        g.out.push_str("\n.Lcontract_fail:\n  mov x0, #78\n  b .Lexit\n");
+    }
     for (id, f) in p.functions.iter().enumerate() {
         g.function(id, f);
     }
@@ -1498,6 +1534,10 @@ impl Generator {
                 self.emit(format!("str x{i}, [x9]"));
             }
             slot += ty.words();
+        }
+        if let Some(predicate)=&f.requires {
+            self.expr(predicate);
+            self.emit("cbz x0, .Lcontract_fail");
         }
         self.stmts(&f.body);
         if f.result == Type::Unit {
@@ -2317,6 +2357,47 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_target_replays_metadata_and_rejects_mutated_model(){
+        let src="fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){let y=inc(UInt8(254))}";
+        let original=crate::check(src).unwrap();
+        let f=original.functions.iter().position(|f|f.name=="inc").unwrap();
+        assert!(generate(&original).unwrap().contains("cbz x0, .Lcontract_fail"));
+        for mutation in 0..17 {
+            let mut p=original.clone();
+            match mutation {
+                0=>p.proofs.clear(),
+                1=>p.proofs.push(p.proofs[0].clone()),
+                2=>p.proofs[0].function="missing".into(),
+                3=>p.proofs[0].return_type=Type::BOOL,
+                4=>p.proofs[0].parameters[0].1=Type::BOOL,
+                5=>p.proofs[0].valuations+=1,
+                6=>p.proofs[0].admitted-=1,
+                7=>p.proofs[0].excluded+=1,
+                8=>p.proofs[0].requires_evaluated_nodes+=1,
+                9=>p.proofs[0].expression_nodes+=1,
+                10=>p.proofs[0].evaluated_nodes-=1,
+                11=>p.proofs[0].finite_postcondition=None,
+                12=>p.proofs[0].finite_postcondition=Some(Expr{ty:Type::BOOL,kind:E::Bool(false)}),
+                13=>p.functions[f].requires=None,
+                14=>p.functions[f].requires=Some(Expr{ty:Type::BOOL,kind:E::Bool(true)}),
+                15=>p.functions[f].requires=Some(Expr{ty:Type::BOOL,kind:E::Local(1)}),
+                16=>{let S::Return(Some(e))=&mut p.functions[f].body[0] else{panic!()};e.kind=E::Local(0);},
+                _=>unreachable!()
+            }
+            assert!(generate(&p).is_err(),"mutated model {mutation}");
+        }
+        for src in [
+            "fn v(x:UInt8)->UInt8 ensures result==x{return x} fn main(){let y=take(own(1))}",
+            "fn v(x:UInt8)->UInt8 ensures result==x{return x} fn main(){let y=extract(allocate(1))}",
+            "fn v(x:UInt8)->UInt8 ensures result==x{return x} fn unused(x:&Int)->Int{return *x} fn main(){}",
+            "fn v(x:UInt8)->UInt8 ensures result==x{return x} type E=distinct Int fn main(){try{throw E(1)}catch E{}}",
+            "fn v(x:UInt64)->UInt64 requires x<5 ensures result==x{return x} fn main(){}",
+        ]{
+            let p=crate::check(src).unwrap();assert!(generate(&p).is_err(),"{src}");
+        }
+    }
 
     #[test]
     fn exception_target_rejects_invalid_nominal_effects_and_binding_ir() {

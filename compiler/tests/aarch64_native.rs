@@ -851,3 +851,129 @@ fn real_kernel_site_selected_response_clear_partial_and_close(){
     let (port,asm)=fixture(2);let (r,b)=exchange(port,&sequential_close_failure_probe(&asm),vec![js]);
     assert_eq!(r.status.code(),Some(77));assert_eq!(b,vec![js_response]);
 }
+
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_verified_functions_agree_with_all_finite_valuations() {
+    let src = r#"import std.io
+        fn fits(a:UInt8,b:UInt8)->Bool
+            ensures result == (UInt16(a)+UInt16(b)<=255)
+        {return a<=255-b}
+        fn signed_rem(a:Int8)->Int8 ensures result == Int8(Int16(a)%3) {return a%3}
+        fn guarded(x:UInt8)->Bool ensures result {return x==0 || 255/x>0}
+        fn flip(x:Bool)->Bool ensures result != x {return !x}
+        fn main(){
+            var a:UInt16=0
+            var pairs:UInt32=0
+            while a<256{
+                var b:UInt16=0
+                while b<256{
+                    if fits(UInt8(a),UInt8(b)) != (a+b<=255){io.println("mismatch");return;}
+                    pairs+=1
+                    b+=1
+                }
+                if !guarded(UInt8(a)){io.println("guard mismatch");return;}
+                a+=1
+            }
+            var s:Int16=-128
+            var signed:UInt16=0
+            while s<=127{
+                if Int16(signed_rem(Int8(s))) != s%3 {io.println("signed mismatch");return;}
+                signed+=1
+                s+=1
+            }
+            if flip(true) || !flip(false){io.println("Bool mismatch");return;}
+            io.println(pairs)
+            io.println(signed)
+            io.println("verified native differential complete")
+        }"#;
+    let ir=check(src).unwrap();let asm=aarch64::generate(&ir).unwrap();
+    assert_eq!(
+        ir.proofs.iter().map(|p| p.valuations).collect::<Vec<_>>(),
+        [65536, 256, 256, 2]
+    );
+    let out = run_asm(&asm);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"65536\n256\nverified native differential complete\n"
+    );
+}
+
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_precondition_gate_matches_all_admitted_inputs() {
+    let src = r#"import std.io
+        fn divide(a:UInt8,b:UInt8)->UInt8
+            requires b!=0 ensures result<=a
+        {return a/b}
+        fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x {return x+1}
+        fn signed(x:Int8)->Int8 requires x!=-128 ensures result == -x {return -x}
+        fn main(){
+            var a:UInt16=0
+            var checked:UInt32=0
+            while a<256{
+                var b:UInt16=1
+                while b<256{if UInt16(divide(UInt8(a),UInt8(b))) != a/b{io.println("mismatch");return;}checked+=1 b+=1}
+                a+=1
+            }
+            var x:UInt16=0
+            while x<255{if UInt16(inc(UInt8(x))) != x+1{io.println("increment mismatch");return;}x+=1}
+            var s:Int16=-127
+            while s<=127{if Int16(signed(Int8(s))) != -s{io.println("signed mismatch");return;}s+=1}
+            io.println(checked)
+            io.println("admitted native differential complete")
+        }"#;
+    let ir=check(src).unwrap();let asm=aarch64::generate(&ir).unwrap();
+    assert_eq!(
+        ir.proofs.iter().map(|p| p.admitted).collect::<Vec<_>>(),
+        [65280, 255, 255]
+    );
+    assert_eq!(asm.matches("cbz x0, .Lcontract_fail").count(), 3);
+    let out = run_asm(&asm);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(
+        out.stdout,
+        b"65280\nadmitted native differential complete\n"
+    );
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_false_precondition_is_fatal_before_body_even_from_other_callers() {
+    let bads=[
+        "import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(\"before\") io.println(inc(UInt8(255))) io.println(\"after\")}",
+        "import std.io fn div(a:UInt8,b:UInt8)->UInt8 requires b!=0 ensures result<=a{return a/b} fn relay(x:UInt8)->UInt8{return div(UInt8(1),x)} fn main(){io.println(\"before\") io.println(relay(UInt8(0)))}",
+        "import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn invoke<T>(v:T)->UInt8{return inc(UInt8(v))} fn main(){io.println(\"before\") io.println(invoke::<UInt8>(255))}",
+        "import std.io fn arg()->UInt8{io.println(\"before\") return 255} fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(inc(arg()))}",
+    ];
+    for src in bads {
+        let out = run_asm(&generate(src));
+        assert_eq!(out.status.code(), Some(78), "{src}: {:?}", out.status);
+        assert_eq!(out.stdout, b"before\n");
+    }
+    let valid=run_asm(&generate("import std.io fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){io.println(inc(UInt8(254)))}"));
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, b"255\n");
+    let bad=run_asm(&generate("fn guarded(x:Int8)->Int8 requires x!=-128 ensures result == -x{return -x} fn main(){let z=guarded(Int8(-128))}"));
+    assert_eq!(bad.status.code(), Some(78));
+}
+
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_finite_profile_guard_and_syscall_authority() {
+    let src="fn inc(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn main(){let y=inc(UInt8(255))}";
+    let asm=generate(src);
+    let marker="  cbz x0, .Lcontract_fail";
+    assert_eq!(asm.matches(marker).count(),1);
+    // With a fatal test-only body sentinel, failure must still be 78,
+    // not success or a machine trap. No application-level escape exists.
+    let changed=asm.replace(marker,&format!("{marker}\n  brk #0"));
+    assert_eq!(run_asm(&changed).status.code(),Some(78));
+    let p=check(src).unwrap();
+    let main=format!("  bl .Lfn{}",p.main);
+    assert_eq!(asm.matches(&main).count(),1);
+    for nr in [56,64,92,198,203,221,222,226]{
+        let altered=asm.replace(&main,&format!("  mov x0,#1\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n{main}"));
+        assert_eq!(run_asm(&altered).status.signal(),Some(31),"syscall {nr}");
+    }
+}

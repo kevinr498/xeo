@@ -28,6 +28,7 @@ pub(crate) fn link(
     manifest_evidence:Option<&[u8]>,
     asset_evidence:Option<&[u8]>,
     site_evidence:&[Vec<u8>],
+    proof_evidence:Option<&[u8]>,
 ) -> Result<(), String> {
     let (assembler, linker) = if native_host() {
         ("as", "ld")
@@ -77,7 +78,12 @@ pub(crate) fn link(
         Ok(())
     } else {
         validate_elf_bytes(&bytes, arena)?;
-        validate_embedded_policy(&bytes, stdout)
+        validate_embedded_policy(&bytes, stdout)?;
+        if let Some(proof)=proof_evidence {
+            validate_finite_readonly_evidence(&bytes,proof)?;
+            if let Some(manifest)=manifest_evidence { validate_finite_readonly_evidence(&bytes,manifest)?; }
+        }
+        Ok(())
     }
 }
 
@@ -386,6 +392,33 @@ fn validate_asset_readonly_evidence(b:&[u8],manifest:Option<&[u8]>,asset:Option<
         if !found{return Err(bad());}
     }
     Ok(())
+}
+// The ELF shape/segment bounds are checked before calling this routine.
+fn validate_finite_readonly_evidence(b:&[u8],record:&[u8])->Result<(),String>{
+    let bad=||"error[BUILD-004]: finite proof or effective manifest evidence must exist exactly once in loaded immutable bytes".to_owned();
+    if record.is_empty(){return Err(bad());}
+    let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
+    let phoff=get64(32) as usize;let n=u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
+    let mut found=0;
+    for j in 0..n {
+        let h=phoff+j*56;
+        let kind=u32::from_le_bytes(b[h..h+4].try_into().unwrap());
+        let flags=u32::from_le_bytes(b[h+4..h+8].try_into().unwrap());
+        if kind!=1 || flags&2!=0 || flags&4==0 {continue;}
+        let off=get64(h+8) as usize;let size=get64(h+32) as usize;
+        found+=b[off..off+size].windows(record.len()).filter(|w|*w==record).count();
+    }
+    if found!=1{return Err(bad());}Ok(())
+}
+pub(crate) fn finite_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,proof_sha:&str)->String {
+    security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
+      .replace("console-bootstrap","console-finite-verification-v1")
+      .replace("  \"startup_failure_exit\":",&format!("  \"finite_proof_evidence_sha256\": \"{proof_sha}\",\n  \"precondition_failure_exit\": 78,\n  \"startup_failure_exit\":"))
+      .replace("Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend","Experimental copy-only console with bounded exhaustive finite typed IR proofs and mandatory native precondition gates; no ownership, references, arena, heap, exceptions, networking, database, affine/SMT or generated machine-code correctness proof")
+}
+pub(crate) fn finite_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,proof_sha:&str)->String{
+    provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
+      .replace("  \"compiler_version\":",&format!("  \"finite_proof_evidence_sha256\": \"{proof_sha}\",\n  \"compiler_version\":"))
 }
 pub(crate) fn asset_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,name:&str,asset_sha:&str,len:usize,response_len:usize)->String{
     // Inherit this exact closed HTTP authority list. Only evidence and
@@ -839,6 +872,22 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn finite_evidence_requires_unique_loaded_immutable_bytes(){
+        let mut b=sample();b.resize(512,0);
+        let marker=b"XEO_FINITE_PROOF_V2\0source-bound-model\0digest\0";
+        b[192..192+marker.len()].copy_from_slice(marker);
+        put64(&mut b,96,256);put64(&mut b,104,256);
+        assert!(validate_elf_bytes(&b,false).is_ok());
+        assert!(validate_finite_readonly_evidence(&b,marker).is_ok());
+        let mut q=b.clone();q[200]^=1;
+        assert!(validate_finite_readonly_evidence(&q,marker).is_err());
+        let mut q=b.clone();q[300..300+marker.len()].copy_from_slice(marker);q[192..192+marker.len()].fill(0);
+        assert!(validate_finite_readonly_evidence(&q,marker).is_err());
+        let mut q=b.clone();put64(&mut q,96,512);put64(&mut q,104,512);q[300..300+marker.len()].copy_from_slice(marker);
+        assert!(validate_finite_readonly_evidence(&q,marker).is_err());
+    }
+
     #[test]
     fn site_exact_route_table_and_all_loaded_records(){
         use xeo_compiler::{aarch64_http as http,aarch64_listener as net};

@@ -27,7 +27,7 @@ KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
-STATS.update(dict(site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
+STATS.update(dict(finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -45,7 +45,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -55,6 +55,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
     fb = filter_bytes(stdout)
     found = 0
     loads=[]
+    immutable=[]
     arena_region=None
     for i in range(phnum):
         kind, fl, off, va, pa, filesz, memsz, align=struct.unpack_from("<IIQQQQQQ",b,phoff+56*i)
@@ -76,6 +77,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         if fl&1 and va<=entry and entry+4<=va+filesz: valid_entry=True
         if fl&2 or not fl&4: continue
         d=b[off:off+filesz]
+        immutable.append(d)
         pos=d.find(fb)
         while pos>=0:
             fprog=d[pos+len(fb):pos+len(fb)+16]
@@ -106,7 +108,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
@@ -143,7 +145,34 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
     assert r["native_kernel_validation"]=="requires separate real Linux AArch64 acceptance"
     assert reports["sbom"]["dynamically_linked_libraries"]==[]
     assert reports["provenance"]["source_sha256"]==sha(source.read_bytes())
-    assert reports["verification"]["formal_verification"]=="unsupported in AArch64 subset"
+    v=reports["verification"]
+    if finite:
+        assert v["formal_verification"]=="finite_exhaustive_typed_ir" and v["finite_model_replayed_at_target_admission"] is True
+        assert v["source_sha256"]==sha(source.read_bytes())
+        proof_sha=v["proof_evidence_sha256"]
+        assert r["finite_proof_evidence_sha256"]==reports["provenance"]["finite_proof_evidence_sha256"]==proof_sha
+        assert r["precondition_failure_exit"]==78 and 1<=v["obligation_count"]<=32
+        props=v["proven_properties"]
+        conditional=any(p.get("has_requires",False) for p in props)
+        ver=2 if conditional else 1
+        canonical=f"xeo-finite-model-v{ver}\nsource.sha256={v['source_sha256']}\nmodel=checked-typed-ir\n"
+        for p in props:
+            params=",".join(f"{a['name']}:{a['type']}" for a in p["parameters"])
+            fields=[p["function"],params,p["return_type"]]
+            if conditional:
+                fields += [str(p["has_requires"]).lower(),p["valuations"],p["admitted"],p["excluded"],p["requires_evaluated_nodes"]]
+            else:fields += [p["valuations"]]
+            fields += [p["expression_nodes"],p["evaluated_nodes"]]
+            canonical+="\t".join(map(str,fields))+"\n"
+        assert sha(canonical.encode())==proof_sha
+        record=f"XEO_FINITE_PROOF_V{ver}\0{canonical}\0{proof_sha}\0".encode()
+        assert sum(seg.count(record) for seg in immutable)==1
+        assert v["total_valuations"]==sum(p["valuations"] for p in props)
+        if conditional:
+            assert v["total_admitted"]==sum(p["admitted"] for p in props)
+            assert v["total_excluded"]==sum(p["excluded"] for p in props)
+        STATS["finite_elf_evidence_checks"]+=1
+    else:assert v["formal_verification"]=="unsupported in AArch64 subset"
     if manifest is not None:
         assert r["manifest_mode"]=="manifest" and r["manifest_fingerprint_embedded"]
         assert r["manifest_source_sha256"]==sha(manifest.read_bytes())
@@ -161,7 +190,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -170,7 +199,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -2028,6 +2057,63 @@ def site_corpus(f):
             assert old.read_bytes()==b"previous"
         STATS["site_source_rejections"]+=1;STATS["rejections"]+=1
 
+def finite_corpus(f):
+    oracle=getattr(f,"http_x86_oracle",None)
+    def run(src,expected=b"",code=0,manifest=None,compiler=False,rows=0):
+        exe=f.program(src,expected,code,manifest=manifest,compiler=compiler,finite=True,repeat=True)
+        source=exe.parent.parent.parent/"main.xeo"
+        for cmd in ("check","verify"):
+            response=ok([f.xeo,cmd,"--target","linux-aarch64",source])
+            assert b"VERIFIED finite typed IR" in response.stdout
+        if oracle:
+            old=source.parent/"baseline"
+            ok([oracle,"build",source,"-o",old])
+            r=proc([old]);assert (r.returncode,r.stdout)==(code,expected)
+            STATS["finite_x86_program_oracles"]+=1
+        STATS["finite_guard_exits" if code==78 else "finite_value_programs"]+=1
+        if f.native:STATS["finite_native_value_oracles"]+=rows
+    run((ROOT/"examples/finite_proof/verified.xeo").read_text(),b"127\ntrue\n")
+    run((ROOT/"examples/finite_requires/verified.xeo").read_text(),b"255\n21\n",compiler=True)
+    # Independent Python expectations for every value of signed and unsigned
+    # primitive 8-bit domains, through wider checked intermediates.
+    run("""import std.io
+fn widen(a:UInt8)->UInt8 ensures result==a{return UInt8(UInt64(UInt32(UInt16(a))))}
+fn s(a:Int8)->Int8 ensures result==a{return Int8(Int64(Int32(Int16(a))))}
+fn boolean(a:Bool,b:Bool)->Bool ensures result==(a!=b){return (a||b)&&!(a&&b)}
+fn main(){var i:UInt16=0 while i<256{io.println(widen(UInt8(i))) i+=1}
+var k:Int16=-128 while k<=127{io.println(s(Int8(k))) k+=1}
+io.println(boolean(false,false)) io.println(boolean(false,true)) io.println(boolean(true,false)) io.println(boolean(true,true))}
+""",("".join(f"{i}\n" for i in range(256))+"".join(f"{i}\n" for i in range(-128,128))+"false\ntrue\ntrue\nfalse\n").encode(),rows=516)
+    run("""import std.io
+fn div(a:UInt8,b:UInt8)->UInt8 requires b!=0 && a/b<=a ensures result<=a{return a/b}
+fn main(){var a:UInt16=0 while a<256{var b:UInt16=1 while b<256{io.println(div(UInt8(a),UInt8(b))) b+=1} a+=1}}
+""",("".join(f"{a//b}\n" for a in range(256) for b in range(1,256))).encode(),rows=65280)
+    run('fn flip(a:Bool)->Bool ensures result!=a{return !a} fn main(){}')
+    run('import std.io fn guard(x:UInt8)->UInt8 requires x<255 ensures result>x{return x+1} fn arg()->UInt8{io.println("arg") return 255} fn main(){io.println(guard(arg())) io.println("after")}',b"arg\n",78)
+    run('import std.io fn div(a:UInt8,b:UInt8)->UInt8 requires b!=0 && a/b<=a ensures result<=a{return a/b} fn main(){io.println("before") io.println(div(UInt8(4),UInt8(0)))}',b"before\n",78)
+    run('fn guard(x:Int8)->Int8 requires x!=-128 ensures result == -x{return -x} fn main(){let a=guard(Int8(-128))}',code=78)
+    run('import std.io fn identity(x:UInt8)->UInt8 ensures result==x{return x} fn main(){io.println(identity(UInt8(2)))}',b"2\n",manifest='[security]\ndefault="deny"\n[console]\nstdout=true\n')
+    for src,reason in [
+        ('fn bad(x:UInt8)->UInt8 ensures result!=255{return x} fn main(){}',"VERIFY-002"),
+        ('fn bad(x:UInt8)->UInt8 requires x<=255 ensures result>x{return x+1} fn main(){}',"VERIFY-002"),
+        ('fn bad(x:UInt8)->UInt8 requires false ensures result==x{return x} fn main(){}',"VERIFY-002"),
+        ('fn bad(x:UInt8)->UInt8 requires x/x>0 ensures result==x{return x} fn main(){}',"VERIFY-002"),
+        ('fn bad(x:UInt8)->UInt8 requires true{return x} fn main(){}',"VERIFY-001"),
+        ('fn f(x:UInt8)->UInt8{return x} fn bad(x:UInt8)->UInt8 ensures result==x{return f(x)} fn main(){}',"VERIFY-001"),
+        ('fn f(x:UInt8)->UInt8 ensures result==x{return x} fn main(){let y=take(own(1))}',"TARGET-002"),
+        ('fn f(x:UInt8)->UInt8 ensures result==x{return x} fn main(){let y=extract(allocate(1))}',"TARGET-002"),
+        ('fn f(x:UInt8)->UInt8 ensures result==x{return x} fn unused(x:&Int)->Int{return *x} fn main(){}',"TARGET-002"),
+        ('fn f(x:UInt8)->UInt8 ensures result==x{return x} type E=distinct Int fn main(){try{throw E(1)}catch E{}}',"TARGET-002"),
+        ((ROOT/"examples/affine_proof/verified.xeo").read_text(),"TARGET-002"),
+        (" ".join(f"fn f{i}(x:Bool)->Bool ensures result==x{{return x}}" for i in range(33))+" fn main(){}","VERIFY-003"),
+        ('fn f(a:UInt8,b:UInt8)->UInt8 ensures '+(' && '.join(["("+" && ".join(["result==a"]*40)+")"]*4))+' {return a} fn main(){}',"VERIFY-003"),
+    ]:
+        f.reject(src,reason=reason);STATS["finite_rejections"]+=1
+    d=f.folder();source=d/"empty.xeo";source.write_text("fn main(){}")
+    r=proc([f.xeo,"verify","--target","linux-aarch64",source])
+    assert r.returncode!=0 and b"VERIFY-001" in r.stderr
+    STATS["finite_rejections"]+=1;STATS["rejections"]+=1
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -2079,7 +2165,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     asset_corpus(f)
     many_corpus(f)
     site_corpus(f)
-    for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    finite_corpus(f)
+    for name in ("postgresql_schema/billing.xeo",):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -2130,7 +2217,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","affine_proof/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2152,19 +2239,21 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
         if (source.parent/"index.html").is_file():shutil.copyfile(source.parent/"index.html",d/"index.html")
+        for file in ("styles.css","app.js"):
+            if (source.parent/file).is_file():shutil.copyfile(source.parent/file,d/file)
         old=d/"old-arm";new=d/"new-arm"
         ok([baseline,"build","--target","linux-aarch64",src,"-o",old])
         ok([f.xeo,"build","--target","linux-aarch64",src,"-o",new])
         # For profiles without an arena the compiler emits the same native
         # bytes and sidecars, not merely the same stdout.
-        for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
+        for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json")+((".assets.json",) if name=="static_site/serve.xeo" else ()):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

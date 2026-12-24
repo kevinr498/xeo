@@ -600,6 +600,7 @@ pub(super) fn verify(
         requires_evaluated_nodes: 0,
         expression_nodes: n,
         evaluated_nodes: 0,
+        finite_postcondition: None,
         affine: Some(AffineEvidence {
             intervals: domain,
             result_range,
