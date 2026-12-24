@@ -1,0 +1,8 @@
+[security]
+default = "deny"
+
+[network.inbound]
+tcp = [18087]
+
+[web.uint_query]
+format = "uint64-decimal-json-v1"

@@ -1,0 +1,8 @@
+[security]
+default = "deny"
+
+[console]
+stdout = true
+
+[html.text]
+format = "printable-ascii-escape-v1"

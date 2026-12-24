@@ -165,3 +165,15 @@ The [security charter](security-charter.md) defines normative cross-cutting secu
 0.79 implements the restricted x86 [effective native executable hardening](x86-executable-hardening.md) milestone under XE-BIN-01/CAP-01. Next actual bounded typed external-input validation under XE-IN-01/02, without expanding ambient authority.
 
 0.80 adds the first actual [checked inherited input boundary](checked-stdin.md), explicit manifest format, sealed source-only raw token, native canonical decimal validation and ordinary typed Result, bounded one-byte reads and no general IO authority. General untrusted types, context validators and secret handling remain planned.
+
+0.81 adds the first isolated [sealed secret equality profile](secret-equality.md), with explicit manifest authorization, two source-only opaque tokens, globally reserved Secret identifier, a verified nondumpable native startup gate, exact descriptor and kernel bounds, fixed-work comparison for valid fixed-width inputs and explicit typed disclosure. It does not implement general secret values, cryptographic authentication, or an information-flow theorem.
+
+0.82 adds a native [bounded HTML text-context sink](html-text.md) with explicit input and output authorization, whole-input validation and exact encoding before output. No general HTML sanitizer, unconstrained string or web integration is claimed.
+
+0.83 connects bounded contextual HTML text output to a [native loopback HTTP query](http-text-query.md): exact single path and field, explicit listener/format authority, one-pass printable-ASCII percent decoding, fixed template and exact Content-Length. General request handlers, routing and public web security remain planned.
+
+0.84 adds one actual [native checked UInt64 HTTP handler](http-uint-query.md): an exact loopback path and field, canonical bounded UInt64 query, ordinary application-defined checked scalar function with closed IR and frame, and native JSON scalar result serialization. Broader routes, handler effects, schemas, security policies and TLS remain distinct planned work.
+
+0.85 adds [bounded pure checked native HTTP helper graphs](http-uint-query-graph.md), preserving the distinct leaf profile, with exact candidate call closure and conservative static stack/work bounds. All graph functions execute actual ordinary checked machine code; no broad effects or recursion are supported.
+
+0.86 adds the [native bounded typed JSON POST body](http-uint-json-post.md) profile: exact local endpoint and required headers, complete declared-body receive/validation with one preserved read budget, canonical UInt64 field and native checked leaf handler result. General JSON schemas, web routing, auth and TLS remain planned.

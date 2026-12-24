@@ -8,6 +8,13 @@ pub struct Manifest {
     heap_pages: Option<u8>,
     gc_pages: Option<u8>,
     input_decimal: bool,
+    secret_equal: bool,
+    html_text: bool,
+    text_query: bool,
+    uint_query: bool,
+    uint_graph: bool,
+    uint_json: bool,
+    uint_json_pair: bool,
 }
 impl Manifest {
     pub fn parse(source: &str) -> std::result::Result<Self, String> {
@@ -28,6 +35,10 @@ impl Manifest {
             Heap,
             Gc,
             Input,
+            Secret,
+            HtmlText,
+            TextQuery,
+            UIntQuery,
         }
         let mut table = None;
         let (mut security, mut console, mut default, mut stdout) = (false, false, false, None);
@@ -35,6 +46,11 @@ impl Manifest {
         let (mut heap, mut heap_pages) = (false, None);
         let (mut gc, mut gc_pages) = (false, None);
         let (mut input, mut input_decimal) = (false, false);
+        let (mut secret, mut secret_equal) = (false, false);
+        let (mut html, mut html_text) = (false, false);
+        let (mut query, mut text_query) = (false, false);
+        let (mut uint, mut uint_query, mut uint_graph, mut uint_json, mut uint_json_pair) =
+            (false, false, false, false, false);
         for (index, raw) in source.lines().enumerate() {
             let error = |s: &str| format!("manifest line {}: {s}", index + 1);
             let line = raw
@@ -88,6 +104,34 @@ impl Manifest {
                         }
                         input = true;
                         Table::Input
+                    }
+                    "[secret.compare]" => {
+                        if secret {
+                            return Err(error("duplicate [secret.compare] table"));
+                        }
+                        secret = true;
+                        Table::Secret
+                    }
+                    "[html.text]" => {
+                        if html {
+                            return Err(error("duplicate [html.text] table"));
+                        }
+                        html = true;
+                        Table::HtmlText
+                    }
+                    "[web.text_query]" => {
+                        if query {
+                            return Err(error("duplicate [web.text_query] table"));
+                        }
+                        query = true;
+                        Table::TextQuery
+                    }
+                    "[web.uint_query]" => {
+                        if uint {
+                            return Err(error("duplicate [web.uint_query] table"));
+                        }
+                        uint = true;
+                        Table::UIntQuery
                     }
                     _ => return Err(error("unknown or unsupported manifest table")),
                 });
@@ -177,6 +221,49 @@ impl Manifest {
                     }
                     input_decimal = true;
                 }
+                (Some(Table::Secret), "format") => {
+                    if secret_equal || value != "\"fixed32-equality-v1\"" {
+                        return Err(error(
+                            "secret.compare.format requires exact fixed32-equality-v1 once",
+                        ));
+                    }
+                    secret_equal = true;
+                }
+                (Some(Table::HtmlText), "format") => {
+                    if html_text || value != "\"printable-ascii-escape-v1\"" {
+                        return Err(error(
+                            "html.text.format requires exact printable-ascii-escape-v1 once",
+                        ));
+                    }
+                    html_text = true;
+                }
+                (Some(Table::TextQuery), "format") => {
+                    if text_query || value != "\"percent-ascii-html-text-v1\"" {
+                        return Err(error(
+                            "web.text_query.format requires exact percent-ascii-html-text-v1 once",
+                        ));
+                    }
+                    text_query = true;
+                }
+                (Some(Table::UIntQuery), "format") => {
+                    if uint_query
+                        || !matches!(
+                            value,
+                            "\"uint64-decimal-json-v1\""
+                                | "\"uint64-decimal-json-graph-v1\""
+                                | "\"uint64-json-object-post-v1\""
+                                | "\"uint64-json-pair-post-v1\""
+                        )
+                    {
+                        return Err(error(
+                            "web.uint_query.format requires one exact approved numeric GET, graph or JSON POST format",
+                        ));
+                    }
+                    uint_query = true;
+                    uint_graph = value == "\"uint64-decimal-json-graph-v1\"";
+                    uint_json_pair = value == "\"uint64-json-pair-post-v1\"";
+                    uint_json = uint_json_pair || value == "\"uint64-json-object-post-v1\"";
+                }
                 _ => return Err(error("unknown or out-of-scope manifest key")),
             }
         }
@@ -204,13 +291,82 @@ impl Manifest {
         if input && (heap || gc || inbound) {
             return Err("stdin decimal input is an isolated console profile".into());
         }
+        if secret && !secret_equal {
+            return Err("[secret.compare] requires format".into());
+        }
+        if secret && (input || heap || gc || inbound) {
+            return Err("secret equality is an isolated console profile".into());
+        }
+        if html && !html_text {
+            return Err("[html.text] requires format".into());
+        }
+        if html && (input || secret || heap || gc || inbound) {
+            return Err("HTML text output is an isolated console profile".into());
+        }
+        if query && (!text_query || !inbound || tcp_port.is_none()) {
+            return Err("[web.text_query] requires exact format and approved TCP port".into());
+        }
+        if query && (input || secret || html || heap || gc || stdout == Some(true)) {
+            return Err(
+                "web text query is an isolated localhost profile without general console grant"
+                    .into(),
+            );
+        }
+        if uint && (!uint_query || !inbound || tcp_port.is_none()) {
+            return Err("[web.uint_query] requires exact format and approved TCP port".into());
+        }
+        if uint && (query || input || secret || html || heap || gc || stdout == Some(true)) {
+            return Err(
+                "web uint query is an isolated localhost profile without general console grant"
+                    .into(),
+            );
+        }
         Ok(Self {
+            uint_query,
+            uint_graph,
+            uint_json,
+            uint_json_pair,
+            text_query,
+            html_text,
+            secret_equal,
             input_decimal,
             gc_pages,
             heap_pages,
             stdout: stdout.unwrap_or(false),
             tcp_port,
         })
+    }
+    pub fn uint_query_approved(&self) -> bool {
+        self.uint_query
+    }
+    pub fn uint_graph_approved(&self) -> bool {
+        self.uint_graph
+    }
+    pub fn uint_json_approved(&self) -> bool {
+        self.uint_json
+    }
+    pub fn uint_json_pair_approved(&self) -> bool {
+        self.uint_json_pair
+    }
+    pub fn uint_query_format(&self) -> &'static str {
+        if self.uint_json_pair {
+            "uint64-json-pair-post-v1"
+        } else if self.uint_json {
+            "uint64-json-object-post-v1"
+        } else if self.uint_graph {
+            "uint64-decimal-json-graph-v1"
+        } else {
+            "uint64-decimal-json-v1"
+        }
+    }
+    pub fn text_query_approved(&self) -> bool {
+        self.text_query
+    }
+    pub fn html_text_approved(&self) -> bool {
+        self.html_text
+    }
+    pub fn secret_equal_approved(&self) -> bool {
+        self.secret_equal
     }
     pub fn input_decimal_approved(&self) -> bool {
         self.input_decimal
@@ -237,6 +393,43 @@ impl Manifest {
     }
     /// Stable semantic encoding, not source formatting. Effective permission
     /// must be reduced by the actual statically checked source import.
+    pub fn canonical_policy_with_uint_query(&self, port: Option<u16>, effective: bool) -> String {
+        assert!(!effective || self.uint_query && port == self.tcp_port);
+        let mut s = self.canonical_policy_with_listener(false, port);
+        if self.uint_json_pair {
+            s.push_str(&format!("web.uint_query.format.approved={}\nweb.uint_query.effective={effective}\nweb.uint_query.path=/number\nweb.uint_query.fields=left:UInt64,right:UInt64\nweb.uint_query.handler.signature=(UInt64,UInt64)->UInt64\nweb.uint_query.method=POST\nweb.uint_query.body=exact-json-object-left-right-UInt64\nweb.uint_query.content_type=application/json\nweb.uint_query.body_bytes=20..58\nweb.uint_query.total_request_bytes=4096\nweb.uint_query.receive_attempts=16\n",self.uint_query_format()));
+        } else if self.uint_query {
+            s.push_str(&format!("web.uint_query.format.approved={}\nweb.uint_query.effective={effective}\nweb.uint_query.path=/number\nweb.uint_query.field=value\nweb.uint_query.handler.signature=UInt64->UInt64\n",self.uint_query_format()));
+            if self.uint_json {
+                s.push_str("web.uint_query.method=POST\nweb.uint_query.body=exact-json-object-value-UInt64\nweb.uint_query.content_type=application/json\nweb.uint_query.body_bytes=11..30\nweb.uint_query.total_request_bytes=4096\nweb.uint_query.receive_attempts=16\n");
+            }
+        }
+        s
+    }
+    pub fn canonical_policy_with_text_query(&self, port: Option<u16>, effective: bool) -> String {
+        assert!(!effective || self.text_query && port == self.tcp_port);
+        let mut s = self.canonical_policy_with_listener(false, port);
+        if self.text_query {
+            s.push_str(&format!("web.text_query.format.approved=percent-ascii-html-text-v1\nweb.text_query.effective={effective}\nweb.text_query.path=/text\nweb.text_query.field=value\n"));
+        }
+        s
+    }
+    pub fn canonical_policy_with_html_text(&self, stdout: bool, effective: bool) -> String {
+        assert!(!effective || self.html_text && stdout);
+        let mut s = self.canonical_policy(stdout);
+        if self.html_text {
+            s.push_str(&format!("html.text.format.approved=printable-ascii-escape-v1\nhtml.text.effective={effective}\n"));
+        }
+        s
+    }
+    pub fn canonical_policy_with_secret(&self, stdout: bool, effective: bool) -> String {
+        assert!(!effective || self.secret_equal);
+        let mut s = self.canonical_policy(stdout);
+        if self.secret_equal {
+            s.push_str(&format!("secret.compare.format.approved=fixed32-equality-v1\nsecret.compare.effective={effective}\n"));
+        }
+        s
+    }
     pub fn canonical_policy_with_input(&self, stdout: bool, effective: bool) -> String {
         assert!(!effective || self.input_decimal);
         let mut s = self.canonical_policy(stdout);

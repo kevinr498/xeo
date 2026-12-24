@@ -1,0 +1,6 @@
+import std.html
+
+fn main() {
+    let raw: Untrusted<HtmlTextAscii> = html.readText()
+    html.writeEscapedText(raw)
+}

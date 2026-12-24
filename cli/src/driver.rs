@@ -439,6 +439,18 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
             let mut canonical = match &ir.listener {
+                None if input.manifest.uint_query_approved() => {
+                    input.manifest.canonical_policy_with_uint_query(None, false)
+                }
+                None if input.manifest.text_query_approved() => {
+                    input.manifest.canonical_policy_with_text_query(None, false)
+                }
+                None if input.manifest.html_text_approved() => input
+                    .manifest
+                    .canonical_policy_with_html_text(ir.stdout || ir.html_text, ir.html_text),
+                None if input.manifest.secret_equal_approved() => input
+                    .manifest
+                    .canonical_policy_with_secret(ir.stdout, ir.secret_equal),
                 None if input.manifest.input_decimal_approved() => input
                     .manifest
                     .canonical_policy_with_input(ir.stdout, ir.input_decimal),
@@ -448,6 +460,22 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 None if input.manifest.heap_pages_approved().is_some() => input
                     .manifest
                     .canonical_policy_with_heap(ir.stdout, ir.heap_pages),
+                Some(l) if l.uint_query() => {
+                    let mut canonical = input
+                        .manifest
+                        .canonical_policy_with_uint_query(Some(l.port), true);
+                    canonical.push_str(&format!(
+                        "web.uint_query.handler.name={}\n",
+                        l.uint_handler_name().unwrap()
+                    ));
+                    if let Some(graph) = l.uint_graph_policy() {
+                        canonical.push_str(&graph);
+                    }
+                    canonical
+                }
+                Some(l) if l.text_query => input
+                    .manifest
+                    .canonical_policy_with_text_query(Some(l.port), true),
                 Some(l) if !l.site_assets.is_empty() => input
                     .manifest
                     .canonical_policy_with_site(l.port, l.connection_budget.unwrap()),
@@ -822,7 +850,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         }
     }
     let sha = digest(&exe)?;
-    let auth = ir.stdout;
+    let auth = ir.stdout || ir.html_text;
     let listener_port = ir.listener.as_ref().map(|l| l.port);
     let approved_tcp_json = manifest
         .and_then(|m| m.tcp_port_approved())
@@ -837,7 +865,32 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "null"
     };
     let http = ir.listener.as_ref().is_some_and(|l| l.http);
-    let profile = if site {
+    let text_query = ir.listener.as_ref().is_some_and(|l| l.text_query);
+    let uint_query = ir.listener.as_ref().is_some_and(|l| l.uint_query());
+    let uint_handler_name = ir.listener.as_ref().and_then(|l| l.uint_handler_name());
+    let uint_json = ir.listener.as_ref().is_some_and(|l| l.uint_json);
+    let uint_json_pair = ir.listener.as_ref().is_some_and(|l| l.uint_json_pair);
+    let uint_graph = ir.listener.as_ref().and_then(|l| l.uint_graph_policy());
+    let graph_rows = uint_graph
+        .as_ref()
+        .map(|g| {
+            g.lines()
+                .map(|row| format!("\"{row}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let profile = if uint_json_pair {
+        "loopback-http-uint64-json-pair-post-handler-v1"
+    } else if uint_json {
+        "loopback-http-uint64-json-post-handler-v1"
+    } else if uint_graph.is_some() {
+        "loopback-http-uint64-native-handler-graph-v1"
+    } else if uint_query {
+        "loopback-http-uint64-native-handler-v1"
+    } else if text_query {
+        "loopback-http-percent-ascii-text-query-v1"
+    } else if site {
         "loopback-http-site-sequential"
     } else if connection_budget.is_some() {
         "loopback-http-asset-sequential"
@@ -847,6 +900,10 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "loopback-http-one-shot"
     } else if listener_port.is_some() {
         "loopback-one-shot"
+    } else if ir.html_text {
+        "console-ascii-html-text-escape-v1"
+    } else if ir.secret_equal {
+        "console-secret-fixed32-equality-v1"
     } else if ir.input_decimal {
         "console-untrusted-decimal-input-v1"
     } else if ir.gc_layout.is_some() {
@@ -870,6 +927,12 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         r#"["poll(fixed record, count=1, timeout=500 or 5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "recvfrom(fd=4, fixed 512-byte buffer, flags=0, NULL addresses)", "sendto(fd=4, fixed 2048-byte buffer, length=1..2048, MSG_NOSIGNAL, NULL destination)", "exit"]"#
     } else if listener_port.is_some() {
         r#"["poll(fixed fd3 record, count=1, timeout=5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "sendto(fd=4, exact literal pointer/length, MSG_NOSIGNAL, NULL destination)", "exit"]"#
+    } else if ir.html_text {
+        r#"["read(fd=0, fixed HTML input byte pointer, count=1)", "write(fd=1, fixed HTML output byte pointer, count=1)", "exit"]"#
+    } else if ir.secret_equal && auth {
+        r#"["read(fd=0, fixed candidate byte pointer, count=1)", "read(fd=3, fixed expected byte pointer, count=1)", "write(fd=1)", "exit"]"#
+    } else if ir.secret_equal {
+        r#"["read(fd=0, fixed candidate byte pointer, count=1)", "read(fd=3, fixed expected byte pointer, count=1)", "exit"]"#
     } else if ir.input_decimal && auth {
         r#"["read(fd=0, fixed byte pointer, count=1)", "write(fd=1)", "exit"]"#
     } else if ir.input_decimal {
@@ -921,7 +984,33 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         ""
     };
     let input_field=manifest.filter(|m|m.input_decimal_approved()).map(|_|format!("  \"input_stdin_format_approved\": \"uint64-decimal-line-v1\",\n  \"input_stdin_effective\": {},\n  \"input_stdin_max_read_bytes\": {},\n  \"input_stdin_regular_readonly_current_offset\": {},\n  \"input_internal_integrity_exit\": 102,\n",ir.input_decimal,if ir.input_decimal {22}else{0},ir.input_decimal)).unwrap_or_default();
-    let network_limit = if ir.input_decimal {
+    let secret_field=manifest.filter(|m|m.secret_equal_approved()).map(|_|format!("  \"secret_compare_format_approved\": \"fixed32-equality-v1\",\n  \"secret_compare_effective\": {},\n  \"secret_compare_max_reads_per_fd\": {},\n  \"secret_compare_nondumpable\": {},\n  \"secret_compare_disclosure\": {},\n  \"secret_internal_integrity_exit\": 103,\n",ir.secret_equal,if ir.secret_equal {33}else{0},ir.secret_equal,if ir.secret_equal {"\"one-equality-bit-or-invalid-input\""}else{"null"})).unwrap_or_default();
+    let html_text_field=manifest.filter(|m|m.html_text_approved()).map(|_|format!("  \"html_text_format_approved\": \"printable-ascii-escape-v1\",\n  \"html_text_effective\": {},\n  \"html_text_sink_only\": {},\n  \"html_text_sigpipe_ignored\": {},\n  \"html_text_max_input_bytes\": {},\n  \"html_text_max_read_attempts\": {},\n  \"html_text_max_output_bytes\": {},\n  \"html_text_invalid_input_exit\": 104,\n  \"html_text_internal_integrity_exit\": 105,\n",ir.html_text,ir.html_text,ir.html_text,if ir.html_text {128}else{0},if ir.html_text {129}else{0},if ir.html_text {768}else{0})).unwrap_or_default();
+    let query_field=manifest.filter(|m|m.text_query_approved()).map(|_|format!("  \"web_text_query_format_approved\": \"percent-ascii-html-text-v1\",\n  \"web_text_query_effective\": {text_query},\n  \"web_text_query_path\": \"/text\",\n  \"web_text_query_field\": \"value\",\n  \"web_text_query_max_encoded_bytes\": {},\n  \"web_text_query_max_decoded_bytes\": {},\n  \"web_text_query_max_escaped_bytes\": {},\n  \"web_text_query_invalid_request_exit\": 76,\n",if text_query {384}else{0},if text_query {128}else{0},if text_query {768}else{0})).unwrap_or_default();
+    let uint_field = if manifest.is_some_and(|m| m.uint_json_pair_approved()) {
+        format!("  \"web_uint_query_format_approved\": \"uint64-json-pair-post-v1\",\n  \"web_uint_query_effective\": {uint_query},\n  \"web_uint_query_method\": \"POST\",\n  \"web_uint_query_path\": \"/number\",\n  \"web_uint_query_fields\": [\"left:UInt64\", \"right:UInt64\"],\n  \"web_uint_query_handler\": {},\n  \"web_uint_query_handler_signature\": \"(UInt64,UInt64)->UInt64\",\n  \"web_uint_query_content_type\": \"application/json\",\n  \"web_uint_query_body_min_bytes\": 20,\n  \"web_uint_query_body_max_bytes\": 58,\n  \"web_uint_query_max_total_request_bytes\": 4096,\n  \"web_uint_query_receive_attempts\": 16,\n  \"web_uint_query_invalid_request_exit\": 76,\n  \"web_uint_query_arithmetic_failure_exit\": 70,\n",uint_handler_name.map(|n|format!("\"{n}\"")).unwrap_or("null".into()))
+    } else if manifest.is_some_and(|m| m.uint_json_approved()) {
+        format!("  \"web_uint_query_format_approved\": \"uint64-json-object-post-v1\",\n  \"web_uint_query_effective\": {uint_query},\n  \"web_uint_query_method\": \"POST\",\n  \"web_uint_query_path\": \"/number\",\n  \"web_uint_query_field\": \"value\",\n  \"web_uint_query_handler\": {},\n  \"web_uint_query_handler_signature\": \"UInt64->UInt64\",\n  \"web_uint_query_content_type\": \"application/json\",\n  \"web_uint_query_body_min_bytes\": 11,\n  \"web_uint_query_body_max_bytes\": 30,\n  \"web_uint_query_max_total_request_bytes\": 4096,\n  \"web_uint_query_receive_attempts\": 16,\n  \"web_uint_query_invalid_request_exit\": 76,\n  \"web_uint_query_arithmetic_failure_exit\": 70,\n",uint_handler_name.map(|n|format!("\"{n}\"")).unwrap_or("null".into()))
+    } else if manifest.is_some_and(|m| m.uint_graph_approved()) {
+        format!("  \"web_uint_query_format_approved\": \"uint64-decimal-json-graph-v1\",\n  \"web_uint_query_effective\": {uint_query},\n  \"web_uint_query_path\": \"/number\",\n  \"web_uint_query_field\": \"value\",\n  \"web_uint_query_handler\": {},\n  \"web_uint_query_handler_signature\": \"UInt64->UInt64\",\n  \"web_uint_query_graph_evidence\": [{graph_rows}],\n  \"web_uint_query_max_decimal_digits\": {},\n  \"web_uint_query_invalid_request_exit\": 76,\n  \"web_uint_query_arithmetic_failure_exit\": 70,\n",uint_handler_name.map(|n|format!("\"{n}\"")).unwrap_or("null".into()),if uint_query {20}else{0})
+    } else {
+        manifest.filter(|m|m.uint_query_approved()).map(|_|format!("  \"web_uint_query_format_approved\": \"uint64-decimal-json-v1\",\n  \"web_uint_query_effective\": {uint_query},\n  \"web_uint_query_path\": \"/number\",\n  \"web_uint_query_field\": \"value\",\n  \"web_uint_query_handler\": {},\n  \"web_uint_query_handler_signature\": \"UInt64->UInt64\",\n  \"web_uint_query_max_decimal_digits\": {},\n  \"web_uint_query_max_handler_frame_qwords\": 256,\n  \"web_uint_query_max_handler_ir_nodes\": 512,\n  \"web_uint_query_invalid_request_exit\": 76,\n  \"web_uint_query_arithmetic_failure_exit\": 70,\n",uint_handler_name.map(|n|format!("\"{n}\"")).unwrap_or("null".into()),if uint_query {20}else{0})).unwrap_or_default()
+    };
+    let network_limit = if uint_json_pair {
+        "One localhost POST /number with exact ordered distinct left and right UInt64 JSON fields, strict unique Host/Content-Type/Content-Length, complete declared body and two canonical checked decimal values before actual native two-argument leaf handler; same bounded transport; no arbitrary JSON/HTTP, proxy/smuggling/authentication/TLS or hard wallclock guarantee"
+    } else if uint_json {
+        "One localhost POST /number exact JSON object with canonical UInt64 value, strict unique Host/Content-Type/Content-Length, one header parse and complete declared body before checked native leaf handler, 4096 total bytes and 16 total receives, observed extra bytes rejected; no general JSON/HTTP, proxy/smuggling/authentication/TLS or hard wallclock guarantee"
+    } else if uint_graph.is_some() {
+        "One localhost canonical UInt64 GET; fully validated before bounded acyclic compiler-checked scalar native handler graph; same checked arithmetic and exact JSON response, no loops, dynamic dispatch, effects, routing, auth/TLS, general JSON or wallclock guarantee"
+    } else if uint_query {
+        "One localhost GET /number?value= canonical UInt64 decimal request, full strict HTTP validation before a single ordinary typed native pure function, checked arithmetic trap before response, canonical JSON scalar with exact length; no general handler, calls/loops, routing, authentication, TLS, URL safety, arbitrary JSON schema or hard IO deadline"
+    } else if text_query {
+        "One exact localhost GET /text?value= request, uppercase percent decoding once, printable ASCII, fixed HTML text-context page, exact bounded Content-Length, existing strict headers and observed trailing-byte check; no body, generic routing, pipelining, authentication, URL safety, general XSS or hard wallclock guarantee"
+    } else if ir.html_text {
+        "Bounded inherited read-only regular stdin at current offset; complete printable ASCII validation and text-context escaping before output; no general stdout, attribute/URL/JS/CSS/raw HTML sanitization, immutable file or hard IO deadline; transport failure may leave escaped prefix"
+    } else if ir.secret_equal {
+        "Inherited read-only regular fd0 and fd3 at current offsets; verified nondumpable before input, fixed 32-byte XOR/OR equality for valid inputs, explicit equality bit only; no total constant-time IO, stable-file, secure-erasure, privileged-host confidentiality, password or authentication guarantee"
+    } else if ir.input_decimal {
         "One inherited read-only regular fd0 at current offset, bounded decimal validation, no raw input exposure, no immutable file or hard IO time guarantee"
     } else if ir.gc_layout.is_some() {
         "Single fixed RW non-executable managed graph mapping, exact typed lexical roots and homogeneous edges, canonical scalar payload checks, synchronous tracing, no general heap or total memory/time bound"
@@ -934,7 +1023,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
-    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}{heap_transfer_field}{heap_access_field}{heap_vec_field}{gc_field}{gc_typed_field}{input_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"startup_memory_policy\": \"linux-x86_64-query-reject-read-implies-exec-v1\",\n  \"elf_validation\": \"elf64-static-wx-v2\",\n  \"canonical_policy_loaded_read_only\": {embedded},\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
+    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}{heap_transfer_field}{heap_access_field}{heap_vec_field}{gc_field}{gc_typed_field}{input_field}{secret_field}{html_text_field}{query_field}{uint_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"startup_memory_policy\": \"linux-x86_64-query-reject-read-implies-exec-v1\",\n  \"elf_validation\": \"elf64-static-wx-v2\",\n  \"canonical_policy_loaded_read_only\": {embedded},\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
@@ -994,6 +1083,45 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         } else {
             format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_finite_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_evaluated_nodes\": {visits},\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"all finite parameter values enumerated, including endpoints; no preconditions\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
         }
+    } else if uint_json_pair {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","handler":"{}","handler_signature":"(UInt64,UInt64)->UInt64","fields":["left:UInt64","right:UInt64"],"static_checks_performed":["exact JSON pair POST capability and literal endpoint","exact ordered named primitive by-value handler parameters and bounded closed pure scalar native leaf IR"],"runtime_checks":["existing no_new_privs/personality and exact socket/poll/recv/send seccomp","4096 total request bytes and 16 total read attempts; strict headers once","required unique local Host, canonical two-digit 20..58 Content-Length, exact application/json Content-Type","complete exact declared body and observed extra-byte rejection","two distinct exact JSON field names in canonical order with independently checked UInt64 digits and exact final brace","actual two-register ordinary native leaf handler and arithmetic trap70 before response","canonical JSON scalar and exact Content-Length, bounded send and best-effort private buffer clear"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["general JSON/HTTP parser, proxy/smuggling/authentication/TLS or detection of unobserved late bytes","machine-code proof and hard IO deadline"]}}
+"#,
+            uint_handler_name.unwrap()
+        )
+    } else if uint_json {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","handler":"{}","handler_signature":"UInt64->UInt64","static_checks_performed":["exact JSON POST capability and literal endpoint","ordinary semantic analysis and bounded closed pure scalar leaf IR"],"runtime_checks":["existing no_new_privs/personality and exact socket/poll/recv/send seccomp","4096 total request bytes and 16 total read attempts; strict header parser once","required unique local Host, canonical two-digit 11..30 Content-Length, exact application/json Content-Type; unknown headers rejected","complete exact declared body, observed extra bytes rejected","one canonical JSON object field value, checked decimal UInt64","actual ordinary checked native leaf function; arithmetic trap70 before response","canonical JSON scalar and exact Content-Length","bounded send and best-effort private buffer clear"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["general JSON/HTTP parser, proxy/smuggling/authentication/TLS guarantees or detection of unobserved late bytes","machine-code proof and hard IO/wallclock deadline"]}}
+"#,
+            uint_handler_name.unwrap()
+        )
+    } else if uint_graph.is_some() {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","handler":"{}","handler_signature":"UInt64->UInt64","graph_evidence":[{graph_rows}],"static_checks_performed":["exact graph capability and endpoint","ordinary typed IR and exact scalar call signatures","all syntactic calls reachable and acyclic; no effects or loops","bounded aligned frames, activation depth, temporary stack allowance and expanded syntax work"],"runtime_checks":["unchanged strict localhost HTTP and canonical decimal validation before handler","actual ordinary checked native graph and arithmetic exit70 before response","canonical JSON scalar and exact Content-Length","unchanged bounded transport and exact kernel policy"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["machine code proof, general HTTP/JSON, authentication/TLS, wallclock guarantee"]}}
+"#,
+            uint_handler_name.unwrap()
+        )
+    } else if uint_query {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","handler":"{}","handler_signature":"UInt64->UInt64","static_checks_performed":["distinct exact localhost numeric query capability","one unconditional literal endpoint and exact sole ordinary handler identity","ordinary semantic analysis and closed scalar integer/Bool IR whitelist","bounded handler frame and node count","no loops, user calls, effects, references, resources, contracts or exceptions"],"runtime_checks":["existing no_new_privs/personality and exact socket/poll/recv/send seccomp","4096-byte request and 16 receive attempts","unchanged strict headers/Host and observed trailing check before handler","canonical nonempty 1..20 decimal digits and checked UInt64 width, no leading zeros except zero","actual ordinary checked native function and trap70 before response","canonical JSON numeric scalar and exact derived Content-Length","bounded response and 16 partial-progress sends","best-effort clear per-request scratch"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["general handler, arbitrary JSON schema, authentication/TLS or URL safety","machine-code proof and hard IO/wallclock deadline"]}}
+"#,
+            uint_handler_name.unwrap()
+        )
+    } else if text_query {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","static_checks_performed":["exact explicit localhost text query capability","one unconditional literal endpoint and value field","closed request contract; no source-visible arbitrary query strings"],"runtime_checks":["existing no_new_privs/personality and exact socket/poll/recv/send seccomp","4096-byte request and 16 receive attempts","exact request line and unchanged strict headers/Host/observed trailing checks","single uppercase percent decoding, raw unreserved ASCII only, 384 encoded and 128 printable ASCII decoded bytes","five exact text-context escapes, complete fixed template and computed Content-Length before response","static restrictive CSP and nosniff headers","bounded response buffer and 16 partial-progress send attempts","best-effort clear per-request buffers before exit"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["general XSS, attribute/URL/JS/CSS/raw HTML or authentication guarantees","general routing, HTTP body or keepalive/pipelining","machine-code proof or hard IO/wallclock deadline"]}}
+"#
+        )
+    } else if ir.html_text {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","static_checks_performed":["exact HTML text capability and explicit stdout grant","one immutable lexical input token erased before closed Unit IR","exact single consuming text-context sink, no ordinary String or general stdout"],"runtime_checks":["regular read-only inherited fd0 and forbidden flags","no_new_privs/personality and fixed SIGPIPE ignore before input, exact full-width BPF input/output byte pointer and count","at most129 reads, valid snapshot0..128 printable ASCII with actual EOF","complete validation then bounded 768-byte escaping before any write","five exact text-context escape substitutions","at most768 one-byte writes, no retry","one-use private state and best-effort buffer clearing"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["general XSS prevention or SafeHtml values, attribute/JS/CSS/URL/raw HTML context","machine-code proof, immutable file or hard IO deadline","transport success or atomic output"]}}
+"#
+        )
+    } else if ir.secret_equal {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","static_checks_performed":["exact secret compare capability","two immutable lexical opaque tokens erased before typed IR","one explicit consuming equality disclosure and exhaustive typed Result match","closed scalar continuation and no secret construction or escape"],"runtime_checks":["regular read-only inherited fd0 and fd3, forbidden flag checks and close_range4+","no_new_privs/personality, SET_DUMPABLE=0 and confirmed GET_DUMPABLE=0 before input, seccomp full-width exact fd/pointer pairs and count","at most 33 read attempts each with actual EOF for valid32 inputs","fixed 32-iteration XOR/OR reduction only for valid inputs","one generic InvalidInput result for invalid input","private single-use state and best-effort buffer/scratch clearing"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["arbitrary information-flow and machine-code proof","constant-time IO or overall runtime, immutable files or independent offsets","secure erase all copies or hostile host confidentiality, authentication, rate limits, password hashing"]}}
+"#
+        )
     } else if ir.input_decimal {
         format!(
             r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","static_checks_performed":["lexer","parser","exact explicit input capability","immutable lexical raw token with one unconditional consuming validation","raw token erased before ordinary typed IR","closed native input intrinsic and exhaustive Result match","ordinary concrete type checking"],"runtime_checks":["regular read-only inherited fd0 and forbidden flag checks","no_new_privs and personality guard","seccomp full-width fd0 pointer and count equality","at most 22 one-byte read attempts with actual EOF for accepted line","canonical ASCII decimal and checked UInt64 arithmetic","exact initialized Result and InputError tags","private one-use input state and best-effort clearing"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["arbitrary information-flow or native machine-code proof","immutable host input file/current offset or hard IO wallclock bound"]}}
@@ -1013,8 +1141,22 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let inventory_version = if ir.input_decimal {
+    let inventory_version = if uint_json_pair {
         env!("CARGO_PKG_VERSION")
+    } else if uint_json {
+        "0.86.0"
+    } else if uint_graph.is_some() {
+        "0.85.0"
+    } else if uint_query {
+        "0.84.0"
+    } else if text_query {
+        "0.83.0"
+    } else if ir.html_text {
+        "0.82.0"
+    } else if ir.secret_equal {
+        "0.81.0"
+    } else if ir.input_decimal {
+        "0.80.0"
     } else {
         "0.22.0"
     };
@@ -1074,7 +1216,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
-    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if ir.input_decimal && auth{"bounded inherited regular fd 0 read, stdout fd 1 and exit"}else if ir.input_decimal{"bounded inherited regular fd 0 read and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if uint_json_pair{"loopback HTTP fd3/fd4, exact ordered JSON pair POST body, checked native two-argument leaf handler and JSON scalar response"}else if uint_json{"loopback HTTP fd3/fd4, exact JSON POST body, checked native leaf handler and JSON scalar response"}else if uint_query{"loopback HTTP fd3/fd4, canonical numeric query, checked native handler and JSON scalar response"}else if text_query{"loopback HTTP fd3/fd4, bounded fixed text query, escaped response and exit"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if ir.html_text{"bounded inherited regular fd 0 read, exact HTML text escaping fd 1 and exit"}else if ir.secret_equal && auth{"bounded inherited regular fd 0/fd 3 secret equality, stdout fd 1 and exit"}else if ir.secret_equal{"bounded inherited regular fd 0/fd 3 secret equality and exit"}else if ir.input_decimal && auth{"bounded inherited regular fd 0 read, stdout fd 1 and exit"}else if ir.input_decimal{"bounded inherited regular fd 0 read and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
     Ok(0)
 }
 // Offline schema artifact publication: validate complete model before staging,

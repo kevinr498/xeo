@@ -3,7 +3,7 @@ members = ["compiler", "cli", "runtime/postgres"]
 resolver = "2"
 
 [workspace.package]
-version = "0.80.0"
+version = "0.87.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.70"

@@ -1,0 +1,13 @@
+import std.web
+fn handle(value:UInt64)->UInt64 {
+    return add(double(value),double(value))
+}
+fn double(value:UInt64)->UInt64 {
+    return add(value,value)
+}
+fn add(a:UInt64,b:UInt64)->UInt64 {
+    return a+b
+}
+fn main() {
+    web.serveUIntQueryGraph(18088,"value",handle)
+}

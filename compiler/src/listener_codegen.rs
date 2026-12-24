@@ -88,7 +88,9 @@ _start:
     );
     let site = !listener.site_assets.is_empty();
     let site_responses=listener.site_assets.iter().map(|asset|format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",asset.mime,asset.payload.len(),asset.payload)).collect::<Vec<_>>();
-    let payload = if site {
+    let payload = if listener.text_query || listener.uint_query() {
+        String::new()
+    } else if site {
         site_responses[0].clone()
     } else if listener.http {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/{}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if listener.asset_name.is_some() {"html"} else {"plain"}, listener.payload.len(), listener.payload)
@@ -109,7 +111,43 @@ _start:
         )
         .unwrap();
         writeln!(out, ".set .Lhttp_site, {}", usize::from(site)).unwrap();
-        out.push_str(include_str!("http_runtime.S"));
+        if listener.uint_json {
+            out.push_str(include_str!("http_json_post_receive.S"));
+            out.push_str(include_str!("http_json_post_headers.S"));
+            if listener.uint_json_pair {
+                out.push_str("  cmp eax,20\n  jb .Lhttp_bad\n  cmp eax,58\n  ja .Lhttp_bad\n");
+            } else {
+                out.push_str(include_str!("http_json_post_single_range.S"));
+            }
+            out.push_str(include_str!("http_json_post_progress.S"));
+            if listener.uint_json_pair {
+                out.push_str(include_str!("http_json_post_pair_body.S"));
+            } else {
+                out.push_str(include_str!("http_json_post_single_body.S"));
+                out.push_str(include_str!("http_uint_response_shared.S"));
+            }
+            out.push_str(include_str!("http_uint_result_shared.S"));
+        } else {
+            out.push_str(include_str!("http_receive.S"));
+            if listener.uint_query() {
+                out.push_str(include_str!("http_uint_query_route.S"));
+            } else if listener.text_query {
+                out.push_str(include_str!("http_text_query_route.S"));
+            } else {
+                out.push_str(include_str!("http_route.S"));
+            }
+            out.push_str(include_str!("http_headers.S"));
+            if listener.uint_query() {
+                out.push_str(include_str!("http_uint_query_response.S"));
+                out.push_str(include_str!("http_uint_response_shared.S"));
+                out.push_str(include_str!("http_uint_result_shared.S"));
+            } else if listener.text_query {
+                out.push_str(include_str!("http_text_query_response.S"));
+            } else {
+                out.push_str(include_str!("http_response_static.S"));
+            }
+        }
+        out.push_str(include_str!("http_send.S"));
     } else {
         out.push_str("  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lpayload]\n");
         writeln!(out,"  mov edx, {}\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  cmp rax, {}\n  jne .Lsend_fail",payload.len(),payload.len()).unwrap();
@@ -125,8 +163,18 @@ _start:
   jmp .Lexit
 .Lsend_fail:
   mov edi, 74
-.Lexit:
-  mov eax, 60
+"#,
+    );
+    if listener.uint_query() {
+        out.push_str("  jmp .Lexit\n.Larithmetic_fail:\n  mov edi, 70\n  jmp .Lexit\n");
+    }
+    out.push_str(".Lexit:\n");
+    if listener.text_query || listener.uint_query() {
+        // Best-effort clear only private per-request buffers before exit.
+        out.push_str("  mov r8d, edi\n  cld\n  lea rdi, [rip + .Lrequest]\n  mov ecx, OFFSET FLAT:.Lquery_clear_bytes\n  xor eax, eax\n  rep stosb\n  mov edi, r8d\n");
+    }
+    out.push_str(
+        r#"  mov eax, 60
   syscall
   ud2
 .section .rodata
@@ -343,8 +391,31 @@ _start:
     if listener.http {
         out.push_str(".section .bss\n.balign 8\n.Lrequest:\n  .zero 4096\n.Lrecv_chunk:\n  .zero 512\n.Lsend_chunk:\n  .zero 2048\n");
     }
+    if listener.uint_json {
+        out.push_str(".Lpost_received: .zero 8\n.Lpost_attempts: .zero 8\n.Lpost_header_end: .zero 8\n.Lpost_length: .zero 8\n.Lpost_expected: .zero 8\n");
+    }
+    if listener.uint_json_pair {
+        out.push_str(".Lpost_left: .zero 8\n");
+    }
+    if listener.uint_query() {
+        out.push_str(".Luint_input_length: .zero 8\n.Luint_digits: .zero 20\n.Luint_digits_end:\n.Luint_response: .zero 2048\n.Luint_response_end:\n.set .Lquery_clear_bytes, .Luint_response_end-.Lrequest\n");
+    }
+    if listener.text_query {
+        out.push_str(".Lquery_encoded_length: .zero 8\n.Lquery_decoded: .zero 128\n.Lquery_escaped: .zero 768\n.Lquery_escaped_end:\n.Lquery_response: .zero 2048\n.Lquery_response_end:\n.set .Lquery_clear_bytes, .Lquery_response_end-.Lrequest\n");
+    }
     if site {
         out.push_str(".Lselected_response:\n  .zero 8\n.Lselected_length:\n  .zero 8\n");
+    }
+    if let Some(handler) = &listener.uint_query_handler {
+        if let Some(graph) = handler.graph() {
+            out.push_str(&crate::codegen::closed_native_graph_fragment(
+                &graph.functions,
+            ));
+        } else {
+            out.push_str(&crate::codegen::closed_native_function_fragment(
+                handler.function(),
+            ));
+        }
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     out

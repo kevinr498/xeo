@@ -1,0 +1,8 @@
+[security]
+default = "deny"
+
+[console]
+stdout = true
+
+[secret.compare]
+format = "fixed32-equality-v1"
