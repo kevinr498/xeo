@@ -84,3 +84,5 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.22 actual partial requirements40–42, 57–58: offline compiler-derived strict scalar/nominal/Optional schema and generated constraint DDL, deterministic artifact hashes and real PostgreSQL17 checks. No runtime query, transaction, connection/pool, RLS, migration or database formal proof claims.
 
 0.23 partial evidence for sections 44–45/47/52/58: compiler-resolved restricted typed read SQL and separate binding/projection metadata, explicit read-only transaction requirement, external actual PostgreSQL parameter tests. No runtime execution/capability/transaction enforcement; remaining database gates planned.
+
+0.24 partial evidence for 40, 44–45, 47–48, 52, 57–58: optional trusted-host Rust libpq verified TLS/SCRAM bound SELECT and exact typed decode, fresh READ ONLY transaction with exact commit/rollback and restricted-role checks, actual PostgreSQL17.12 TLS1.3 fixture. No native Xeo application database capability, owned language transaction handles, writes, pooling, full schema compatibility, RLS or production qualification. See [runtime](../specification/postgresql-runtime.md).
