@@ -1,0 +1,160 @@
+//! Host-side discovery and immutable policy evidence. No generated application
+//! reads a xeo.toml or JSON report at runtime.
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+};
+use xeo_compiler::manifest::{Manifest, MAX_MANIFEST_BYTES};
+
+pub struct ManifestInput {
+    pub path: PathBuf,
+    pub manifest: Manifest,
+    pub raw: Vec<u8>,
+}
+fn fail(msg: impl AsRef<str>) -> String {
+    format!("error[SEC-004]: {}", msg.as_ref())
+}
+
+/// Reject symlink path components instead of silently looking for a policy
+/// in a different physical directory. Ordinary relative paths are accepted.
+pub fn canonical_source(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| fail(e.to_string()))?
+            .join(path)
+    };
+    let mut prefix = PathBuf::new();
+    for component in absolute.components() {
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::Normal(_)) {
+            let meta = fs::symlink_metadata(&prefix)
+                .map_err(|e| fail(format!("cannot inspect source path: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(fail("symlink source path components are unsupported"));
+            }
+        }
+    }
+    let canonical =
+        fs::canonicalize(&absolute).map_err(|e| fail(format!("cannot resolve source: {e}")))?;
+    let meta = fs::symlink_metadata(&canonical)
+        .map_err(|e| fail(format!("cannot inspect source: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(fail("source must be a regular file"));
+    }
+    Ok(canonical)
+}
+
+pub fn discover(source_dir: &Path) -> Result<Option<ManifestInput>, String> {
+    let mut immediate = None;
+    for (depth, base) in source_dir.ancestors().enumerate() {
+        let candidate = base.join("xeo.toml");
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if depth != 0 {
+                    return Err(fail("ancestor xeo.toml is outside the supported immediate source project directory; refusing ambiguous or inherited policy"));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(fail("xeo.toml must be a regular non-symlink file"));
+                }
+                immediate = Some((candidate, meta));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fail(format!("cannot inspect xeo.toml: {e}"))),
+        }
+    }
+    let Some((path, meta)) = immediate else {
+        return Ok(None);
+    };
+    // Linux O_NOFOLLOW and O_NONBLOCK: never follow a swapped final symlink
+    // or block reading a replaced FIFO. Verify opened inode and file type.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000 | 0x800)
+        .open(&path)
+        .map_err(|e| fail(format!("cannot read xeo.toml: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| fail(format!("cannot inspect opened xeo.toml: {e}")))?;
+    if !opened.file_type().is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(fail(
+            "xeo.toml changed while opening; retry with stable source",
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take((MAX_MANIFEST_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| fail(format!("cannot read xeo.toml: {e}")))?;
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(fail("xeo.toml exceeds 16 KiB limit"));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| fail("xeo.toml must be valid UTF-8"))?;
+    let manifest = Manifest::parse(text).map_err(fail)?;
+    Ok(Some(ManifestInput {
+        path,
+        manifest,
+        raw,
+    }))
+}
+
+/// Append exact canonical policy and its validated SHA-256 hex fingerprint to
+/// a read-only loaded section (all assembly bytes are numeric constants).
+pub fn embed(asm: &mut String, canonical: &[u8], hash: &str) -> Result<Vec<u8>, String> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(fail("invalid canonical policy digest"));
+    }
+    let mut evidence = b"XEO_CAPABILITY_POLICY_V1\0".to_vec();
+    evidence.extend_from_slice(canonical);
+    evidence.push(0);
+    evidence.extend_from_slice(hash.as_bytes());
+    evidence.push(0);
+    asm.push_str("\n.section .rodata\n.balign 8\n.Lxeo_capability_policy:\n");
+    for chunk in evidence.chunks(32) {
+        asm.push_str("  .byte ");
+        asm.push_str(
+            &chunk
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        asm.push('\n');
+    }
+    Ok(evidence)
+}
+
+pub fn read_source(path: &Path) -> Result<String, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| fail(format!("cannot inspect source: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(fail("source must be regular non-symlink file"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(0x20000 | 0x800)
+        .open(path)
+        .map_err(|e| fail(format!("cannot read source: {e}")))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| fail(format!("cannot inspect opened source: {e}")))?;
+    if !opened.file_type().is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(fail(
+            "source changed while opening; retry with stable source",
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(256 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| fail(format!("cannot read source: {e}")))?;
+    if raw.len() > 256 * 1024 {
+        return Err("error[LEX-004]: source exceeds 256 KiB MVP limit".into());
+    }
+    String::from_utf8(raw).map_err(|_| "error[CLI-002]: source must be valid UTF-8".into())
+}

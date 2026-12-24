@@ -1,0 +1,5 @@
+[security]
+default = "deny"
+
+[console]
+stdout = true

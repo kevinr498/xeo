@@ -21,28 +21,34 @@ prebuilt="$staging/$name/prebuilt-linux-x86_64"
 evidence="$staging/$name/validation/evidence"
 mkdir -p "$prebuilt/examples" "$evidence"
 cp target/release/xeo target/release/xeoc "$prebuilt/"
-for source in examples/*.xeo; do
+mapfile -t sources < <(git ls-files "examples/*.xeo" | LC_ALL=C sort)
+for source in "${sources[@]}"; do
   stem="$(basename "$source" .xeo)"
+  source_dir="$(dirname "$source")"
+  rel_dir="${source_dir#examples}"
+  mkdir -p "$prebuilt/examples$rel_dir"
   target/release/xeo build "$source"
-  cp "examples/build/$stem"{,.security.json,.verification.json,.sbom.json,.provenance.json} "$prebuilt/examples/"
+  cp "$source_dir/build/$stem"{,.security.json,.verification.json,.sbom.json,.provenance.json} "$prebuilt/examples$rel_dir/"
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"
   python3 "$test" --compiler target/release/xeo --report "$evidence/$stem.json" | tail -1
 done
 git bundle create "$staging/$name/xeo-history.bundle" --all
-(cd "$prebuilt" && sha256sum xeo xeoc examples/* > SHA256SUMS)
+(cd "$prebuilt" && { sha256sum xeo xeoc; find examples -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } > SHA256SUMS)
 tar -czf "$archive" -C "$staging" "$name"
 sha256sum "$archive"
 tar -xzf "$archive" -C "$verification"
 cd "$verification/$name"
 cargo test --offline --locked > "$root/validation/results/rebuilt-cargo.txt" 2>&1
 cargo build --release --offline --locked >> "$root/validation/results/rebuilt-cargo.txt" 2>&1
-for source in examples/*.xeo; do
+for source in "${sources[@]}"; do
   stem="$(basename "$source" .xeo)"
+  source_dir="$(dirname "$source")"
+  rel_dir="${source_dir#examples}"
   target/release/xeo build "$source"
-  cmp "examples/build/$stem" "prebuilt-linux-x86_64/examples/$stem"
-  "examples/build/$stem"
+  cmp "$source_dir/build/$stem" "prebuilt-linux-x86_64/examples$rel_dir/$stem"
+  "$source_dir/build/$stem"
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"

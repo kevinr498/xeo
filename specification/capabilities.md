@@ -41,3 +41,5 @@ Filesystem path resolution must defend against symlink traversal, rename races a
 
 All builds including dev/testing preserve baseline security. Permit tighter execution profiles; no ordinary unrestricted grant-all. Artifact manifest edits cannot widen baked authorities. A manifest usage diagnostics reports unused capabilities, proposed changes with review, and transitive package requirements; unused code elimination does not automatically expand or shrink granted authorities without clear reporting.
 
+
+The [0.14 console manifest](capability-manifest.md) is the implemented strict immediate-parent stdout-only policy ceiling. Other target sections remain unsupported.

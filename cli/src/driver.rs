@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.13.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nOnly the documented console-native subset is implemented. No external modules,\nnetwork, general filesystem or database capability are supported in this version.\n";
+const HELP:&str="Xeo 0.14.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nOnly the documented console-native subset is implemented. No external modules,\nnetwork, general filesystem or database capability are supported in this version.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,7 +22,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.13.0 (experimental linux-x86_64)");
+        println!("xeo 0.14.0 (experimental linux-x86_64)");
         return Ok(0);
     }
     let (cmd, tail) = if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run")) {
@@ -86,30 +86,22 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err("error[TARGET-001]: security/backend enforcement for this host is unsupported; only linux-x86_64 is implemented".into());
     }
-    // A manifest with permissions must never be silently ignored. This
-    // bootstrap is intentionally single-file; its only authority declaration
-    // is an explicit std.io import.
-    let source = fs::canonicalize(&source)
-        .map_err(|e| format!("error[CLI-002]: cannot read source: {e}"))?;
+    let source = crate::policy::canonical_source(&source)?;
     let source_dir = source.parent().ok_or("invalid source path")?;
-    for base in source_dir.ancestors() {
-        if base.join("xeo.toml").exists() {
-            return Err("error[SEC-004]: xeo.toml manifests are not implemented; refusing to ignore declared security policy".into());
-        }
-    }
-    let text = fs::read_to_string(&source)
-        .map_err(|e| format!("error[CLI-002]: source must be valid UTF-8: {e}"))?;
+    let policy_input = crate::policy::discover(source_dir)?;
+    let manifest = policy_input.as_ref().map(|x| &x.manifest);
+    let text = crate::policy::read_source(&source)?;
     if cmd == "check" {
-        let ir =
-            xeo_compiler::check(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        let ir = xeo_compiler::check_with_manifest(&text, manifest)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
         println!("Checked {} function(s). Types and console capability checks passed. Formal verification not implemented.",ir.functions.len());
         return Ok(0);
     }
     if release || profile.is_some() {
         eprintln!("note: all bootstrap builds use the same stripped native backend; optimization profiles are not yet differentiated")
     }
-    let (ir, asm) =
-        xeo_compiler::assembly(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let (ir, mut asm) = xeo_compiler::assembly_with_manifest(&text, manifest)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
     let stem = source.file_stem().ok_or("invalid source file stem")?;
     let output = output.unwrap_or_else(|| source_dir.join("build").join(stem));
     let output = if output.is_absolute() {
@@ -134,8 +126,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .iter()
         .map(|s| append_suffix(&output, s)),
     ) {
-        if candidate == source {
-            return Err("error[BUILD-001]: output must not overwrite source".into());
+        if candidate == source
+            || policy_input.as_ref().is_some_and(|p| candidate == p.path)
+            || candidate.file_name().is_some_and(|name| name == "xeo.toml")
+        {
+            return Err(
+                "error[BUILD-001]: output must not overwrite source or capability manifest".into(),
+            );
         }
         if let Ok(meta) = fs::symlink_metadata(&candidate) {
             if !meta.file_type().is_file() {
@@ -145,7 +142,10 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 ));
             }
             if fs::canonicalize(&candidate).ok().as_ref() == Some(&source) {
-                return Err("error[BUILD-001]: output must not overwrite source".into());
+                return Err(
+                    "error[BUILD-001]: output must not overwrite source or capability manifest"
+                        .into(),
+                );
             }
         }
     }
@@ -153,6 +153,34 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let a = stage.0.join("module.s");
     let o = stage.0.join("module.o");
     let exe = stage.0.join("application");
+    let (mode, approved_json, raw_hash_json, canonical_hash_json, embedded, evidence) =
+        if let Some(input) = &policy_input {
+            let raw_path = stage.0.join("manifest.input");
+            fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
+            let raw_hash = digest(&raw_path)?;
+            let canonical = input.manifest.canonical_policy(ir.stdout);
+            let canonical_path = stage.0.join("manifest.effective");
+            fs::write(&canonical_path, canonical.as_bytes()).map_err(|e| e.to_string())?;
+            let canonical_hash = digest(&canonical_path)?;
+            let evidence = crate::policy::embed(&mut asm, canonical.as_bytes(), &canonical_hash)?;
+            (
+                "manifest",
+                input.manifest.stdout_approved().to_string(),
+                format!(r#""{raw_hash}""#),
+                format!(r#""{canonical_hash}""#),
+                true,
+                Some(evidence),
+            )
+        } else {
+            (
+                "legacy_bootstrap",
+                "null".into(),
+                "null".into(),
+                "null".into(),
+                false,
+                None,
+            )
+        };
     fs::write(&a, asm).map_err(|e| e.to_string())?;
     tool(
         Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
@@ -175,6 +203,14 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "GNU linker",
     )?;
     validate_elf(&exe)?;
+    if let Some(evidence) = evidence {
+        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
+        if !binary.windows(evidence.len()).any(|w| w == evidence) {
+            return Err(
+                "error[BUILD-004]: canonical capability evidence missing from executable".into(),
+            );
+        }
+    }
     let sha = digest(&exe)?;
     // Hash the exact source bytes consumed, not a possibly changed source file.
     let input = stage.0.join("input.xeo");
@@ -186,10 +222,10 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         r#"["exit"]"#
     };
-    let security=format!("{{\n  \"profile\": \"console-bootstrap\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"inbound_tcp_ports\": [],\n  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"No resource limits or arbitrary network/filesystem paths implemented\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
-    let verification=format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n");
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and console bootstrap runtime\",\"version\":\"0.13.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"compiler_version\":\"0.13.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let security=format!("{{\n  \"profile\": \"console-bootstrap\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"inbound_tcp_ports\": [],\n  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"No resource limits or arbitrary network/filesystem paths implemented\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
+    let verification=format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and console bootstrap runtime\",\"version\":\"0.14.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"compiler_version\":\"0.14.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let sidecars = [
         (".security.json", security),
         (".verification.json", verification),

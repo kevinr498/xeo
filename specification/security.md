@@ -35,3 +35,5 @@ General filesystem permissions later via Landlock/openat2-like safe resolution, 
 ## Verification and tests
 
 Use compile-fail tests plus runtime negative harness; test denied direct paths through actual supported adapter and OS confinement without exposing arbitrary-syscall application syntax. Correlate machine code with executable policy, verify failure behavior, compare outputs under different grants. Negative coverage must not be replaced by mocked success. Benchmarks must retain security features. Publish threat assumptions, known unsupported protections and exact test results, and require independent security review before production.
+
+The [0.14 manifest](capability-manifest.md) adds strict build-time association and immutable policy evidence. The trusted stable build tree and narrow native console sandbox remain limitations; broader network/filesystem directives are not accepted.

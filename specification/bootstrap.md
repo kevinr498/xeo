@@ -77,3 +77,5 @@ xeoc FILE.xeo [-o OUTPUT]
 Default output: source directory/build/source stem. Release/profile options same native stripped bootstrap backend; not differentiated optimizers. Unsupported command/options/targets rejected. 256 KiB and 8,192-token source limits; parser nesting 128, per-expression binary chain 64; per-function local slots 4,096. Each successful build emits executable, .security.json, .verification.json, .sbom.json, .provenance.json. Sidecars contain executable digest, describe real scope and unsupported formal verification; SBOM/provenance basic bootstrap inventory, not formal full SPDX/CycloneDX or signed provenance, no runtime sidecar integrity verification. Embedded policy cannot be extended by sidecar editing. Compare executable SHA-256 to report to identify mismatches.
 
 The bootstrap's exact limitations are release-visible. Future target grammar is intentionally broader; see other specifications for design acceptance gates, not implied functionality.
+
+The earlier blanket manifest refusal is superseded by the [0.14 strict stdout-only manifest](capability-manifest.md); unsupported entries still fail closed.

@@ -1315,3 +1315,57 @@ fn exceptional_cleanup_discards_partial_call_operands_and_preserves_error_payloa
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(out.stdout, b"10\npayload\ncleanup\n30\n30\n");
 }
+
+#[test]
+fn manifest_authority_controls_actual_native_seccomp() {
+    use xeo_compiler::{assembly_with_manifest, manifest::Manifest};
+    for (approved, import) in [(false, false), (true, false), (true, true)] {
+        let m = Manifest::parse(&format!(
+            "[security]\ndefault=\"deny\"\n[console]\nstdout={approved}"
+        ))
+        .unwrap();
+        let src = if import {
+            "import std.io fn main(){io.println(\"approved\")}"
+        } else {
+            "fn main(){}"
+        };
+        let (ir, asm) = assembly_with_manifest(src, Some(&m)).unwrap();
+        assert_eq!(ir.stdout, approved && import);
+        let out = run_asm(&asm);
+        assert!(out.status.success());
+        assert_eq!(
+            out.stdout,
+            if import {
+                b"approved\n".as_slice()
+            } else {
+                b"".as_slice()
+            }
+        );
+        let needle = "  call .Lfn0";
+        for nr in [41, 257, 39, 0x40000001] {
+            let modified = asm.replacen(
+                needle,
+                &format!(
+                    "  mov eax, {nr}\n  xor edi, edi\n  xor esi, esi\n  xor edx, edx\n  syscall"
+                ),
+                1,
+            );
+            assert_eq!(run_asm(&modified).status.signal(), Some(31));
+        }
+        for fd in [1u64, 2, 4294967297] {
+            let modified = asm.replacen(
+                needle,
+                &format!(
+                    "  mov eax, 1\n  mov rdi, {fd}\n  xor esi, esi\n  xor edx, edx\n  syscall"
+                ),
+                1,
+            );
+            let result = run_asm(&modified);
+            if fd == 1 && import {
+                assert!(result.status.success())
+            } else {
+                assert_eq!(result.status.signal(), Some(31));
+            }
+        }
+    }
+}

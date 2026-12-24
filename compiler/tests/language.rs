@@ -1177,3 +1177,79 @@ fn exceptional_resource_cleanup_restricts_unmodeled_affine_effect_paths() {
         "type E=distinct Int fn main(){try{let a=allocate(1) let b=a let c=extract(a)}finally{}}",
     ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
 }
+
+#[test]
+fn strict_manifest_parser_and_source_import_are_deny_by_default() {
+    use xeo_compiler::{check_with_manifest, manifest::Manifest};
+    for (source, approved) in [
+        ("[security]\ndefault = \"deny\"", false),
+        (
+            "[security]\ndefault=\"deny\"\n[console]\nstdout = true\n",
+            true,
+        ),
+        (
+            "# comment\r\n[console] # ok\r\nstdout = false\r\n[security]\r\ndefault = \"deny\"\r\n",
+            false,
+        ),
+        (
+            " \t [security]\t\ndefault = \"deny\" # explicit\n[console]\n",
+            false,
+        ),
+    ] {
+        let m = Manifest::parse(source).unwrap();
+        assert_eq!(m.stdout_approved(), approved);
+        let no_import = check_with_manifest("fn main(){}", Some(&m)).unwrap();
+        assert!(!no_import.stdout);
+        let import = check_with_manifest("import std.io fn main(){io.println(1)}", Some(&m));
+        if approved {
+            assert!(import.unwrap().stdout)
+        } else {
+            assert_eq!(import.unwrap_err().code, "SEC-005")
+        }
+        assert!(check_with_manifest("fn main(){io.println(1)}", Some(&m)).is_err());
+        assert!(check_with_manifest("import std.net fn main(){}", Some(&m)).is_err());
+    }
+    for source in [
+        "",
+        "# only",
+        "[security]",
+        "[console]\nstdout=true",
+        "default=\"deny\"",
+        "[security]\ndefault=\"allow\"",
+        "[security]\ndefault=true",
+        "[security]\ndefault='deny'",
+        "[security]\ndefault=\"deny\" garbage",
+        "[security]\ndefault=\"deny\"\ndefault=\"deny\"",
+        "[security]\ndefault=\"deny\"\n[security]",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=true\nstdout=true",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=true\n[console]",
+        "[security]\ndefault=\"deny\"\nstdout=true",
+        "[security]\ndefault=\"deny\"\n[console]\ndefault=\"deny\"",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=1",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=\"true\"",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=TRUE",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout=true false",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout = [true]",
+        "[security]\ndefault=\"deny\"\n[console]\nstdout = {allow=true}",
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[9000]",
+        "[security]\ndefault=\"deny\"\n[network.outbound]\nsite=[443]",
+        "[security]\ndefault=\"deny\"\n[filesystem]\nread=[]",
+        "[security]\ndefault=\"deny\"\n[environment]\nallow=[]",
+        "[security]\ndefault=\"deny\"\n[process]\nspawn=false",
+        "[security]\ndefault=\"deny\"\n[package]\nname=\"demo\"",
+        "[security]\ndefault=\"deny\"\n[security.default]",
+        "[security]\ndefault=\"deny\"\n[[console]]",
+        "[security]\ndefault = \"deny\"\nconsole.stdout=true",
+        "[security]\ndefault = \"deny\"\n[console]\n\"stdout\"=true",
+        "[security]\ndefault = \"deny\"\n[console]\nstdout\n=true",
+        "[security]\ndefault = \"deny\"\n[console] trailing",
+        "[security]\ndefault = \"deny\"\n[console]\nstdout=true\0",
+        "\u{feff}[security]\ndefault=\"deny\"",
+    ] {
+        assert!(
+            Manifest::parse(source).is_err(),
+            "unexpected manifest acceptance: {source:?}"
+        );
+    }
+    assert!(Manifest::parse(&"#".repeat(16 * 1024 + 1)).is_err());
+}
