@@ -1536,3 +1536,221 @@ fn ordered_native_generic_dynamic_word_frames_and_sandbox() {
         )
     }
 }
+
+const NATIVE_TENANT: &str =
+    include_str!("../../examples/postgresql_native_tenant/derived_invoice.xeo");
+#[test]
+fn native_tenant_marker_is_sealed_and_only_exact_position() {
+    use db::{OrderedArgument as A, OrderedKind as K};
+    let app = db::parse_tenant_ordered_application(NATIVE_TENANT).unwrap();
+    assert!(app.is_tenant());
+    assert_eq!(app.steps().len(), 3);
+    assert!(app
+        .steps()
+        .iter()
+        .all(|s| s.arguments()[0] == A::TenantAuthority));
+    assert_eq!(app.steps()[1].arguments()[3], A::Slot(1));
+    assert_eq!(app.steps()[1].kind(), K::Insert);
+    assert!(db::is_tenant_ordered_application(NATIVE_TENANT).unwrap());
+    assert!(!db::is_ordered_application(NATIVE_TENANT).unwrap());
+    assert!(db::parse_ordered_application(NATIVE_TENANT).is_err());
+    assert!(db::parse_mixed_application(NATIVE_TENANT).is_err());
+    assert!(db::parse_write_application(NATIVE_TENANT).is_err());
+    for (a, b) in [
+        ("transaction db tenant plan", "transaction db plan"),
+        (
+            "authorizedTenant,InvoiceId",
+            "TenantId(\"07070707-0707-0707-0707-070707070707\"),InvoiceId",
+        ),
+        ("authorizedTenant,InvoiceId", "seed,InvoiceId"),
+        ("authorizedTenant,InvoiceId", "authorizedTenant(),InvoiceId"),
+        ("authorizedTenant,InvoiceId", "InvoiceId"),
+        (
+            "CustomerId(\"07070707-0707-0707-0707-070707070707\")",
+            "authorizedTenant",
+        ),
+        (
+            "let total=double(seed)",
+            "let authorizedTenant=double(seed)",
+        ),
+        ("double(seed)", "double(authorizedTenant)"),
+        (
+            "return cents+cents",
+            "let authorizedTenant=1 return cents+cents",
+        ),
+        ("fn double(cents", "fn authorizedTenant(cents"),
+        (
+            "fn double(cents:UInt64)",
+            "fn double(authorizedTenant:UInt64)",
+        ),
+        ("@tenantScoped ", ""),
+    ] {
+        let s = NATIVE_TENANT.replace(a, b);
+        assert_ne!(s, NATIVE_TENANT);
+        assert!(
+            db::parse_tenant_ordered_application(&s).is_err(),
+            "accepted {a}->{b}"
+        )
+    }
+    let moved = NATIVE_TENANT
+        .replace(
+            "find_invoice(tenant:TenantId,id:InvoiceId)",
+            "find_invoice(id:InvoiceId,tenant:TenantId)",
+        )
+        .replace(
+            "find_invoice,authorizedTenant,InvoiceId(\"09090909-0909-0909-0909-090909090909\")",
+            "find_invoice,InvoiceId(\"09090909-0909-0909-0909-090909090909\"),authorizedTenant",
+        )
+        .replace(
+            "find_invoice,authorizedTenant,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\")",
+            "find_invoice,InvoiceId(\"0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b\"),authorizedTenant",
+        );
+    let moved = db::parse_tenant_ordered_application(&moved).unwrap();
+    assert_eq!(moved.steps()[0].arguments()[1], A::TenantAuthority);
+    assert_ne!(moved.canonical_arguments(), app.canonical_arguments());
+}
+#[test]
+fn actual_native_tenant_v8_wire_authority_zero_and_catalog_refusal() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let fp = [0x48; 32];
+    let app = db::parse_tenant_ordered_application(NATIVE_TENANT).unwrap();
+    let asm = w::generate(&app, &fp);
+    let (_d, x) = compile(&asm);
+    let zero = [0; w::WORDS];
+    let words = |value: u64| {
+        let mut a = zero;
+        a[3] = value;
+        a
+    };
+    let run = |steps: &[(usize, [u64; w::WORDS], S, u64)], want: i32| {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut output = c.stdout.take().unwrap();
+        for (step, req, status, reply) in steps {
+            let mut b = [0; w::REQUEST_BYTES];
+            output.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::Tenant, &fp, *step, *req));
+            assert_eq!(&b[..8], b"XEOQ0008");
+            if *step == 4 {
+                assert_eq!(output.read(&mut [0; 1]).unwrap(), 0);
+            }
+            input
+                .write_all(&w::response_for(P::Tenant, &fp, *step, *status, *reply))
+                .unwrap();
+        }
+        drop(input);
+        let mut tail = Vec::new();
+        output.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(c.wait().unwrap().code(), Some(want));
+    };
+    let begin = (0, zero, S::Ack, 0);
+    for seed in [42, 43] {
+        run(
+            &[
+                begin,
+                (1, zero, S::Ack, seed),
+                (2, words(seed * 2), S::Ack, 0),
+                (3, zero, S::Ack, seed * 2),
+                (4, zero, S::Committed, 0),
+            ],
+            0,
+        )
+    }
+    run(&[(0, zero, S::CatalogRefused, 0)], 93);
+    run(&[(0, zero, S::RollbackUnconfirmed, 0)], 87);
+    run(
+        &[
+            begin,
+            (1, zero, S::Ack, 42),
+            (2, words(84), S::TenantMismatch, 0),
+        ],
+        94,
+    );
+    run(
+        &[
+            begin,
+            (1, zero, S::Ack, 42),
+            (2, words(84), S::Ack, 0),
+            (3, zero, S::Missing, 0),
+        ],
+        92,
+    );
+    run(&[begin, (1, zero, S::Ack, u64::MAX)], 70);
+    let mut mask = [false; w::WORDS];
+    mask[3] = true;
+    assert_eq!(
+        w::parse_request_for(
+            P::Tenant,
+            &fp,
+            2,
+            &w::request_for(P::Tenant, &fp, 2, words(84)),
+            &mask
+        ),
+        Some(words(84))
+    );
+    let mut bad = words(84);
+    bad[0] = 1;
+    assert!(w::parse_request_for(
+        P::Tenant,
+        &fp,
+        2,
+        &w::request_for(P::Tenant, &fp, 2, bad),
+        &mask
+    )
+    .is_none());
+    assert!(
+        w::parse_request(&fp, 2, &w::request_for(P::Tenant, &fp, 2, words(84)), &mask).is_none()
+    );
+    // V7 response magic cannot acknowledge v8 begin.
+    let mut c = Command::new(&x)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut req = [0; w::REQUEST_BYTES];
+    c.stdout.take().unwrap().read_exact(&mut req).unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(&w::response(&fp, 0, S::Ack, 0))
+        .unwrap();
+    assert_eq!(c.wait().unwrap().code(), Some(81));
+    // Same fixed kernel restrictions, even authority-position writes are only
+    // a frame; no arbitrary filesystem, network, or alternate descriptors.
+    for probe in [
+        "mov eax,41",
+        "mov eax,257",
+        "mov eax,59",
+        "mov eax,39",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest+48]\n mov edx,176",
+        "mov eax,1\n mov edi,2\n lea rsi,[rip+.Lrequest]\n mov edx,176",
+        "mov eax,1\n movabs rdi,4294967297\n lea rsi,[rip+.Lrequest]\n mov edx,176",
+        "mov eax,1\n mov edi,1\n lea rsi,[rip+.Lrequest]\n mov edx,56",
+        "mov eax,0\n xor edi,edi\n lea rsi,[rip+.Lresponse+1]\n mov edx,64",
+        "mov eax,3\n xor edi,edi",
+    ] {
+        let (_d, x) = compile(&asm.replace(
+            ".Lsandboxed:",
+            &format!(".Lsandboxed:\n {probe}\n syscall\n ud2"),
+        ));
+        let c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            c.wait_with_output().unwrap().status.signal(),
+            Some(31),
+            "probe {probe}"
+        );
+    }
+}

@@ -21,6 +21,8 @@ pub enum Status {
     Ack = 7,
     Serialization = 11,
     Missing = 12,
+    CatalogRefused = 13,
+    TenantMismatch = 14,
 }
 impl Status {
     pub fn exit_code(self) -> Option<i32> {
@@ -34,6 +36,8 @@ impl Status {
             Self::CommitUnknown => 88,
             Self::Serialization => 91,
             Self::Missing => 92,
+            Self::CatalogRefused => 93,
+            Self::TenantMismatch => 94,
             Self::Ack => return None,
         })
     }
@@ -49,13 +53,51 @@ impl Status {
             Self::Ack => "stage acknowledged; not committed",
             Self::Serialization => "serialization failure; rollback confirmed",
             Self::Missing => "required row missing; rollback confirmed",
+            Self::CatalogRefused => {
+                "tenant catalog refused before application work; rollback confirmed"
+            }
+            Self::TenantMismatch => "tenant authority mismatch; rollback confirmed",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Ordered,
+    Tenant,
+}
+impl Profile {
+    pub fn for_app(app: &OrderedApplication) -> Self {
+        if app.is_tenant() {
+            Self::Tenant
+        } else {
+            Self::Ordered
+        }
+    }
+    fn request_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Ordered => b"XEOQ0007",
+            Self::Tenant => b"XEOQ0008",
+        }
+    }
+    fn response_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Ordered => b"XEOR0007",
+            Self::Tenant => b"XEOR0008",
+        }
+    }
+}
 pub fn request(plan: &[u8; 32], step: usize, words: [u64; WORDS]) -> [u8; REQUEST_BYTES] {
+    request_for(Profile::Ordered, plan, step, words)
+}
+pub fn request_for(
+    profile: Profile,
+    plan: &[u8; 32],
+    step: usize,
+    words: [u64; WORDS],
+) -> [u8; REQUEST_BYTES] {
     let mut b = [0; REQUEST_BYTES];
-    b[..8].copy_from_slice(b"XEOQ0007");
+    b[..8].copy_from_slice(profile.request_magic());
     b[8..40].copy_from_slice(plan);
     b[40..48].copy_from_slice(&(step as u64).to_le_bytes());
     for (i, w) in words.iter().enumerate() {
@@ -64,6 +106,15 @@ pub fn request(plan: &[u8; 32], step: usize, words: [u64; WORDS]) -> [u8; REQUES
     b
 }
 pub fn parse_request(
+    plan: &[u8; 32],
+    step: usize,
+    frame: &[u8],
+    dynamic: &[bool; WORDS],
+) -> Option<[u64; WORDS]> {
+    parse_request_for(Profile::Ordered, plan, step, frame, dynamic)
+}
+pub fn parse_request_for(
+    profile: Profile,
     plan: &[u8; 32],
     step: usize,
     frame: &[u8],
@@ -79,15 +130,24 @@ pub fn parse_request(
             return None;
         }
     }
-    if frame != request(plan, step, words) {
+    if frame != request_for(profile, plan, step, words) {
         return None;
     }
     Some(words)
 }
 pub fn response(plan: &[u8; 32], step: usize, status: Status, word: u64) -> [u8; RESPONSE_BYTES] {
+    response_for(Profile::Ordered, plan, step, status, word)
+}
+pub fn response_for(
+    profile: Profile,
+    plan: &[u8; 32],
+    step: usize,
+    status: Status,
+    word: u64,
+) -> [u8; RESPONSE_BYTES] {
     assert!(word == 0 || status == Status::Ack);
     let mut b = [0; RESPONSE_BYTES];
-    b[..8].copy_from_slice(b"XEOR0007");
+    b[..8].copy_from_slice(profile.response_magic());
     b[8..40].copy_from_slice(plan);
     b[40..48].copy_from_slice(&(step as u64).to_le_bytes());
     b[48..56].copy_from_slice(&(status as u64).to_le_bytes());
@@ -133,6 +193,7 @@ fn canonical(s: &mut String, i: Integer, reg: &str) {
     writeln!(s, "  cmp {reg},r10\n  jne .Lprotocol_fail").unwrap();
 }
 pub fn generate(app: &OrderedApplication, plan: &[u8; 32]) -> String {
+    let profile = Profile::for_app(app);
     let mut s = String::from(
         r#".intel_syntax noprefix
 .section .text
@@ -187,10 +248,17 @@ _start:
   je .Lterminal_failure
   cmp r13,5
   je .Lterminal_failure
-  jmp .Lprotocol_fail
-.Lactions:
 "#,
     );
+    if app.is_tenant() {
+        s.push_str("  cmp r13,13\n  je .Lterminal_failure\n");
+    }
+    s.push_str("  jmp .Lprotocol_fail\n.Lactions:\n");
+    let mismatch = if app.is_tenant() {
+        "  cmp r13,14\n  je .Lterminal_failure\n"
+    } else {
+        ""
+    };
     for (a, action) in app.actions().iter().enumerate() {
         match *action {
             OrderedAction::Calculate {
@@ -227,7 +295,7 @@ _start:
                 }
                 s.push_str("  call .Lexchange\n");
                 if step.kind() == OrderedKind::Lookup {
-                    writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                    writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n{mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                     let slot = step.result_slot().unwrap();
                     let Scalar::Integer(i) = app.slots()[slot].scalar else {
                         unreachable!()
@@ -235,7 +303,7 @@ _start:
                     canonical(&mut s, i, "r14");
                     writeln!(s, "  mov [rip+.Lslots+{}],r14", slot * 8).unwrap();
                 } else {
-                    writeln!(s,"  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lack{a}\n  cmp r13,4\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
+                    writeln!(s,"  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lack{a}\n  cmp r13,4\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n{mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                 }
             }
         }
@@ -269,7 +337,13 @@ _start:
   je .Lserialization
   cmp r13,12
   je .Lmissing
-  lea edi,[r13+82]
+"#,
+    );
+    if app.is_tenant() {
+        s.push_str("  cmp r13,13\n  je .Lcatalog_refused\n  cmp r13,14\n  je .Ltenant_mismatch\n");
+    }
+    s.push_str(
+        r#"  lea edi,[r13+82]
   jmp .Lexit
 .Lserialization:
   mov edi,91
@@ -277,7 +351,13 @@ _start:
 .Lmissing:
   mov edi,92
   jmp .Lexit
-.Larithmetic_fail:
+"#,
+    );
+    if app.is_tenant() {
+        s.push_str(".Lcatalog_refused:\n  mov edi,93\n  jmp .Lexit\n.Ltenant_mismatch:\n  mov edi,94\n  jmp .Lexit\n");
+    }
+    s.push_str(
+        r#".Larithmetic_fail:
   mov edi,70
   jmp .Lexit
 .Lprepare:
@@ -396,7 +476,10 @@ _start:
         .unwrap()
     }
     s.push_str(".Lreply_prefix:\n");
-    bytes(&mut s, &response(plan, 0, Status::Ack, 0)[..40]);
+    bytes(
+        &mut s,
+        &response_for(profile, plan, 0, Status::Ack, 0)[..40],
+    );
     s.push_str(".balign 8\n.Lfilter:\n");
     let mut n = 0;
     fn emit(s: &mut String, n: &mut usize, code: u16, jt: u8, jf: u8, k: &str) {
@@ -431,7 +514,7 @@ _start:
     emit(&mut s, &mut n, 6, 0, 0, "0x80000000");
     writeln!(s,".balign 8\n.Lfilter_program:\n  .short {n}\n  .zero 6\n  .quad .Lfilter\n.section .data\n.balign 8\n.Lpollfd: .long 0\n.short 1,0\n.section .bss\n.balign 8\n.Lresponse: .zero 64\n.Lstat: .zero 144\n.Lslots: .zero 256\n.section .note.GNU-stack,\"\",@progbits").unwrap();
     s.push_str("\n.section .data\n.balign 8\n.Lrequest:\n");
-    bytes(&mut s, &request(plan, 0, [0; WORDS]));
+    bytes(&mut s, &request_for(profile, plan, 0, [0; WORDS]));
     s.push_str(&crate::codegen::db_calculation_fragments(
         app.calculations(),
     ));

@@ -1,0 +1,44 @@
+import std.db
+type TenantId = distinct UUID
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+
+@tenantScoped @table("customers")
+model Customer {
+    @tenantKey tenant_id: TenantId
+    @primary id: CustomerId
+    @unique email: String
+}
+
+@tenantScoped @table("invoices")
+model Invoice {
+    @tenantKey tenant_id: TenantId
+    @primary id: InvoiceId
+    @references(Customer.id) @index customer_id: CustomerId
+    cents: UInt64
+}
+
+lookup find_customer(tenant:TenantId,id:CustomerId) {
+    SELECT email FROM Customer WHERE tenant_id=:tenant AND id=:id
+}
+lookup find_invoice(tenant:TenantId,id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE tenant_id=:tenant AND id=:id
+}
+insert add_customer(tenant:TenantId,id:CustomerId,email:String) {
+    INSERT INTO Customer(tenant_id,id,email) VALUES(:tenant,:id,:email)
+}
+insert add_invoice(tenant:TenantId,id:InvoiceId,customer:CustomerId,cents:UInt64) {
+    INSERT INTO Invoice(tenant_id,id,customer_id,cents) VALUES(:tenant,:id,:customer,:cents)
+}
+
+fn double(cents:UInt64)->UInt64 {
+    return cents+cents
+}
+fn main() {
+    transaction db tenant plan {
+        let seed=db.lookupRequired(find_invoice,authorizedTenant,InvoiceId("09090909-0909-0909-0909-090909090909"))
+        let total=double(seed)
+        db.insert(add_invoice,authorizedTenant,InvoiceId("0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"),CustomerId("07070707-0707-0707-0707-070707070707"),total)
+        let saved=db.lookupRequired(find_invoice,authorizedTenant,InvoiceId("0b0b0b0b-0b0b-0b0b-0b0b-0b0b0b0b0b0b"))
+    }
+}

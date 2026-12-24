@@ -324,6 +324,18 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .parent()
         .ok_or_else(|| fail("invalid source parent"))?;
     let text = crate::policy::read_source(&source)?;
+    if db::is_tenant_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        return run_ordered_profile(
+            &source,
+            parent,
+            &text,
+            Path::new(&args[2]),
+            Path::new(&args[4]),
+            true,
+        );
+    }
     if db::is_ordered_application(&text).map_err(|d| d.render(&source.to_string_lossy(), &text))? {
         return run_ordered(
             &source,
@@ -711,14 +723,27 @@ fn parse_mixed_policy(raw: &[u8]) -> Result<MixedPolicy> {
         insert,
     })
 }
+enum OrderedIdentity {
+    Role(String),
+    Tenant { uuid: [u8; 16], canonical: String },
+}
 struct OrderedPolicy {
     port: u16,
     database: String,
-    role: String,
+    identity: OrderedIdentity,
     ca_sha256: String,
     steps: Vec<(db::OrderedKind, String)>,
 }
+#[cfg(test)]
 fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
+    parse_ordered_policy_for(raw, false)
+}
+fn parse_ordered_policy_for(raw: &[u8], tenant: bool) -> Result<OrderedPolicy> {
+    let expected_table = if tenant {
+        "[database.tenant_plan]"
+    } else {
+        "[database.plan]"
+    };
     let text = std::str::from_utf8(raw).map_err(|_| fail("invalid ordered manifest UTF-8"))?;
     if !text
         .bytes()
@@ -738,7 +763,7 @@ fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
         if line.is_empty() {
             continue;
         }
-        if matches!(line, "[security]" | "[database.plan]") {
+        if line == "[security]" || line == expected_table {
             if !tables.insert(line) {
                 return Err(fail("duplicate ordered manifest table"));
             }
@@ -749,14 +774,11 @@ fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
             .split_once('=')
             .ok_or_else(|| fail("invalid ordered manifest assignment"))?;
         let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
-        if !matches!(
-            (section, k),
-            ("[security]", "default")
-                | (
-                    "[database.plan]",
-                    "port" | "database" | "role" | "ca_sha256" | "steps"
-                )
-        ) {
+        let approved_key = (section == "[security]" && k == "default")
+            || (section == expected_table
+                && (matches!(k, "port" | "database" | "ca_sha256" | "steps")
+                    || k == if tenant { "tenant_id" } else { "role" }));
+        if !approved_key {
             return Err(fail("unknown ordered manifest key or mixed capability"));
         }
         if fields.insert(k, v).is_some() {
@@ -832,10 +854,41 @@ fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
     {
         return Err(fail("ordered manifest must approve both kinds"));
     }
+    let identity = if tenant {
+        let id = fields["tenant_id"]
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| fail("exact canonical tenant UUID literal required"))?;
+        let bytes = id.as_bytes();
+        if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|&i| bytes[i] != b'-') {
+            return Err(fail("exact canonical tenant UUID literal required"));
+        }
+        let mut compact = String::new();
+        for (i, &b) in bytes.iter().enumerate() {
+            if [8, 13, 18, 23].contains(&i) {
+                continue;
+            }
+            if !b.is_ascii_digit() && !matches!(b, b'a'..=b'f') {
+                return Err(fail("exact lowercase tenant UUID required"));
+            }
+            compact.push(b as char);
+        }
+        let mut uuid = [0; 16];
+        for (i, b) in uuid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16)
+                .map_err(|_| fail("invalid tenant UUID"))?
+        }
+        OrderedIdentity::Tenant {
+            uuid,
+            canonical: id.into(),
+        }
+    } else {
+        OrderedIdentity::Role(literal(fields["role"])?)
+    };
     Ok(OrderedPolicy {
         port,
         database: literal(fields["database"])?,
-        role: literal(fields["role"])?,
+        identity,
         ca_sha256,
         steps,
     })
@@ -1253,11 +1306,25 @@ fn run_ordered(
     ca_path: &Path,
     secret_path: &Path,
 ) -> Result<i32> {
-    let app = db::parse_ordered_application(text)
-        .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    run_ordered_profile(source, parent, text, ca_path, secret_path, false)
+}
+fn run_ordered_profile(
+    source: &Path,
+    parent: &Path,
+    text: &str,
+    ca_path: &Path,
+    secret_path: &Path,
+    tenant: bool,
+) -> Result<i32> {
+    let app = if tenant {
+        db::parse_tenant_ordered_application(text)
+    } else {
+        db::parse_ordered_application(text)
+    }
+    .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let (_, raw) =
         crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
-    let policy = parse_ordered_policy(&raw)?;
+    let policy = parse_ordered_policy_for(&raw, tenant)?;
     if policy.steps.len() != app.steps().len()
         || policy
             .steps
@@ -1277,6 +1344,14 @@ fn run_ordered(
                 .map(|(p, a)| match a {
                     db::OrderedArgument::Literal(v) => bind_write_value(&p.ty, v).map(Some),
                     db::OrderedArgument::Slot(_) => Ok(None),
+                    db::OrderedArgument::TenantAuthority => match &policy.identity {
+                        OrderedIdentity::Tenant { uuid, .. } => {
+                            TypedValue::new(&p.ty, Value::Uuid(*uuid))
+                                .map(Some)
+                                .map_err(|_| fail("invalid tenant authority bind type"))
+                        }
+                        _ => Err(fail("tenant marker requires separately approved tenant")),
+                    },
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -1296,15 +1371,30 @@ fn run_ordered(
             db::OrderedKind::Insert => xeo_postgres::StepSpec::Insert(n),
         })
         .collect::<Vec<_>>();
-    let approval = xeo_postgres::ApprovedTransactionPlan::new(
-        policy.port,
-        &policy.database,
-        &policy.role,
-        &ca,
-        app.schema(),
-        &specs,
-    )
-    .map_err(|_| fail("invalid approved ordered endpoint or plans"))?;
+    let approval = match &policy.identity {
+        OrderedIdentity::Role(role) => ordered::Approval::Ordinary(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved ordered endpoint or plans"))?,
+        ),
+        OrderedIdentity::Tenant { uuid, .. } => ordered::Approval::Tenant(
+            xeo_postgres::ApprovedTenantPlan::new(
+                policy.port,
+                &policy.database,
+                &ca,
+                &xeo_postgres::AuthorizedTenant::new(*uuid),
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved tenant endpoint or plans"))?,
+        ),
+    };
     let mut bytes = snapshot(secret_path, 4098, true)?;
     while matches!(bytes.last(), Some(b'\n' | b'\r')) {
         bytes.pop();
@@ -1338,7 +1428,10 @@ fn run_ordered(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let canonical=format!("xeo-db-broker-v7\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-ordered-native\n",policy.port,policy.database,policy.role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?);
+    let canonical=match &policy.identity{
+        OrderedIdentity::Role(role)=>format!("xeo-db-broker-v7\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-ordered-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Tenant{uuid,canonical}=>format!("xeo-db-broker-v8\nhost=127.0.0.1\nport={}\ndatabase={}\ntenant_id={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-tenant-native\n",policy.port,policy.database,canonical,xeo_postgres::AuthorizedTenant::new(*uuid).role_name(),policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?)
+    };
     let plan_file = stage.0.join("plan");
     fs::write(&plan_file, canonical).map_err(|_| fail("cannot stage ordered plan"))?;
     let h = digest(&plan_file)?;
@@ -1387,6 +1480,42 @@ fn run_ordered(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_tenant_manifest_has_no_role_override_and_exact_uuid() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.tenant_plan]\nport=55433\ndatabase=\"fixture\"\nca_sha256=\"{}\"\ntenant_id=\"01234567-89ab-cdef-0123-456789abcdef\"\nsteps=[\"lookup:invoice\",\"insert:add\",\"lookup:invoice\"]\n","a".repeat(64));
+        let p = super::parse_ordered_policy_for(base.as_bytes(), true).unwrap();
+        let super::OrderedIdentity::Tenant { uuid, canonical } = p.identity else {
+            panic!("wrong identity")
+        };
+        assert_eq!(canonical, "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(
+            uuid,
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ]
+        );
+        assert!(super::parse_ordered_policy_for(base.as_bytes(), false).is_err());
+        for bad in [
+            base.replace("[database.tenant_plan]", "[database.plan]"),
+            base.replace("tenant_id=", "role="),
+            format!("{base}role=\"writer\"\n"),
+            base.replace("89ab", "89AB"),
+            base.replace("01234567-89ab", "0123456789ab"),
+            base.replace("abcdef\"", "abcdeX\""),
+            base.replace("tenant_id=\"", "tenant_id="),
+            base.replace("insert:add", "lookup:add"),
+            format!("{base}[network]\nallow=true\n"),
+            format!("{base}[database.primary]\nquery=\"other\"\n"),
+            format!("{base}tenant_id=\"01234567-89ab-cdef-0123-456789abcdef\"\n"),
+        ] {
+            assert!(
+                super::parse_ordered_policy_for(bad.as_bytes(), true).is_err(),
+                "accepted {bad}"
+            )
+        }
+    }
+
     #[test]
     fn ordered_policy_exact_bounded_repeated_sequence() {
         let base=format!("[security]\ndefault=\"deny\"\n[database.plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"lookup:rate\", \"lookup:rate\", \"insert:invoice\"]\n","a".repeat(64));

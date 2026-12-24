@@ -12,20 +12,27 @@ use xeo_compiler::{
     db_ordered_child::{self as wire, Status},
 };
 use xeo_postgres::{
-    begin_transaction_plan, ApprovedTransactionPlan, MixedFailure as F, OwnedTransactionPlan,
-    Password, PlanError as E, RollbackCertainty as R, TypedValue,
+    begin_tenant_plan, begin_transaction_plan, ApprovedTenantPlan, ApprovedTransactionPlan,
+    MixedFailure as F, OwnedTransactionPlan, Password, PlanError as E, PlanReceipt,
+    RollbackCertainty as R, RollbackReceipt, TenantTransactionPlan, TypedValue,
 };
 enum ReceiveError {
     Eof,
     Invalid,
 }
 struct Pipes {
+    profile: wire::Profile,
     input: Option<ChildStdin>,
     output: ChildStdout,
 }
 impl Pipes {
+    #[cfg(test)]
     fn new(child: &mut ChildGuard) -> Result<Self> {
+        Self::new_for(child, wire::Profile::Ordered)
+    }
+    fn new_for(child: &mut ChildGuard, profile: wire::Profile) -> Result<Self> {
         Ok(Self {
+            profile,
             input: Some(
                 child
                     .0
@@ -69,8 +76,8 @@ impl Pipes {
                 return Err(ReceiveError::Invalid);
             }
         }
-        let word =
-            wire::parse_request(plan, step, &data[..n], dynamic).ok_or(ReceiveError::Invalid)?;
+        let word = wire::parse_request_for(self.profile, plan, step, &data[..n], dynamic)
+            .ok_or(ReceiveError::Invalid)?;
         if terminal {
             // No COMMIT until exact final phase frame AND request EOF.
             wait_input(self.output.as_raw_fd(), deadline).map_err(|_| ReceiveError::Invalid)?;
@@ -117,7 +124,7 @@ impl Pipes {
             .as_mut()
             .ok_or_else(|| fail("missing staged child response pipe"))?;
         input
-            .write_all(&wire::response(plan, step, status, word))
+            .write_all(&wire::response_for(self.profile, plan, step, status, word))
             .map_err(|_| fail("staged child response pipe failed"))?;
         if terminal {
             self.input.take();
@@ -200,6 +207,14 @@ fn operation_status(e: E, kind: Option<OrderedKind>) -> Status {
             cleanup_confirmed: true,
         } => Status::BeginFailed,
         E::CommitUnknown => Status::CommitUnknown,
+        E::TenantCatalog {
+            rollback: R::Confirmed,
+            ..
+        } => Status::CatalogRefused,
+        E::Operation {
+            failure,
+            rollback: R::Confirmed,
+        } if failure.reason == F::TenantMismatch => Status::TenantMismatch,
         E::Operation {
             failure,
             rollback: R::Confirmed,
@@ -229,7 +244,57 @@ fn operation_status(e: E, kind: Option<OrderedKind>) -> Status {
         _ => Status::RollbackUnconfirmed,
     }
 }
-fn cleanup(tx: OwnedTransactionPlan, trap: bool) -> i32 {
+/// Shared generic/tenant broker state machine; no separate transaction
+/// implementation, and no way to convert between the two authority kinds.
+pub(super) enum Approval {
+    Ordinary(ApprovedTransactionPlan),
+    Tenant(ApprovedTenantPlan),
+}
+enum Transaction {
+    Ordinary(OwnedTransactionPlan),
+    Tenant(TenantTransactionPlan),
+}
+impl Approval {
+    fn begin(&self, password: &Password) -> std::result::Result<Transaction, E> {
+        match self {
+            Self::Ordinary(a) => begin_transaction_plan(a, password).map(Transaction::Ordinary),
+            Self::Tenant(a) => begin_tenant_plan(a, password).map(Transaction::Tenant),
+        }
+    }
+    fn profile(&self) -> wire::Profile {
+        match self {
+            Self::Ordinary(_) => wire::Profile::Ordered,
+            Self::Tenant(_) => wire::Profile::Tenant,
+        }
+    }
+}
+impl Transaction {
+    fn lookup_next(&mut self, p: &[TypedValue]) -> std::result::Result<TypedValue, E> {
+        match self {
+            Self::Ordinary(t) => t.lookup_next(p),
+            Self::Tenant(t) => t.lookup_next(p),
+        }
+    }
+    fn insert_next(&mut self, p: &[TypedValue]) -> std::result::Result<(), E> {
+        match self {
+            Self::Ordinary(t) => t.insert_next(p),
+            Self::Tenant(t) => t.insert_next(p),
+        }
+    }
+    fn commit(self) -> std::result::Result<PlanReceipt, E> {
+        match self {
+            Self::Ordinary(t) => t.commit(),
+            Self::Tenant(t) => t.commit(),
+        }
+    }
+    fn rollback(self) -> std::result::Result<RollbackReceipt, E> {
+        match self {
+            Self::Ordinary(t) => t.rollback(),
+            Self::Tenant(t) => t.rollback(),
+        }
+    }
+}
+fn cleanup(tx: Transaction, trap: bool) -> i32 {
     if tx.rollback().is_ok() {
         if trap {
             eprintln!("error[DB-017]: native calculation arithmetic failure; rollback confirmed before any COMMIT (status 70; no automatic retry)");
@@ -261,12 +326,31 @@ pub(super) fn run(
     child: &mut ChildGuard,
     fp: &[u8; 32],
     hash: &str,
-    approved: &ApprovedTransactionPlan,
+    approved: &Approval,
     password: &Password,
     app: &OrderedApplication,
     static_args: Vec<Vec<Option<TypedValue>>>,
 ) -> Result<i32> {
-    let mut p = Pipes::new(child)?;
+    let profile = wire::Profile::for_app(app);
+    if profile != approved.profile() {
+        return Err(fail(
+            "ordered authority/profile mismatch; no transaction dispatched",
+        ));
+    }
+    if static_args.len() != app.steps().len()
+        || static_args.iter().zip(app.steps()).any(|(args, step)| {
+            args.len() != step.arguments().len()
+                || args
+                    .iter()
+                    .zip(step.arguments())
+                    .any(|(v, a)| v.is_some() == matches!(a, OrderedArgument::Slot(_)))
+        })
+    {
+        return Err(fail(
+            "ordered argument mask mismatch; no transaction dispatched",
+        ));
+    }
+    let mut p = Pipes::new_for(child, profile)?;
     if p.receive(child, fp, 0, &[false; wire::WORDS], false)
         .is_err()
     {
@@ -274,7 +358,7 @@ pub(super) fn run(
             "invalid ordered begin request; no transaction dispatched",
         ));
     }
-    let mut tx = match begin_transaction_plan(approved, password) {
+    let mut tx = match approved.begin(password) {
         Ok(t) => t,
         Err(e) => {
             return Ok(terminal(
@@ -470,6 +554,70 @@ mod tests {
             let mut p = Pipes::new(&mut c).unwrap();
             assert!(p.receive(&mut c, &fp, step, &m, terminal).is_err());
         }
+    }
+    #[test]
+    fn tenant_frame_authority_and_unused_words_are_zero_and_profile_bound() {
+        let fp = [9; 32];
+        let zero = [0; wire::WORDS];
+        let mut mask = [false; wire::WORDS];
+        mask[3] = true;
+        let mut dynamic = zero;
+        dynamic[3] = 84;
+        let mut c = standin(
+            &wire::request_for(wire::Profile::Tenant, &fp, 2, dynamic),
+            false,
+        );
+        let mut p = Pipes::new_for(&mut c, wire::Profile::Tenant).unwrap();
+        assert_eq!(p.receive(&mut c, &fp, 2, &mask, false).ok(), Some(dynamic));
+        let mut bad = dynamic;
+        bad[0] = 1;
+        let mut extra = wire::request_for(wire::Profile::Tenant, &fp, 4, zero).to_vec();
+        extra.push(1);
+        for (bytes, step, m, terminal, close) in [
+            (
+                wire::request_for(wire::Profile::Tenant, &fp, 2, bad).to_vec(),
+                2,
+                mask,
+                false,
+                false,
+            ),
+            (
+                wire::request(&fp, 2, dynamic).to_vec(),
+                2,
+                mask,
+                false,
+                false,
+            ),
+            (
+                wire::request_for(wire::Profile::Tenant, &fp, 3, dynamic).to_vec(),
+                2,
+                mask,
+                false,
+                false,
+            ),
+            (
+                wire::request_for(wire::Profile::Tenant, &fp, 4, zero).to_vec(),
+                4,
+                [false; wire::WORDS],
+                true,
+                false,
+            ),
+            (extra, 4, [false; wire::WORDS], true, true),
+        ] {
+            let mut c = standin(&bytes, close);
+            let mut p = Pipes::new_for(&mut c, wire::Profile::Tenant).unwrap();
+            assert!(p.receive(&mut c, &fp, step, &m, terminal).is_err());
+        }
+        let e = E::TenantCatalog {
+            reason: xeo_postgres::TenantCatalogError::Policy,
+            rollback: R::Confirmed,
+        };
+        assert_eq!(operation_status(e, None), Status::CatalogRefused);
+        let e = E::TenantCatalog {
+            reason: xeo_postgres::TenantCatalogError::Policy,
+            rollback: R::Unconfirmed,
+        };
+        assert_eq!(operation_status(e, None), Status::RollbackUnconfirmed);
     }
     #[test]
     fn ordered_status_protects_confirmed_vs_unknown() {

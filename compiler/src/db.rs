@@ -2937,6 +2937,8 @@ pub enum OrderedKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrderedArgument {
+    /// Host-only tenant authorization; no runtime child value.
+    TenantAuthority,
     Literal(WriteValue),
     Slot(usize),
 }
@@ -2974,6 +2976,7 @@ pub enum OrderedAction {
     },
 }
 pub struct OrderedApplication {
+    tenant: bool,
     schema: Schema,
     steps: Vec<OrderedStep>,
     actions: Vec<OrderedAction>,
@@ -2981,6 +2984,9 @@ pub struct OrderedApplication {
     calculations: Vec<CheckedHandler>,
 }
 impl OrderedApplication {
+    pub fn is_tenant(&self) -> bool {
+        self.tenant
+    }
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
@@ -3008,7 +3014,11 @@ impl OrderedApplication {
             field(o, t.name().as_bytes());
             field(o, t.scalar.logical_name().as_bytes());
         }
-        let mut o = b"xeo-ordered-arguments-v1\0".to_vec();
+        let mut o = if self.tenant {
+            b"xeo-ordered-arguments-v2\0".to_vec()
+        } else {
+            b"xeo-ordered-arguments-v1\0".to_vec()
+        };
         number(&mut o, self.slots.len());
         for t in &self.slots {
             ty(&mut o, t)
@@ -3030,6 +3040,7 @@ impl OrderedApplication {
             for (parameter, arg) in step.parameters.iter().zip(&step.arguments) {
                 ty(&mut o, &parameter.ty);
                 match arg {
+                    OrderedArgument::TenantAuthority => o.push(5),
                     OrderedArgument::Slot(n) => {
                         o.push(4);
                         number(&mut o, *n)
@@ -3081,6 +3092,10 @@ pub fn is_ordered_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
     Ok(schema_tokens(&tokens)&&tokens.windows(3).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..}] if a=="transaction"&&b=="db"&&c=="plan")))
 }
+pub fn is_tenant_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(4).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..}] if a=="transaction"&&b=="db"&&c=="tenant"&&d=="plan")))
+}
 fn ordered_literal(
     (name, v): (String, RawWriteValue),
     ty: &LogicalType,
@@ -3119,6 +3134,12 @@ fn ordered_literal(
     Ok(v)
 }
 pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(source, false)
+}
+pub fn parse_tenant_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(source, true)
+}
+fn parse_ordered_profile(source: &str, tenant: bool) -> Result<OrderedApplication> {
     let tokens = lex_bounded(source)?;
     let bad = |m: &str| err("DB-017", m, 0..0);
     if !schema_tokens(&tokens) {
@@ -3128,11 +3149,19 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
         .iter()
         .position(|t| t.kind == T::Fn)
         .ok_or_else(|| bad("terminal main required"))?;
+    let marker = |t: &Token| matches!(&t.kind,T::Ident(n) if n=="authorizedTenant");
+    if tenant && tokens[..first].iter().any(marker) {
+        return Err(bad(
+            "authorizedTenant is reserved for exact tenant plan bind positions",
+        ));
+    }
     let mut st = tokens[..first].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
-    if schema.is_tenant_scoped() {
-        return Err(bad("tenant-aware native execution is not supported"));
+    if schema.is_tenant_scoped() != tenant {
+        return Err(bad(
+            "tenant schema requires explicit tenant plan; ordinary schema requires ordinary plan",
+        ));
     }
     if !schema.queries.is_empty() {
         return Err(bad(
@@ -3167,6 +3196,11 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
             return Err(bad("maximum four calculation functions"));
         }
         let (f, instances, end) = crate::parser::parse_function_at(p.tokens.clone(), p.i)?;
+        if tenant && p.tokens[p.i..end].iter().any(marker) {
+            return Err(bad(
+                "authorizedTenant cannot occur in a calculation declaration or body",
+            ));
+        }
         if f.args.len() != 1 || functions.iter().any(|(h, _, _)| h.name() == f.name) {
             return Err(bad("unique calculation with one parameter required"));
         }
@@ -3184,6 +3218,9 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
     p.expect(&T::LBrace, "'{'")?;
     p.keyword("transaction")?;
     p.keyword("db")?;
+    if tenant {
+        p.keyword("tenant")?;
+    }
     p.keyword("plan")?;
     p.expect(&T::LBrace, "'{'")?;
     let mut steps = Vec::new();
@@ -3200,7 +3237,7 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
         }
         let binding = if p.eat(&T::Let) {
             let n = p.ident()?.0;
-            if !logical_name(&n) || names.contains_key(&n) {
+            if !logical_name(&n) || names.contains_key(&n) || (tenant && n == "authorizedTenant") {
                 return Err(bad("unique immutable slot name required"));
             }
             p.expect(&T::Eq, "'='")?;
@@ -3214,58 +3251,80 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
             let method = p.ident()?.0;
             p.expect(&T::LParen, "'('")?;
             let name = p.ident()?.0;
-            let (kind, parameters, result) = match (method.as_str(), binding.as_ref()) {
-                ("lookupRequired", Some(_)) => {
-                    let q = schema
-                        .lookups
-                        .iter()
-                        .find(|q| q.name() == name)
-                        .ok_or_else(|| bad("unknown lookup plan"))?;
-                    let ty = q.projection()[0].ty.clone();
-                    if !matches!(ty.scalar, Scalar::Integer(_)) {
-                        return Err(bad(
-                            "native lookup result must be integer or nominal integer",
-                        ));
+            let (kind, parameters, result, tenant_parameter) =
+                match (method.as_str(), binding.as_ref()) {
+                    ("lookupRequired", Some(_)) => {
+                        let q = schema
+                            .lookups
+                            .iter()
+                            .find(|q| q.name() == name)
+                            .ok_or_else(|| bad("unknown lookup plan"))?;
+                        let ty = q.projection()[0].ty.clone();
+                        if !matches!(ty.scalar, Scalar::Integer(_)) {
+                            return Err(bad(
+                                "native lookup result must be integer or nominal integer",
+                            ));
+                        }
+                        found_lookup = true;
+                        (
+                            OrderedKind::Lookup,
+                            q.parameters().to_vec(),
+                            Some(ty),
+                            q.tenant_parameter(),
+                        )
                     }
-                    found_lookup = true;
-                    (OrderedKind::Lookup, q.parameters().to_vec(), Some(ty))
-                }
-                ("insert", None) => {
-                    let q = schema
-                        .inserts
-                        .iter()
-                        .find(|q| q.name() == name)
-                        .ok_or_else(|| bad("unknown INSERT plan"))?;
-                    found_insert = true;
-                    (OrderedKind::Insert, q.parameters().to_vec(), None)
-                }
-                _ => {
-                    return Err(bad(
-                        "lookup must bind a slot, INSERT must be a standalone ordered action",
-                    ))
-                }
-            };
+                    ("insert", None) => {
+                        let q = schema
+                            .inserts
+                            .iter()
+                            .find(|q| q.name() == name)
+                            .ok_or_else(|| bad("unknown INSERT plan"))?;
+                        found_insert = true;
+                        (
+                            OrderedKind::Insert,
+                            q.parameters().to_vec(),
+                            None,
+                            q.tenant_parameter(),
+                        )
+                    }
+                    _ => {
+                        return Err(bad(
+                            "lookup must bind a slot, INSERT must be a standalone ordered action",
+                        ))
+                    }
+                };
             if steps.len() >= MAX_ORDERED_DB_STEPS {
                 return Err(bad("maximum sixteen database steps"));
             }
+            if tenant_parameter.is_some() != tenant {
+                return Err(bad("plan lacks exact tenant authority position"));
+            }
             let mut arguments = Vec::new();
-            for param in &parameters {
+            for (index, param) in parameters.iter().enumerate() {
                 p.expect(&T::Comma, "','")?;
-                if matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::LParen)) {
-                    arguments.push(OrderedArgument::Literal(ordered_literal(
-                        p.mixed_value()?,
-                        &param.ty,
-                        &mut total,
-                    )?));
+                if tenant_parameter == Some(index) {
+                    p.keyword("authorizedTenant")?;
+                    arguments.push(OrderedArgument::TenantAuthority);
                 } else {
-                    let n = p.ident()?.0;
-                    let slot = *names
-                        .get(&n)
-                        .ok_or_else(|| bad("undefined prior immutable slot"))?;
-                    if slots[slot] != param.ty {
-                        return Err(bad("slot exact logical parameter type mismatch"));
+                    if tenant && marker(p.current()) {
+                        return Err(bad("authorizedTenant only allowed at compiler-recorded tenant bind position"));
                     }
-                    arguments.push(OrderedArgument::Slot(slot));
+                    if matches!(p.tokens.get(p.i + 1).map(|t| &t.kind), Some(T::LParen)) {
+                        arguments.push(OrderedArgument::Literal(ordered_literal(
+                            p.mixed_value()?,
+                            &param.ty,
+                            &mut total,
+                        )?));
+                    } else {
+                        let n = p.ident()?.0;
+                        let slot = *names
+                            .get(&n)
+                            .ok_or_else(|| bad("undefined prior immutable slot"))?;
+                        if slots[slot] != param.ty {
+                            return Err(bad("slot exact logical parameter type mismatch"));
+                        }
+                        arguments.push(OrderedArgument::Slot(slot));
+                    }
                 }
             }
             p.expect(&T::RParen, "')'")?;
@@ -3323,6 +3382,7 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
         return Err(bad("unused calculation declaration"));
     }
     Ok(OrderedApplication {
+        tenant,
         schema,
         steps,
         actions,
