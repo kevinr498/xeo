@@ -268,7 +268,7 @@ def elf_copy(src,guest,dest,tools,loader,manifest):
     output=call([loader,"--list","--library-path",library_path(tools),src],
                 env={"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL":"C"})
     for line in output.splitlines():
-        if "linux-vdso" in line:continue
+        if "linux-vdso" in line or line.strip()=="statically linked":continue
         require("not found" not in line,"missing guest library dependency")
         m=re.match(r"\s*(\S+)\s+=>\s+(/\S+)\s+\(",line)
         if m:
@@ -319,7 +319,7 @@ def module_tree(tools,krel,guest,manifest):
     deps={}
     for line in (module_dir/"modules.dep").read_text().splitlines():
         a,b=line.split(":",1);deps[a]=b.split()
-    need=("veth","nf_tables","nf_conntrack","nf_nat","nft_ct","nft_masq","nft_chain_nat")
+    need=("veth","nf_tables","nf_conntrack","nf_nat","nft_ct","nft_masq","nft_chain_nat","nf_conntrack_netlink","af_packet")
     builtin=(module_dir/"modules.builtin").read_text().splitlines()
     chosen=set()
     def modname(p):return Path(p).name.split(".ko",1)[0].replace("-","_")
@@ -389,7 +389,10 @@ def build_guest(work,apt,provision,plan,host):
     guest_names=["busybox-static","coreutils","util-linux","iproute2","nftables","kmod","netbase","libc6",
                  "libnftables1","libnftnl11","libmnl0","libjansson4","libgmp10","libxtables12",
                  "libedit2","libbpf1","libelf1t64","libcap2","libselinux1","libzstd1","libpcre2-8-0",
-                 "libkmod2","liblzma5","libzstd1","libssl3t64","libgcc-s1","libstdc++6"]
+                 "libkmod2","liblzma5","libzstd1","libssl3t64","libgcc-s1","libstdc++6",
+                 "python3.12-minimal","libpython3.12-minimal","libpython3.12-stdlib",
+                 "python3.12","libpython3.12t64","libbz2-1.0","zlib1g","libffi8","libexpat1",
+                 "tcpdump","libpcap0.8t64","conntrack","libnetfilter-conntrack3","libnfnetlink0"]
     apt.extract(kernel_names+guest_names,tools)
     kernel=locate(tools,f"boot/vmlinuz-{krel}")
     require(kernel.stat().st_size>1024*1024,"official signed kernel image missing")
@@ -412,9 +415,34 @@ def build_guest(work,apt,provision,plan,host):
         "usr/bin/timeout":locate(tools,"usr/bin/timeout","bin/timeout"),
         "usr/bin/sha256sum":locate(tools,"usr/bin/sha256sum","bin/sha256sum"),
         "usr/bin/kmod":locate(tools,"usr/bin/kmod","bin/kmod"),
+        "usr/bin/python3.12":locate(tools,"usr/bin/python3.12"),
+        "usr/sbin/tcpdump":locate(tools,"usr/sbin/tcpdump","usr/bin/tcpdump"),
+        "usr/sbin/conntrack":locate(tools,"usr/sbin/conntrack","usr/bin/conntrack"),
+        "usr/bin/env":locate(tools,"usr/bin/env","bin/env"),
         "usr/bin/xeo-gateway-provision":provision,
     }
     for dest,src in sources.items():elf_copy(src,guest,dest,tools,loader,manifest)
+    (guest/"usr/bin/python3").symlink_to("python3.12")
+    (guest/"usr/bin/cat").symlink_to("../../bin/busybox")
+    (guest/"usr/bin/readlink").symlink_to("../../bin/busybox")
+    # Reuse the previously actual-hosted fixture's exact bounded echo,
+    # route and packet capture functions with signed package Python only.
+    stdlib=confined_path(tools,"usr/lib/python3.12")
+    require(stat.S_ISDIR(stdlib.lstat().st_mode),"signed Python stdlib unavailable")
+    shutil.copytree(stdlib,guest/"usr/lib/python3.12",symlinks=True)
+    # All currently imported extension modules of the existing bounded
+    # fixture and common supported Python variants. Dependencies are
+    # copied with exact hashes, not a host Python environment.
+    needed={"_bisect","_blake2","_bz2","_hashlib","_json","_lzma","_posixsubprocess",
+            "_random","_sha2","_sha256","_sha512","_socket","array","fcntl","math","select",
+            "zlib","_struct","binascii","_datetime","_decimal","unicodedata","_opcode","_typing"}
+    for ext in sorted((stdlib/"lib-dynload").glob("*.so")):
+        if ext.name.split(".")[0] in needed:
+            elf_copy(confined_path(tools,ext.relative_to(tools)),guest,
+                     str(ext.relative_to(tools)),tools,loader,manifest)
+    (guest/"fixture").mkdir()
+    copy_bytes(HERE/"gateway_kernel_fixture.py",guest/"fixture/gateway_kernel_fixture.py")
+    copy_bytes(SCRIPTS/"guest-traffic.py",guest/"fixture/guest-traffic.py")
     (guest/"usr/sbin/modprobe").symlink_to("../bin/kmod")
     (guest/"sbin/modprobe").symlink_to("../usr/bin/kmod")
     # Standard numeric resolution only; no DNS or external network.
@@ -537,6 +565,104 @@ def semantic_nft(j):
         "tables":sorted(tables,key=lambda r:r["family"]),
         "chains":sorted(chains,key=lambda r:r["family"]),
         "rules":[[list(key),value] for key,value in sorted(rules.items())]})
+def validate_traffic(t,installed,apply_receipt,verify_receipt,ns,configured):
+    # Independent host oracle for the exact synthetic fixture, not a generic
+    # forwarding proof or independent live kernel state outside the guest.
+    require(t["status"]=="passed" and t["phase"]=="guest-forwarding-disabled-verified"
+            and t["scope"]=="isolated-guest-fixture-only"
+            and t["fixture_ipv4_activation_attempted"] is True
+            and t["forwarding_shutdown_confirmed"] is True,
+            "guest traffic or verified shutdown missing")
+    for field in ("deployment_ready","conntrack_limit_enforced","production_activation","ipv6_activation_attempted"):
+        require(t[field] is False,"guest traffic overclaimed authority")
+    require(t["active_forwarding"]==["1","0"] and t["forwarding_after"]==["0","0"]
+            and t["rp_filter_active"]==["0"]*4,"guest IPv4-only activation/shutdown evidence mismatch")
+    guest_ns=t["guest_namespaces"]
+    require(set(guest_ns)=={"outer","gateway","lan","wan"} and guest_ns["outer"]==ns[0]
+            and guest_ns["gateway"]==ns[1] and len(set(guest_ns.values()))==4
+            and all(re.fullmatch(r"net:\[[0-9]+\]",x) for x in guest_ns.values()),
+            "synthetic LAN/WAN namespace identity evidence mismatch")
+    require(canonical_json(t["prior_apply_receipt"])==canonical_json(apply_receipt),
+            "guest traffic not bound to actual native inactive install")
+    for key in ("native_before","native_immediately_before_activation","native_active","native_after"):
+        require(canonical_json(t[key])==canonical_json(verify_receipt),
+                "independent native exact readback evidence mismatch")
+    for key in ("rules_before","rules_active","rules_after"):
+        require(canonical_json(t[key])==canonical_json(installed["nft"])
+                and semantic_nft(t[key])==semantic_nft(strict_json(REFERENCE.read_bytes())),
+                "guest traffic rules differ from admitted native installed AST")
+    expected_network={k:v for k,v in installed.items() if k!="nft"}
+    for key in ("network_before","network_active","network_after"):
+        require(canonical_json(t[key])==canonical_json(expected_network),"guest topology changed during activation")
+    others={"outer":["0","0"],"lan":["0","0"],"wan":["0","0"]}
+    require(t["other_forwarding_before"]==others==t["other_forwarding_after"],
+            "other guest namespaces forwarding changed")
+    global_values=dict(zip(("nf_conntrack_max","nf_conntrack_buckets","nf_conntrack_expect_max"),configured))
+    for key in ("global_before","global_active","global_after"):
+        require(canonical_json(t[key])==canonical_json(global_values),"guest global settings changed")
+    require(type(t["count_before_activation"]) is int and t["count_before_activation"]==0
+            and type(t["count_after_positive"]) is int and 0<t["count_after_positive"]<=4096
+            and type(t["count_after_denials"]) is int and 0<=t["count_after_denials"]<=4096,
+            "observed synthetic conntrack counts mismatch")
+    ready={"tcp-allowed","udp-allowed","tcp-port-denied","udp-port-denied","peer-denied","unsolicited-denied"}
+    require(set(t["listener_controls"])==ready and set(t["listener_logs"])==ready,
+            "missing exact locally verified listener evidence")
+    for name,c in t["listener_controls"].items():
+        require(c["status"]=="echo" and c["nonce"]=="ready-"+name,"local listener control mismatch")
+    require(set(t["positive"])=={"tcp","udp"},"missing actual positive flow")
+    for proto in ("tcp","udp"):
+        c=t["positive"][proto]
+        require(c=={"status":"echo","nonce":"forward-"+proto,"peer":"198.51.100.1"},
+                "actual masqueraded peer/return nonce mismatch")
+        log=[strict_json(line) for line in t["listener_logs"][proto+"-allowed"].splitlines()]
+        require({"nonce":"forward-"+proto,"peer":"198.51.100.1"} in log,
+                "actual allowed listener did not observe masqueraded peer")
+    for log in t["listener_logs"].values():
+        require(not any("deny-" in line for line in log.splitlines()),"denied nonce reached listener")
+    for proto,host,port in (("tcp","198.51.100.10",443),("udp","192.0.2.53",53)):
+        # Two complete original/reply tuples in the same actual conntrack row.
+        pattern=(r"\bsrc=10\.20\.0\.2 dst="+re.escape(host)
+            +r" sport=([0-9]+) dport="+str(port)+r"\b.*?\bsrc="+re.escape(host)
+            +r" dst=198\.51\.100\.1 sport="+str(port)+r" dport=([0-9]+)\b")
+        require(any(re.search(r"\b"+proto+r"\b",line) and re.search(pattern,line)
+            for line in t["conntrack_after_positive"].splitlines()),"actual inverse NAT conntrack tuple missing")
+    expected_denied={
+        "preactivation":("10.20.0.2","192.0.2.53",53),
+        "tcp-port":("10.20.0.2","198.51.100.10",444),
+        "udp-port":("10.20.0.2","192.0.2.53",54),
+        "peer":("10.20.0.2","203.0.113.10",443),
+        "unsolicited":("198.51.100.10","10.20.0.2",5555),
+        "spoof-lan":("10.99.0.2","198.51.100.10",443),
+        "spoof-wan":("10.20.0.99","10.20.0.2",5555)}
+    require(set(t["denied"])==set(expected_denied)-{"preactivation"},"missing exact denied flow inventory")
+    for name,(source,host,port) in expected_denied.items():
+        d=t["preactivation_denied"] if name=="preactivation" else t["denied"][name]
+        require(d["client"]=={"status":"timeout","nonce":"deny-"+name}
+                and type(d["ingress_capture_status"]) is int and d["ingress_capture_status"]==0
+                and type(d["egress_capture_status"]) is int and d["egress_capture_status"]==0,
+                "denied client/capture status mismatch")
+        require(re.search(r"(?m)^1 packet captured$",d["ingress_capture_summary"])
+                and re.search(r"(?m)^0 packets dropped by kernel$",d["ingress_capture_summary"])
+                and all(re.search(r"(?m)^"+x+r"$",d["egress_capture_summary"]) for x in
+                    ("0 packets captured","0 packets received by filter","0 packets dropped by kernel")),
+                "denied capture summary mismatch")
+        pattern=r"\b"+re.escape(source)+r"\.[0-9]+ > "+re.escape(host)+r"\."+str(port)+r":"
+        require(re.search(pattern,d["ingress_capture"]) and not d["egress_capture"].strip(),
+                "actual exact denied source/destination ingress or zero egress evidence missing")
+    route_expected={"tcp":("lan-peer","10.20.0.1"),"udp":("lan-peer","10.20.0.1"),
+        "forbidden-peer":("lan-peer","10.20.0.1"),"spoof-lan":("lan-peer","10.20.0.1"),
+        "wan-lan":("wan-peer","198.51.100.1"),"spoof-wan":("wan-peer","198.51.100.1"),
+        "gateway-tcp":("wan0",None),"gateway-udp":("wan0",None),
+        "gateway-peer":("wan0",None),"gateway-wan-lan":("lan0",None)}
+    require(set(t["routes"])==set(route_expected),"missing actual route observations")
+    for name,(dev,gw) in route_expected.items():
+        require(t["routes"][name]["dev"]==dev and (gw is None or t["routes"][name]["gateway"]==gw),
+                "actual synthetic route evidence mismatch")
+    return {"scope":"isolated-guest-fixture-only","fixture_ipv4_activation_verified":True,
+            "allowed_flow_count":len(t["positive"]),"denied_active_flow_count":len(t["denied"]),
+            "preactivation_denial_verified":True,"forwarding_shutdown_confirmed":True,
+            "observed_count_after_positive":t["count_after_positive"],"observed_count_after_denials":t["count_after_denials"],
+            "guest_ipv6_forwarding_remained_off":True,"deployment_ready":False,"conntrack_limit_enforced":False}
 def validate_guest(text,runner_boot_id,kernel_release):
     blocks,settings,globals_,exits,boot,ns=parse_serial(text)
     guest_boot_id,kernel,pid,nics,marker=boot
@@ -548,7 +674,7 @@ def validate_guest(text,runner_boot_id,kernel_release):
             "independent guest network namespace identity mismatch")
     expected_parts=("links","addr4","addr6","route4","route6","rule4","rule6","nft")
     require(set(blocks)=={f"{tag}.{k}" for tag in ("before","installed","duplicate") for k in expected_parts}
-            |{"apply","verify","duplicate.stdout","duplicate.stderr"},"missing/extra exact guest serial evidence")
+            |{"apply","verify","duplicate.stdout","duplicate.stderr","traffic"},"missing/extra exact guest serial evidence")
     before={k:strict_json(blocks["before."+k]) for k in expected_parts}
     installed={k:strict_json(blocks["installed."+k]) for k in expected_parts}
     duplicate={k:strict_json(blocks["duplicate."+k]) for k in expected_parts}
@@ -581,13 +707,16 @@ def validate_guest(text,runner_boot_id,kernel_release):
     require(configured==(4096,prior[1],prior[2])==after,"guest global fixture setting drift")
     require(set(settings)=={"before","installed","duplicate"} and
             all(s==(0,0,0,0,*configured) for s in settings.values()),"guest forwarding/conntrack state changed")
+    traffic=strict_json(blocks["traffic"])
+    traffic_result=validate_traffic(traffic,installed,a,v,ns,configured)
     return {"status":"passed","guest_boot_id":guest_boot_id,"guest_kernel_release":kernel,
             "guest_initial_loopback_only":True,"guest_pid1_verified":True,"guest_stdin_verified":True,"guest_outer_netns":ns[0],
             "guest_gateway_netns":ns[1],"actual_inactive_apply":a,"actual_readback":v,
             "guest_globals_before":prior,"guest_globals_configured":configured,"guest_globals_after":after,
             "exact_actual_rule_count":len(installed["nft"]["nftables"])-5,
             "actual_guest_ruleset":installed["nft"],"duplicate_refused":True,
-            "guest_forwarding_remained_disabled":True,"deployment_ready":False,"conntrack_limit_enforced":False}
+            "guest_forwarding_disabled_after_traffic":True,"actual_guest_traffic":traffic,
+            "traffic_result":traffic_result,"deployment_ready":False,"conntrack_limit_enforced":False}
 def failed_guest_diagnostics(text):
     """Bounded, synthetic-only partial evidence, never a success validator."""
     lines=text.replace("\r","").splitlines()
@@ -615,6 +744,15 @@ def failed_guest_diagnostics(text):
                               "XEO_VM_DIAGNOSTIC_SNAPSHOT_INCOMPLETE","XEO_VM_NFT_DIAGNOSTIC_CHECK_EXIT ","XEO_VM_FAILURE ")):
             if len(events)<12:events.append(line[:256])
     diagnostic={"events":events}
+    for line in lines:
+        if line.startswith("XEO_VM_TRAFFIC_FAILURE_SUMMARY ") and len(line)<=4096:
+            try:
+                obj=strict_json(line.removeprefix("XEO_VM_TRAFFIC_FAILURE_SUMMARY "))
+                diagnostic["traffic_failure"]={k:obj.get(k) for k in ("status","phase","error","shutdown_error",
+                    "forwarding_shutdown_confirmed","forwarding_after","fixture_ipv4_activation_attempted")}
+            except (ValueError,RuntimeError,TypeError,AttributeError):pass
+        elif line.startswith("XEO_VM_EMERGENCY_SHUTDOWN "):
+            diagnostic["guest_pid1_emergency_shutdown"]=line[:128]
     for key in ("apply","apply.stderr"):
         if key in blocks:diagnostic[key]=blocks[key][:2048]
     changes={}
@@ -731,7 +869,7 @@ def main():
         print(json.dumps({k:receipt.get(k) for k in (
             "status","phase","error","qemu_exit","runner_host_unchanged","actual_inactive_apply",
             "actual_readback","guest_boot_id","guest_kernel_release","guest_initial_loopback_only","guest_pid1_verified","guest_stdin_verified",
-            "guest_outer_netns","guest_gateway_netns","duplicate_refused","guest_forwarding_remained_disabled",
+            "guest_outer_netns","guest_gateway_netns","duplicate_refused","guest_forwarding_disabled_after_traffic","traffic_result",
             "deployment_ready","conntrack_limit_enforced")},sort_keys=True))
         if receipt["status"]!="passed" and apt is not None:
             print(json.dumps({"signed_package_alias_count":len(apt.rebased_aliases),

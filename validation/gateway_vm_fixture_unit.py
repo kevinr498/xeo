@@ -14,6 +14,50 @@ def refused(fn):
     except (ValueError,RuntimeError,KeyError,TypeError):return
     raise AssertionError("unsafe or malformed guest evidence accepted")
 
+def fake_traffic(actual,a,v):
+    # Explicit synthetic unit-only traffic shape, never a real pass receipt.
+    ready=("tcp-allowed","udp-allowed","tcp-port-denied","udp-port-denied","peer-denied","unsolicited-denied")
+    controls={k:{"status":"echo","nonce":"ready-"+k,"peer":"local"} for k in ready}
+    logs={k:json.dumps({"nonce":"ready-"+k,"peer":"local"})+"\n" for k in ready}
+    for proto in ("tcp","udp"):
+        logs[proto+"-allowed"]+=json.dumps({"nonce":"forward-"+proto,"peer":"198.51.100.1"})+"\n"
+    expected={"preactivation":("10.20.0.2","192.0.2.53",53),
+        "tcp-port":("10.20.0.2","198.51.100.10",444),
+        "udp-port":("10.20.0.2","192.0.2.53",54),
+        "peer":("10.20.0.2","203.0.113.10",443),
+        "unsolicited":("198.51.100.10","10.20.0.2",5555),
+        "spoof-lan":("10.99.0.2","198.51.100.10",443),
+        "spoof-wan":("10.20.0.99","10.20.0.2",5555)}
+    denials={}
+    for k,(src,dst,port) in expected.items():
+        denials[k]={"client":{"status":"timeout","nonce":"deny-"+k},
+            "ingress_capture":f"00:00:00 IP {src}.50000 > {dst}.{port}: synthetic",
+            "egress_capture":"","ingress_capture_status":0,"egress_capture_status":0,
+            "ingress_capture_summary":"1 packet captured\n0 packets dropped by kernel",
+            "egress_capture_summary":"0 packets captured\n0 packets received by filter\n0 packets dropped by kernel"}
+    network={k:[] for k in ("links","addr4","addr6","route4","route6","rule4","rule6")}
+    others={k:["0","0"] for k in ("outer","lan","wan")}
+    glob={"nf_conntrack_max":4096,"nf_conntrack_buckets":1024,"nf_conntrack_expect_max":256}
+    routes={k:{"dev":"lan-peer","gateway":"10.20.0.1"} for k in ("tcp","udp","forbidden-peer","spoof-lan")}
+    routes.update({k:{"dev":"wan-peer","gateway":"198.51.100.1"} for k in ("wan-lan","spoof-wan")})
+    routes.update({k:{"dev":"wan0"} for k in ("gateway-tcp","gateway-udp","gateway-peer")})
+    routes["gateway-wan-lan"]={"dev":"lan0"}
+    t={"status":"passed","phase":"guest-forwarding-disabled-verified","scope":"isolated-guest-fixture-only",
+       "fixture_ipv4_activation_attempted":True,"forwarding_shutdown_confirmed":True,
+       "deployment_ready":False,"conntrack_limit_enforced":False,"production_activation":False,"ipv6_activation_attempted":False,
+       "active_forwarding":["1","0"],"forwarding_after":["0","0"],"rp_filter_active":["0"]*4,
+       "guest_namespaces":{"outer":"net:[41]","gateway":"net:[42]","lan":"net:[43]","wan":"net:[44]"},
+       "prior_apply_receipt":a,"count_before_activation":0,"count_after_positive":2,"count_after_denials":2,
+       "listener_controls":controls,"listener_logs":logs,"preactivation_denied":denials.pop("preactivation"),
+       "denied":denials,"positive":{p:{"status":"echo","nonce":"forward-"+p,"peer":"198.51.100.1"} for p in ("tcp","udp")},
+       "conntrack_after_positive":"tcp 6 src=10.20.0.2 dst=198.51.100.10 sport=50001 dport=443 src=198.51.100.10 dst=198.51.100.1 sport=443 dport=50001\n"
+        "udp 17 src=10.20.0.2 dst=192.0.2.53 sport=50002 dport=53 src=192.0.2.53 dst=198.51.100.1 sport=53 dport=50002",
+       "routes":routes,"other_forwarding_before":others,"other_forwarding_after":others}
+    for k in ("native_before","native_immediately_before_activation","native_active","native_after"):t[k]=v
+    for k in ("rules_before","rules_active","rules_after"):t[k]=actual
+    for k in ("network_before","network_active","network_after"):t[k]=network
+    for k in ("global_before","global_active","global_after"):t[k]=glob
+    return t
 def fake_serial(actual=None):
     # Explicit synthetic unit-only receipt; never stored as real result.
     if actual is None:actual=json.loads(f.REFERENCE.read_bytes())
@@ -34,7 +78,7 @@ def fake_serial(actual=None):
     v={"status":"rules-match","rules_checked_twice":True,
        "approved_policy_sha256":f.POLICY_SHA,"plan_sha256":f.PLAN_SHA,
        "deployment_ready":False,"forwarding_changed":False}
-    for k,val in (("apply",json.dumps(a)),("verify",json.dumps(v)),("duplicate.stdout",""),
+    for k,val in (("apply",json.dumps(a)),("verify",json.dumps(v)),("traffic",json.dumps(fake_traffic(actual,a,v))),("duplicate.stdout",""),
                   ("duplicate.stderr","error[GW-003]: nonempty or unknown nftables rule-expression inventory")):
         rows += [f"XEO_VM_BEGIN {k}",val,f"XEO_VM_END {k}"]
     rows += ["XEO_VM_GUEST_GLOBAL_BEFORE 65536 1024 256",
@@ -45,6 +89,35 @@ def main():
     text=fake_serial()
     validate=lambda value:f.validate_guest(value,HOST_BOOT,KREL)
     assert validate(text)["status"]=="passed"
+    assert validate(text)["traffic_result"]["allowed_flow_count"]==2
+    begin="XEO_VM_BEGIN traffic\n";end="\nXEO_VM_END traffic"
+    prefix,rest=text.split(begin,1);raw,suffix=rest.split(end,1)
+    t=json.loads(raw)
+    def changed(mutator):
+        bad=copy.deepcopy(t);mutator(bad)
+        return prefix+begin+json.dumps(bad)+end+suffix
+    for mutator in (
+        lambda x:x.update(forwarding_shutdown_confirmed=False),
+        lambda x:x.update(active_forwarding=["1","1"]),
+        lambda x:x.update(forwarding_after=["1","0"]),
+        lambda x:x.update(fixture_ipv4_activation_attempted=False),
+        lambda x:x.update(conntrack_limit_enforced=True),
+        lambda x:x["positive"]["tcp"].update(peer="10.20.0.2"),
+        lambda x:x["denied"]["peer"]["client"].update(status="echo"),
+        lambda x:x["denied"]["spoof-lan"].update(ingress_capture="wrong source"),
+        lambda x:x["denied"]["udp-port"].update(egress_capture="unexpected packet"),
+        lambda x:x["denied"]["tcp-port"].update(egress_capture_summary="1 packet captured"),
+        lambda x:x["denied"]["unsolicited"].update(egress_capture_status=True),
+        lambda x:x["listener_logs"].update({"peer-denied":"deny-peer"}),
+        lambda x:x.update(conntrack_after_positive="missing tuples"),
+        lambda x:x["guest_namespaces"].update(lan="net:[42]"),
+        lambda x:x["rules_active"]["nftables"][3]["rule"].update(comment="changed"),
+        lambda x:x["network_after"].update(route4=[{"dst":"unexpected"}]),
+        lambda x:x["global_after"].update(nf_conntrack_max=8192),
+        lambda x:x["routes"]["gateway-peer"].update(dev="lan0"),
+        lambda x:x.update(count_before_activation=1),
+    ):refused(lambda:validate(changed(mutator)))
+    refused(lambda:validate(prefix+suffix))
     for old,new in (
         ("XEO_VM_DONE","XEO_VM_FAILURE fake"),
         (GUEST_BOOT,HOST_BOOT),

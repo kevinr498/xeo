@@ -544,3 +544,67 @@ must actually pass before any positive allowed-ceiling inactive application
 claim. If the official package set, matching kernel module closure, tool
 representation or guest receipt is unavailable, the gate fails rather than
 using the runner's kernel or simulating success.
+
+### Verified native inactive apply in the disconnected guest
+
+Hosted run **51619994265**, job **159553195839**, confirmed actual
+`installed-inactive` in a separately booted, disconnected guest kernel
+with the observed guest-only global conntrack maximum set to 4096 by the
+test fixture. The actual administrator executable applied the complete
+new-table transaction, read back the exact independently normalized rules
+twice, and refused a subsequent apply with the already-installed policy
+unchanged. Separate native `verify-rules` succeeded, actual guest standard
+input was verified, both forwarding controls remained zero, and the runner
+host observations were unchanged. No production activation or per-policy
+resource limit was implemented or proved.
+
+### Next scoped candidate: guest-only traffic activation test
+
+A separate **guest test fixture**, not the Xeo production tool, now
+constructs three distinct guest-local network namespaces (gateway, LAN and
+WAN) using two veth pairs only. The gateway retains the exact earlier
+native preflight topology. The ordinary administrator binary has no new
+capabilities or source changes: it must first complete its actual
+`apply-inactive`, independent `verify-rules` and unchanged duplicate
+refusal. The new fixture reuses the previously successful synthetic
+hosted echo/route/capture functions in the independent guest, with signed
+guest Python 3.12, tcpdump, conntrack and matching signed guest kernel
+modules. No host packet traffic or privileges are added.
+
+Only after the already-admitted native transaction, exact readback,
+distinct pinned guest namespace identities, actual local listener and
+route controls, and an actual preactivation UDP no-forward capture with
+empty conntrack, the test fixture explicitly enables **only IPv4** in the
+synthetic gateway. It records native exact rule readback before, while
+enabled and after cleanup. Guest-only reverse-path-filter controls are
+set to zero and verified after enabling, to distinguish rule-level spoof
+denial from reverse-path-filter denial. IPv6 forwarding is never enabled,
+and this profile has no routable guest IPv6 path; the earlier separately
+observed routed IPv6 denial is not repeated or overstated here.
+
+The candidate requires actual allowed TCP443 and UDP53 synthetic nonce
+echoes and masqueraded observed peer, inverse original/reply conntrack
+tuples, six actual scoped denied flows with locally verified listeners
+and routes (wrong TCP/UDP ports, unauthorized peer, unsolicited inbound,
+LAN source spoof and WAN source spoof), exact ingress capture and zero
+egress matches/kernel drops. No denied nonce may arrive at a listener.
+The guest fixture must disable its own gateway forwarding and verify both
+controls zero even on errors; the guest PID1 has an additional zero-only
+guarded fallback if the traffic subprocess fails. Rules are never replaced
+or deleted. Lost or unverified cleanup never qualifies as success; abrupt
+guest termination is not a confirmed cleanup receipt. The QEMU guest
+has no runner NIC/host disk/share, so the synthetic network cannot reach
+the runner's host network.
+
+The host independently validates the exact native-installed normalized
+rules against the captured synthetic kernel sample, rules/topology
+unchanged throughout, all actual nonce/peer/tuple/capture and exact
+namespace/shutdown observations, and unchanged runner host observations.
+The guest **observed** global conntrack ceiling remains 4096 and actual
+small synthetic counts are recorded. This does not establish a hard
+admission bound or per-policy state isolation, because connection tracking
+allocation may precede filtering and a global threshold is not a
+per-policy resource control. No general activation, deployment, resource
+enforcement, throughput, replacement or HA claim is made. A real complete
+hosted guest traffic test must pass before reporting the narrowly scoped
+positive result.
