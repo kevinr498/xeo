@@ -33,6 +33,7 @@ pub fn generate(program: &ir::Program) -> String {
         exception_exit: None,
         current_throws: false,
         return_target: None,
+        frame_arena_slots: Vec::new(),
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
@@ -120,6 +121,11 @@ pub fn generate(program: &ir::Program) -> String {
     g.out
 }
 
+#[derive(Clone)]
+struct UnwindTarget {
+    label: String,
+    slots: std::ops::Range<usize>,
+}
 struct Generator {
     out: String,
     strings: Vec<String>,
@@ -131,10 +137,11 @@ struct Generator {
     hidden_return: Option<usize>,
     arena_used: bool,
     throwing: Vec<bool>,
-    exception_target: Option<String>,
+    exception_target: Option<UnwindTarget>,
     exception_exit: Option<String>,
     current_throws: bool,
-    return_target: Option<String>,
+    return_target: Option<UnwindTarget>,
+    frame_arena_slots: Vec<usize>,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -205,8 +212,12 @@ impl Generator {
         } else {
             None
         };
-        self.exception_target = self.exception_exit.clone();
+        self.exception_target = self.exception_exit.clone().map(|label| UnwindTarget {
+            label,
+            slots: 0..f.locals,
+        });
         self.return_target = None;
+        self.frame_arena_slots = f.arena_slots.clone();
         self.hidden_return = if f.result.aggregate() {
             Some(f.locals)
         } else {
@@ -269,6 +280,11 @@ impl Generator {
                 self.drop_slot(*slot);
             }
             self.pop("rax");
+            // The normal epilogue never propagates an error; arena release
+            // uses RDX as scratch, so reestablish the success status.
+            if self.current_throws {
+                self.emit("xor edx, edx");
+            }
         }
         self.emit("leave");
         self.emit("ret");
@@ -304,28 +320,60 @@ impl Generator {
     // Exception jumps leave the ordinary typed expression evaluation path.
     // All transient machine-stack operands are discarded. Catch blocks and
     // exceptional function epilogues are always statement-level depth zero.
-    fn exception_jump(&mut self) {
-        if self.depth > 0 {
-            self.emit(&format!("add rsp, {}", self.depth * 8));
+    fn unwind_slots(&mut self, range: &std::ops::Range<usize>) {
+        let slots = self
+            .frame_arena_slots
+            .iter()
+            .copied()
+            .rev()
+            .filter(|slot| range.contains(slot))
+            .collect::<Vec<_>>();
+        if !slots.is_empty() {
+            self.push("rax");
+            self.push("rdx");
+            for slot in slots {
+                self.drop_slot(slot);
+            }
+            self.pop("rdx");
+            self.pop("rax");
         }
+    }
+    fn exception_jump(&mut self) {
+        // Actual exception path discards pending operand pushes. Use depth
+        // zero for cleanup calls' alignment; restore emitter's depth for
+        // the still-to-be-generated ordinary continuation.
+        let saved = self.depth;
+        if saved > 0 {
+            self.emit(&format!("add rsp, {}", saved * 8));
+        }
+        self.depth = 0;
         if let Some(target) = self.exception_target.clone() {
-            self.emit(&format!("jmp {target}"));
+            self.unwind_slots(&target.slots);
+            self.emit(&format!("jmp {}", target.label));
         } else {
             self.emit("ud2");
         }
+        self.depth = saved;
     }
     fn return_jump(&mut self) {
         assert_eq!(self.depth, 0);
         if self.current_throws {
             self.emit("xor edx, edx");
         }
-        let target = self
-            .return_target
-            .clone()
-            .unwrap_or_else(|| self.exit.clone());
-        self.emit(&format!("jmp {target}"));
+        if let Some(target) = self.return_target.clone() {
+            self.unwind_slots(&target.slots);
+            self.emit(&format!("jmp {}", target.label));
+        } else {
+            self.emit(&format!("jmp {}", self.exit));
+        }
     }
-    fn try_finally(&mut self, body: &[ir::Stmt], catches: &[ir::CatchArm], f: &ir::Finalizer) {
+    fn try_finally(
+        &mut self,
+        body: &[ir::Stmt],
+        catches: &[ir::CatchArm],
+        f: &ir::Finalizer,
+        range: &std::ops::Range<usize>,
+    ) {
         assert_eq!(self.depth, 0);
         let handler = self.label();
         let end = self.label();
@@ -337,8 +385,14 @@ impl Generator {
         let kind = Self::frame_mem(f.kind_slot, 1, 0);
         let payload = Self::frame_mem(f.payload_slot, 1, 0);
         let tag = Self::frame_mem(f.tag_slot, 1, 0);
-        let outer_exception = self.exception_target.replace(handler.clone());
-        let outer_return = self.return_target.replace(on_return.clone());
+        let outer_exception = self.exception_target.replace(UnwindTarget {
+            label: handler.clone(),
+            slots: range.clone(),
+        });
+        let outer_return = self.return_target.replace(UnwindTarget {
+            label: on_return.clone(),
+            slots: range.clone(),
+        });
         self.stmts(body);
         self.emit(&format!("mov QWORD PTR {kind}, 0"));
         self.emit(&format!("jmp {run}"));
@@ -349,7 +403,10 @@ impl Generator {
             self.emit(&format!("je {label}"));
         }
         self.emit(&format!("jmp {on_error}"));
-        self.exception_target = Some(on_error.clone());
+        self.exception_target = Some(UnwindTarget {
+            label: on_error.clone(),
+            slots: range.clone(),
+        });
         for (c, label) in catches.iter().zip(&labels) {
             self.mark(label);
             if let Some(slot) = c.binding {
@@ -403,14 +460,17 @@ impl Generator {
                     self.emit(&format!("mov rdx, {tag}"));
                     self.exception_jump();
                 }
-                ir::Stmt::Try(body, catches, Some(finally)) => {
-                    self.try_finally(body, catches, finally)
+                ir::Stmt::Try(body, catches, Some(finally), range) => {
+                    self.try_finally(body, catches, finally, range)
                 }
-                ir::Stmt::Try(body, catches, None) => {
+                ir::Stmt::Try(body, catches, None, range) => {
                     assert_eq!(self.depth, 0);
                     let handler = self.label();
                     let end = self.label();
-                    let outer = self.exception_target.replace(handler.clone());
+                    let outer = self.exception_target.replace(UnwindTarget {
+                        label: handler.clone(),
+                        slots: range.clone(),
+                    });
                     self.stmts(body);
                     self.emit(&format!("jmp {end}"));
                     self.exception_target = outer;

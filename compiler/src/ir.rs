@@ -64,7 +64,12 @@ pub enum ExprKind {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Throw(usize, Expr),
-    Try(Vec<Stmt>, Vec<CatchArm>, Option<Finalizer>),
+    Try(
+        Vec<Stmt>,
+        Vec<CatchArm>,
+        Option<Finalizer>,
+        std::ops::Range<usize>,
+    ),
     Store(usize, Expr),
     StoreRef(usize, Expr),
     DropArenaSlots(Vec<usize>),
@@ -148,7 +153,7 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             Stmt::Store(_, e) | Stmt::StoreRef(_, e) | Stmt::Expr(e) => expr(e),
             Stmt::DropArenaSlots(_) => 0,
             Stmt::Throw(_, e) => expr(e),
-            Stmt::Try(body, catches, finally) => {
+            Stmt::Try(body, catches, finally, _) => {
                 scratch_words(body)
                     + catches
                         .iter()
@@ -194,4 +199,46 @@ pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Effects of an expression whose evaluation might leave transient owners.
+/// No affine expression may also contain a call declaring recoverable errors.
+pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) -> (bool, bool) {
+    let mut affine = e.ty.affine();
+    let mut effect = false;
+    let mut visit = |v: &Expr| {
+        let (a, t) = expression_flags(v, throwing);
+        affine |= a;
+        effect |= t;
+    };
+    match &e.kind {
+        ExprKind::Call(id, args) => {
+            for a in args {
+                visit(a);
+            }
+            effect |= throwing.contains(id);
+        }
+        ExprKind::MoveLocal(_) => affine = true,
+        ExprKind::ArenaAllocate(v) | ExprKind::ArenaExtract(v) | ExprKind::ArenaDrop(v) => {
+            visit(v);
+            affine = true;
+        }
+        ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => {
+            for (_, v) in fields {
+                visit(v);
+            }
+        }
+        ExprKind::Field(v, _)
+        | ExprKind::Print(v)
+        | ExprKind::NominalWrap(v)
+        | ExprKind::NominalUnwrap(v)
+        | ExprKind::Convert { value: v, .. }
+        | ExprKind::Unary(_, v) => visit(v),
+        ExprKind::Binary(_, a, b) => {
+            visit(a);
+            visit(b);
+        }
+        _ => {}
+    }
+    (affine, effect)
 }

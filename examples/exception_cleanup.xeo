@@ -1,0 +1,26 @@
+import std.io
+
+type BillingError = distinct Int
+
+fn calculate() -> Int throws BillingError {
+    let work = allocate(42)
+    throw BillingError(99)
+}
+
+fn main() {
+    let retained = allocate("Still available")
+    var run = 0
+    while run < 1000 {
+        try {
+            let temporary = allocate(run)
+            let result = calculate()
+        } catch BillingError as error {
+            let recovery = allocate(unwrap(error))
+        } finally {
+            let cleanup = allocate(run)
+            run += 1
+        }
+    }
+    io.println(run)
+    io.println(extract(retained))
+}

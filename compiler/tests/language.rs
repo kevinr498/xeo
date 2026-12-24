@@ -1056,11 +1056,7 @@ fn typed_recoverable_effects_are_declared_handled_and_propagated() {
         "type E=distinct Int fn f(a:&Int){} fn g() throws E{} fn main(){}",
         "type E=distinct Int fn f(a:Owned<Int>){} fn g() throws E{} fn main(){}",
         "type E=distinct Int fn f()->ArenaBox<Int>{return allocate(1)} fn g() throws E{} fn main(){}",
-        "type E=distinct Int fn g() throws E{} fn main(){let a=own(1)}",
-        "type E=distinct Int fn g() throws E{} fn main(){let a=allocate(1)}",
         "type E=distinct Int fn g()->Int throws E{throw E(1)} fn f(a:ArenaBox<Int>,b:Int){} fn main(){try{f(allocate(1),g())}catch E{}}",
-        "type E=distinct Int fn f() throws E{} fn main(){try{f()}catch E{let a=own(1)}}",
-        "type E=distinct Int fn f() throws E{} fn main(){if false{let a=allocate(1)}try{f()}catch E{}}",
         "type E=distinct Int fn f<T>(a:T) throws E{} fn main(){let a=own(1) try{f::<Int>(take(a))}catch E{}}",
         "type E=distinct Int fn f()->Unit throws E{throw E(1)} fn main(){let a=f()}",
     ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
@@ -1112,8 +1108,6 @@ fn finalizers_allow_only_non_escaping_completion() {
         "type E=distinct Int fn main(){try{throw E(1)}catch E as e{}finally{let y=e}}",
         "type E=distinct Int fn main(){try{}catch E{}finally{}}",
         "type E=distinct Int fn main(){try{throw E(1)}catch E{}catch E{}finally{}}",
-        "fn main(){try{}finally{let x=own(1)}}",
-        "fn main(){let x=allocate(1) try{}finally{}}",
         "fn f(x:&Int){} fn main(){try{}finally{}}",
     ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
 }
@@ -1133,4 +1127,53 @@ fn finalizer_pending_state_is_counted_in_frame_budget() {
     src.pop();
     src.push_str(" try{}finally{}}");
     assert_eq!(check(&src).unwrap_err().code, "TYPE-007");
+}
+
+#[test]
+fn exceptional_resource_cleanup_restricts_unmodeled_affine_effect_paths() {
+    for src in [
+        "type E=distinct Int fn f() throws E{let a=allocate(1) throw E(2)} fn main(){try{f()}catch E{let a=allocate(3)}}",
+        "type E=distinct Int fn f()->Int throws E{let a=allocate(1) return 42} fn main(){try{let x=f()}catch E{}}",
+        "type E=distinct Int fn f() throws E{let a=allocate(1)} fn main(){try{f()}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{let a=allocate(1) try{return 42}finally{let b=allocate(2)}} fn main(){try{let x=f()}catch E{}}",
+        "type E=distinct Int fn main(){let a=allocate(1) try{throw E(2)}catch E{}finally{let b=allocate(3)} let n=extract(a)}",
+        "type E=distinct Int fn main(){try{let a=allocate(1) throw E(extract(a))}catch E as e{let n=unwrap(e)}}",
+        "type E=distinct Int fn fail()->Int throws E{throw E(1)} fn main(){try{let a=allocate(1) let x=fail()}catch E{}}",
+        "type E=distinct Int fn main(){try{var a=allocate(1) a=allocate(2) drop(a) throw E(2)}catch E{let a=allocate(3) drop(a)}}",
+        "type E=distinct Int fn main(){try{let a=allocate(1) if true{drop(a)} throw E(2)}catch E{}}",
+        "type E=distinct Int fn main(){try{let x=own(1) let y=take(x) throw E(y)}catch E{}}",
+        "type E=distinct Int fn main(){try{throw E(1)}catch E{}finally{let a=allocate(2) try{let b=allocate(3) throw E(4)}catch E{} let n=extract(a)}}",
+        "type E=distinct Int fn local()->Int{let a=allocate(1) return extract(a)} fn f(n:Int) throws E{throw E(n)} fn main(){try{f(local())}catch E{}}",
+        "type E=distinct Int fn main(){var a=allocate(1) try{}finally{} a=allocate(2) drop(a)}",
+        "type E=distinct Int fn main(){let a=own(1) try{}finally{} let n=take(a)}",
+    ]{check(src).unwrap_or_else(|e|panic!("{src}: {}",e.render("test",src)));}
+    for src in [
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=allocate(f())}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=own(f())}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn g(a:Int,b:Int){} fn main(){try{g(extract(allocate(1)),f())}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn g(a:Int,b:Int){} fn main(){try{let a=allocate(1) g(f(),extract(a))}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=allocate(1) let n=extract(a)+f()}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=own(1) let n=f()+take(a)}catch E{}}",
+        "type E=distinct Int fn f()->Bool throws E{throw E(1)} fn main(){try{let a=allocate(true) let n=false&&extract(a)&&f()}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} struct P{x:Int y:Int} fn main(){try{let a=P(x:extract(allocate(1)),y:f())}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=allocate(1) throw E(extract(a)+f())}catch E{}}",
+        "type E=distinct Int fn f()->Int throws E{throw E(1)} fn main(){try{let a=allocate(1) try{let x=f()}finally{drop(a)}}catch E{}}",
+        "type E=distinct Int fn main(){let a=allocate(1) try{drop(a)}finally{}}",
+        "type E=distinct Int fn main(){let a=allocate(1) try{throw E(2)}catch E{drop(a)}}",
+        "type E=distinct Int fn main(){let a=allocate(1) try{throw E(2)}catch E{}finally{drop(a)}}",
+        "type E=distinct Int fn main(){var a=allocate(1) try{a=allocate(2)}finally{}}",
+        "type E=distinct Int fn main(){var a=allocate(1) try{throw E(2)}catch E{a=allocate(3)}}",
+        "type E=distinct Int fn main(){var a=allocate(1) try{}finally{a=allocate(3)}}",
+        "type E=distinct Int fn main(){let a=own(1) try{let n=take(a)}finally{}}",
+        "type E=distinct Int fn main(){try{let a=allocate(1) try{drop(a)}finally{}}finally{}}",
+        "type E=distinct Int fn main(){try{throw E(1)}catch E{let a=allocate(2) try{drop(a)}finally{}}}",
+        "type E=distinct Int fn main(){try{}finally{let a=allocate(2) try{drop(a)}finally{}}}",
+        "type E=distinct Int fn f(a:ArenaBox<Int>){} fn g() throws E{} fn main(){}",
+        "type E=distinct Int fn f(a:Owned<Int>){} fn g() throws E{} fn main(){}",
+        "type E=distinct Int fn f()->ArenaBox<Int>{return allocate(1)} fn g() throws E{} fn main(){}",
+        "type E=distinct Int fn f()->Owned<Int>{return own(1)} fn g() throws E{} fn main(){}",
+        "type E=distinct Int fn f(a:&Int){} fn g() throws E{} fn main(){}",
+        "type E=distinct Int fn f(a:&mut Int) throws E{} fn main(){}",
+        "type E=distinct Int fn main(){try{let a=allocate(1) let b=a let c=extract(a)}finally{}}",
+    ]{assert!(check(src).is_err(),"unexpected acceptance: {src}");}
 }

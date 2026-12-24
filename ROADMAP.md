@@ -17,7 +17,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | Core types and ownership | Planned | Aggregate and general heap ownership, lifetime regions, extensible cleanup; generic bounds and inference |
 | 0.11: Native typed recoverable exceptions | **Complete (experimental)** | Explicit nominal throws, static effect checks, native tagged propagation, typed catch; unsafe resource combinations rejected |
 | 0.12: Native finally | **Complete (experimental)** | Single native finalizer, exact pending return/error preservation, nested cleanup order; copy-only restriction remains |
-| Broader typed exceptions and effects | Planned | Exception-safe resource cleanup, broader effects and async exceptions |
+| 0.13: Exceptional arena cleanup | **Complete (experimental)** | Actual native local arena release on recoverable and through-finally paths; pending error/result preserved, restricted ownership/effect interaction |
+| Broader typed exceptions and effects | Planned | General exception-safe ownership, broader effects and async exceptions |
 | Capability security | Planned | Manifest enforcement, explicit networking/filesystem scopes, package capability attenuation; fail-closed OS enforcement |
 | Formal verification | Planned | Actual verification conditions, solver outcomes, refinement types and contracts; no silently unresolved proofs |
 | Native web | Planned | Bounded secure HTTP static serving and embedded assets first, then typed APIs, TLS, SSR and browser target |

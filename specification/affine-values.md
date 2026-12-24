@@ -42,3 +42,5 @@ Diagnostics: MOVE-001 invalid payload/extraction/aggregate field or ref; MOVE-00
 The later [0.10 native arena](native-arena.md) implements actual allocation and deterministic cleanup through ArenaBox<T>, not a general-purpose heap.
 
 The [0.11 exception mode](typed-exceptions.md) conservatively excludes affine owners across the whole source until exceptional resource cleanup is implemented.
+
+The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.

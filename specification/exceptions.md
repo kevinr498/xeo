@@ -11,3 +11,5 @@ Bootstrap without recoverable exceptions must reject unsupported `throws/try/cat
 The [0.11 typed-exceptions reference](typed-exceptions.md) defines the working restricted nominal throws/throw/try/catch implementation. Finally, general exception cleanup, resource and asynchronous effects remain target features.
 
 The [0.12 native finally](finally.md) implementation executes a single finalizer body across supported completion and recoverable propagation, preserving pending state. Resource unwinding and async effects remain target features.
+
+The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.

@@ -1183,3 +1183,135 @@ fn invalid_pending_finalizer_kind_traps() {
     assert!(out.stdout.is_empty());
     assert_eq!(run(src).stdout, b"done\n");
 }
+
+#[test]
+fn exceptional_cleanup_reuses_arena_through_nested_handlers_and_finalizers() {
+    let src = r#"import std.io
+        type E=distinct Int
+        type F=distinct String
+        struct P{x:Int}
+        fn fail(n:Int)->Int throws E{let local=allocate(n) throw E(n)}
+        fn failf()->Int throws F{let local=allocate(2) throw F("text")}
+        fn ordinary()->Int{let local=allocate(11) return 11}
+        fn success()->Int throws E{let local=allocate(12) return 12}
+        fn unit() throws E{let local=allocate(13)}
+        fn success_final()->Int throws E{
+            let outer=allocate(14)
+            try{let local=allocate(15) return 14}
+            finally{let other=allocate(16)}
+        }
+        fn returned()->P{
+            let outer=allocate(17)
+            try{let local=allocate(18) return P(x:17)}
+            finally{let other=allocate(19)}
+        }
+        fn propagate(n:Int) throws E{
+            let outside=allocate(n)
+            try{
+                let a=allocate(n)
+                let x=20+fail(n)
+            }finally{
+                let local=allocate(n)
+                try{let inner=allocate(n) let x=fail(n+1)}catch E as e{let keep=allocate(unwrap(e))}
+            }
+        }
+        fn rethrow(n:Int) throws E{
+            try{let a=allocate(n) throw E(n)}
+            catch E as e{let b=allocate(n) throw e}
+            finally{let c=allocate(n)}
+        }
+        fn recurse(n:Int) throws E{
+            let a=allocate(n)
+            if n==0{throw E(33)}
+            recurse(n-1)
+        }
+        fn main(){
+            let retained=allocate(99)
+            var i=0
+            var sum=0
+            while i<3000{
+                try{let a=allocate(i) let b=allocate(i) if i%2==0{drop(a)} let n=fail(i)}
+                catch E as e{let c=allocate(unwrap(e)) sum+=unwrap(e)}
+                finally{let d=allocate(i)}
+                try{propagate(i)}catch E as e{let c=allocate(unwrap(e))}
+                try{rethrow(i)}catch E{}
+                try{recurse(3)}catch E as e{let c=allocate(unwrap(e))}
+                try{let n=success() unit() let m=success_final() sum+=n+m}
+                catch E{io.println("wrong")}
+                let p=returned()
+                let n=ordinary()
+                i+=1
+            }
+            io.println(i)
+            io.println(sum)
+            io.println(extract(retained))
+            try{let a=allocate(42) let n=11+failf()}catch F as e{io.println(unwrap(e))}
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"3000\n4576500\n99\ntext\n");
+}
+
+#[test]
+fn abandoned_lexical_resource_region_releases_capacity_before_handler_and_finalizer() {
+    let prefix="import std.io type E=distinct Int fn f()->Int throws E{throw E(9)} fn main(){let retained=allocate(777) ";
+    let mut src = prefix.to_owned();
+    src.push_str("try{");
+    for i in 0..127 {
+        src.push_str(&format!("let a{i}=allocate({i}) "));
+    }
+    src.push_str("let n=2+f()}catch E as e{");
+    for i in 0..127 {
+        src.push_str(&format!("let b{i}=allocate({i}) "));
+    }
+    src.push_str("io.println(unwrap(e))}finally{");
+    for i in 0..127 {
+        src.push_str(&format!("let c{i}=allocate({i}) "));
+    }
+    src.push_str("io.println(\"finally\")} io.println(extract(retained))}");
+    let out = run(&src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"9\nfinally\n777\n");
+    // Live enclosing owner must remain allocated while inner scope handler
+    // runs; exhausting 128 additional cells establishes no early release.
+    let mut src = prefix.to_owned();
+    src.push_str("try{let a=allocate(1) let n=f()}catch E{");
+    for i in 0..128 {
+        src.push_str(&format!("let b{i}=allocate({i}) "));
+    }
+    src.push_str("}io.println(extract(retained))}");
+    assert_eq!(run(&src).status.code(), Some(72));
+}
+
+#[test]
+fn early_return_releases_full_protected_region_before_finalizer() {
+    let mut src = "import std.io fn f()->Int{try{".to_owned();
+    for i in 0..128 {
+        src.push_str(&format!("let a{i}=allocate({i}) "));
+    }
+    src.push_str("return 42}finally{");
+    for i in 0..128 {
+        src.push_str(&format!("let b{i}=allocate({i}) "));
+    }
+    src.push_str("io.println(\"cleanup\")}} fn main(){io.println(f())}");
+    let out = run(&src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"cleanup\n42\n");
+}
+
+#[test]
+fn exceptional_cleanup_discards_partial_call_operands_and_preserves_error_payload() {
+    let src = r#"import std.io type E=distinct String
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn fault()->Int throws E{let a=allocate(1) throw E("payload")}
+        fn sink(a:Int,b:Int,c:Int)->Int{io.println("wrong") return a+b+c}
+        fn main(){
+            try{let live=allocate(2) let n=sink(mark(10),100+fault(),mark(20))}
+            catch E as e{io.println(unwrap(e))}
+            finally{let live=allocate(3) io.println("cleanup")}
+            io.println(mark(30))
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout, b"10\npayload\ncleanup\n30\n30\n");
+}

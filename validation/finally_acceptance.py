@@ -52,8 +52,8 @@ with tempfile.TemporaryDirectory() as td:
   ('handler-binding-unavailable','try{throw Failure(1)}catch Failure as e{}finally{io.println(unwrap(e))}',E),
   ('try-only-unhandled','try{throw Failure(1)}finally{}',E),
   ('finally-rethrows-inner','try{}finally{try{throw Failure(1)}catch Failure as e{throw e}}',E),
-  ('affine-local','let a=own(1)\ntry{}finally{}',''),
-  ('arena-temp','try{}finally{drop(allocate(1))}',''),
+  ('affine-outer-consumed','let a=own(1)\ntry{}finally{let x=take(a)}',''),
+  ('arena-outer-consumed','let a=allocate(1)\ntry{}finally{drop(a)}',''),
   ('reference-source','try{}finally{}','fn f(x:&Int){}'),
  ]:case(root,name,body,defs)
 summary={'total':len(results),'passed':sum(x['passed'] for x in results),'results':results};a.report.parent.mkdir(parents=True,exist_ok=True);a.report.write_text(json.dumps(summary,indent=2));print(summary['passed'],'/',summary['total']);raise SystemExit(summary['passed']!=summary['total'])

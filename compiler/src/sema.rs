@@ -503,7 +503,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
                     .iter()
                     .any(|t| t.affine() || matches!(t, Type::Reference { .. })))
         {
-            return Err(Diagnostic::new("EXC-004","exception-enabled source cannot use affine owners or reference parameters in this milestone",f.span.clone()));
+            return Err(Diagnostic::new("EXC-004","exception-enabled source cannot use affine arguments/results or reference parameters in this milestone",f.span.clone()));
         }
         let mut throws = Vec::new();
         for error in &f.throws {
@@ -572,6 +572,11 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
         ));
     }
     let main = main.index;
+    let throwing_ids = signatures
+        .values()
+        .filter(|s| !s.throws.is_empty())
+        .map(|s| s.index)
+        .collect::<BTreeSet<_>>();
     let mut functions = vec![];
     for f in &p.functions {
         let sig = signatures.get(&f.name).expect("checked signature");
@@ -589,6 +594,8 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             error_tags: &error_tags,
             effects: BTreeSet::new(),
             in_finally: 0,
+            protected_floors: Vec::new(),
+            throwing_ids: &throwing_ids,
         };
         for (param, ty) in f.args.iter().zip(&sig.args) {
             checker.declare(&param.name, ty.clone(), false, &param.span)?;
@@ -661,13 +668,15 @@ struct Checker<'a> {
     error_tags: &'a BTreeMap<String, usize>,
     effects: BTreeSet<usize>,
     in_finally: usize,
+    protected_floors: Vec<usize>,
+    throwing_ids: &'a BTreeSet<usize>,
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
-        if self.exception_mode && (ty.affine() || matches!(ty, Type::Reference { .. })) {
+        if self.exception_mode && matches!(ty, Type::Reference { .. }) {
             return Err(Diagnostic::new(
                 "EXC-004",
-                "affine owners/references are unsupported in exception-enabled source",
+                "references are unsupported in exception-enabled source",
                 span.clone(),
             ));
         }
@@ -791,6 +800,17 @@ impl Checker<'_> {
         slots.sort_unstable_by(|a, b| b.cmp(a));
         slots
     }
+    fn protect_affine(&self, local: &Local, span: &ast::Span) -> Result<()> {
+        if local.ty.affine()
+            && self
+                .protected_floors
+                .last()
+                .is_some_and(|floor| local.slot < *floor)
+        {
+            return Err(Diagnostic::new("EXC-006","cannot move or rebind an affine owner declared outside the innermost try/catch/finally region",span.clone()));
+        }
+        Ok(())
+    }
     fn stmt(&mut self, s: &ast::Stmt) -> Result<(ir::Stmt, bool)> {
         use ast::StmtKind as S;
         use ir::Stmt as I;
@@ -813,6 +833,9 @@ impl Checker<'_> {
                 catches,
                 finally,
             } => {
+                let unwind_start = self.slots;
+                let incoming_moved = self.moved.clone();
+                self.protected_floors.push(unwind_start);
                 let outer = std::mem::take(&mut self.effects);
                 let (protected, body_terminal) = self.block(body, true)?;
                 let protected_effects = std::mem::replace(&mut self.effects, outer);
@@ -820,6 +843,7 @@ impl Checker<'_> {
                 let mut handlers = Vec::new();
                 let mut terminal = body_terminal;
                 for catch in catches {
+                    self.moved = incoming_moved.clone();
                     let tag = *self.error_tags.get(&catch.error.name).ok_or_else(|| {
                         Diagnostic::new(
                             "EXC-001",
@@ -851,8 +875,11 @@ impl Checker<'_> {
                     } else {
                         None
                     };
-                    let (handler, returns) = self.block(&catch.body, false)?;
-                    self.pop_scope_arena();
+                    let (mut handler, returns) = self.block(&catch.body, false)?;
+                    let drops = self.pop_scope_arena();
+                    if !returns && !drops.is_empty() {
+                        handler.push(I::DropArenaSlots(drops));
+                    }
                     terminal &= returns;
                     handlers.push(ir::CatchArm {
                         tag,
@@ -862,6 +889,8 @@ impl Checker<'_> {
                 }
                 self.effects
                     .extend(protected_effects.difference(&caught).copied());
+                let unwind_range = unwind_start..self.slots;
+                self.moved = incoming_moved.clone();
                 let finalizer = if let Some(finally) = finally {
                     if self.slots + 3 > 4096 {
                         return Err(Diagnostic::new(
@@ -893,7 +922,12 @@ impl Checker<'_> {
                 } else {
                     None
                 };
-                (I::Try(protected, handlers, finalizer), terminal)
+                self.protected_floors.pop();
+                self.moved = incoming_moved;
+                (
+                    I::Try(protected, handlers, finalizer, unwind_range),
+                    terminal,
+                )
             }
             S::Bind {
                 name,
@@ -919,6 +953,7 @@ impl Checker<'_> {
                 value,
             } => {
                 let local = self.lookup(name, &s.span)?;
+                self.protect_affine(&local, &s.span)?;
                 let target = if *dereference {
                     match &local.ty {
                         Type::Reference {
@@ -1196,6 +1231,16 @@ impl Checker<'_> {
         self.expr(expr)
     }
     fn expr(&mut self, expr: &ast::Expr) -> Result<ir::Expr> {
+        let result = self.expr_inner(expr)?;
+        if self.exception_mode {
+            let (affine, effect) = ir::expression_flags(&result, self.throwing_ids);
+            if affine && effect {
+                return Err(Diagnostic::new("EXC-006","one expression cannot combine affine owner activity with a recoverable throwing call; separate the statements",expr.span.clone()));
+            }
+        }
+        Ok(result)
+    }
+    fn expr_inner(&mut self, expr: &ast::Expr) -> Result<ir::Expr> {
         use ast::ExprKind as A;
         use ir::ExprKind as I;
         let (ty, kind) = match &expr.kind {
@@ -1208,6 +1253,7 @@ impl Checker<'_> {
                     return Err(Diagnostic::new("BORROW-001","reference parameters are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
                 }
                 if local.ty.affine(){
+                    self.protect_affine(&local,&expr.span)?;
                     if !self.moved.insert(local.slot){return Err(Diagnostic::new("MOVE-002",format!("use of moved affine value '{n}'"),expr.span.clone()));}
                     (local.ty,I::MoveLocal(local.slot))
                 }else{(local.ty, I::Local(local.slot))}
@@ -1363,9 +1409,6 @@ impl Checker<'_> {
                 unreachable!("generic calls must be specialized before semantic analysis")
             }
             A::Call(name, args) => {
-                if self.exception_mode&&matches!(name.as_str(),"own"|"take"|"allocate"|"extract"|"drop"){
-                    return Err(Diagnostic::new("EXC-004","affine/arena operations are unsupported in exception-enabled source",expr.span.clone()));
-                }
                 if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)?.map(|(n,l,v)|(n.to_owned(),l.clone(),v.clone())) {
                     if !variant.fields.is_empty() || !args.is_empty() {
                         return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));

@@ -41,3 +41,5 @@ The [0.9 affine scalar wrappers](affine-values.md) cannot be borrowed, stored in
 The [0.10 arena owners](native-arena.md) are deliberately excluded from reference parameters and borrowing.
 
 The [0.11 exception mode](typed-exceptions.md) conservatively excludes reference parameters across the whole source until combined effect/borrow safety is implemented.
+
+The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.

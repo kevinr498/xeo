@@ -17,3 +17,5 @@ The [0.8 stack borrowing reference](stack-borrows.md) extends this with explicit
 The [0.9 affine-values reference](affine-values.md) adds consuming moves and conservative availability for explicit scalar Owned<T> wrappers. Aggregate/heap ownership and resource destructors remain target features.
 
 The [0.10 native arena](native-arena.md) implements bounded actual unique scalar-cell allocations with scope/return cleanup. General heap ownership, nested resources, borrows, regions and user-defined destructors remain target features.
+
+The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.
