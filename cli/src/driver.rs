@@ -437,6 +437,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
             let canonical = match &ir.listener {
+                None if input.manifest.heap_pages_approved().is_some() => input
+                    .manifest
+                    .canonical_policy_with_heap(ir.stdout, ir.heap_pages),
                 Some(l) if !l.site_assets.is_empty() => input
                     .manifest
                     .canonical_policy_with_site(l.port, l.connection_budget.unwrap()),
@@ -834,6 +837,8 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "loopback-http-one-shot"
     } else if listener_port.is_some() {
         "loopback-one-shot"
+    } else if ir.heap_pages.is_some() {
+        "console-owned-heap-v1"
     } else {
         "console-bootstrap"
     };
@@ -851,12 +856,15 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let budget_field = connection_budget
         .map(|n| format!("  \"connection_budget\": {n},\n"))
         .unwrap_or_default();
-    let network_limit = if connection_budget.is_some() {
+    let heap_field=manifest.and_then(|m|m.heap_pages_approved()).map(|approved|{let effective=ir.heap_pages.map(|p|p.to_string()).unwrap_or("null".into());let bytes=ir.heap_pages.map(|p|usize::from(p)*4096).unwrap_or(0);let blocks=ir.heap_pages.map(|p|usize::from(p)*4).unwrap_or(0);format!("  \"manifest_heap_pages_approved\": {approved},\n  \"heap_pages_effective\": {effective},\n  \"heap_mapping_bytes\": {bytes},\n  \"heap_live_block_capacity\": {blocks},\n  \"heap_block_bytes\": 1024,\n  \"heap_payload_max_qwords\": 64,\n  \"heap_mapping_executable\": false,\n  \"heap_invalid_handle_exit\": 97,\n  \"heap_exhausted_exit\": 98,\n")}).unwrap_or_default();
+    let network_limit = if ir.heap_pages.is_some() {
+        "One fixed anonymous-private read-write non-executable heap mapping before seccomp; no post-startup mapping calls, no general network/filesystem capabilities, no GC, no total process memory or wall-clock bound"
+    } else if connection_budget.is_some() {
         "Fixed loopback port, bounded sequential connections, no concurrency or keepalive; no general network/filesystem capabilities or wall-clock scheduling guarantee"
     } else {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
-    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
+    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();

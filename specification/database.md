@@ -306,3 +306,11 @@ See [0.63 relational verified external input](postgresql-native-input-relational
 See [0.64 native relational row debit](postgresql-native-input-relational-row.md) for exact dynamic key provenance and independent runtime debit cross-checks.
 
 0.66 experimental evidence: exact typed dynamic two-row shared-amount conservation, static approved plan and parameter bounds, independent actual runtime key/version/SET/readback and wide total checks, confirmed rollback on failure, no automatic retry. This is not general financial, tenant authorization or database correctness proof; see the 0.66 transfer profile.
+
+0.67 experimental evidence: native read-only ordered dependent queries, exact type/cardinality and schema validation, effective mutation-grant denial, one owned actual repeatable-read snapshot and confirmed commit/child-receipt-gated CLI scalar. The trusted internal API observes values during the transaction; no broad authorization or arbitrary query/result support. See the 0.67 read profile.
+
+0.68 experimental evidence: exact approved Optional cardinality, real zero-row decoded absence and non-null scalar presence, canonical independent tagged native representation, mandatory typed exhaustive handler, SQL/shape/transport failure distinct from absence, same read-only and commit-gated CLI semantics. See the 0.68 optional read profile.
+
+0.69 experimental evidence: required named multi-field projections with exact order, logical type and nonnull shape, sealed record-versus-scalar read approval, canonical bounded actual row decoding/native struct ABI and explicit confirmed-commit scalar result. No nullable/list or general user authorization guarantee. See the 0.69 record read profile.
+
+0.70 experimental evidence: exact nullable named struct fields, SQL NULL decoded only in declared Optional fields, distinct required-row missing error, explicit exhaustive nullable-field match on every return path, canonical bounded native aggregate and same read-only commit-gated scalar. No arbitrary rowset or general user authorization guarantee. See the 0.70 nullable record read profile.

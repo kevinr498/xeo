@@ -28,6 +28,21 @@ pub(crate) fn parse_function_at(
     let f = p.function()?;
     Ok((f, p.generic_instances.into_values().collect(), p.i))
 }
+pub(crate) fn parse_struct_at(
+    tokens: Vec<Token>,
+    i: usize,
+) -> Result<(StructDecl, Vec<GenericInstance>, usize)> {
+    let mut p = Parser {
+        tokens,
+        i,
+        depth: 0,
+        generic_instances: BTreeMap::new(),
+    };
+    p.expect(&T::Struct, "struct")?;
+    let d = p.struct_after_keyword()?;
+    p.eat(&T::Semi);
+    Ok((d, p.generic_instances.into_values().collect(), p.i))
+}
 struct Parser {
     tokens: Vec<Token>,
     i: usize,
@@ -35,6 +50,34 @@ struct Parser {
     generic_instances: BTreeMap<String, GenericInstance>,
 }
 impl Parser {
+    fn struct_after_keyword(&mut self) -> Result<StructDecl> {
+        let start = self.tokens[self.i - 1].span.start;
+        let (name, _) = self.name()?;
+        let type_params = self.type_params()?;
+        self.expect(&T::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !self.at(&T::RBrace) {
+            let (name, span) = self.name()?;
+            self.expect(&T::Colon, "':'")?;
+            let ty = self.ty()?;
+            let end = ty.span.end;
+            fields.push(FieldDecl {
+                name,
+                ty,
+                span: span.start..end,
+            });
+            self.eat(&T::Comma);
+            self.eat(&T::Semi);
+        }
+        let end = self.expect(&T::RBrace, "'}'")?.span.end;
+        Ok(StructDecl {
+            name,
+            type_params,
+            fields,
+            span: start..end,
+        })
+    }
+
     fn cur(&self) -> &Token {
         &self.tokens[self.i]
     }
@@ -78,12 +121,38 @@ impl Parser {
         }
     }
     fn ty(&mut self) -> Result<TypeRef> {
+        if self.eat(&T::LBracket) {
+            let start = self.tokens[self.i - 1].span.start;
+            let (name, _) = self.name()?;
+            self.expect(&T::Semi, "';' after array element type")?;
+            let n = self.expect(&T::Number(String::new()), "literal fixed array length")?;
+            let T::Number(raw) = n.kind else {
+                unreachable!()
+            };
+            let len = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=16).contains(n) && n.to_string() == raw)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "TYPE-016",
+                        "fixed array length must be canonical literal 1..16",
+                        n.span,
+                    )
+                })?;
+            let end = self.expect(&T::RBracket, "']'")?.span.end;
+            let name = if name == "Int64" { "Int".into() } else { name };
+            return Ok(TypeRef {
+                name: format!("[{name};{len}]"),
+                span: start..end,
+            });
+        }
         let (name, span) = self.name()?;
         self.type_after_name(name, span)
     }
     fn type_after_name(&mut self, name: String, span: Span) -> Result<TypeRef> {
         let builtin_arity = match name.as_str() {
-            "Optional" | "Owned" | "ArenaBox" => Some(1),
+            "Optional" | "Owned" | "ArenaBox" | "HeapBox" => Some(1),
             "Result" => Some(2),
             _ => None,
         };
@@ -176,6 +245,7 @@ impl Parser {
         let mut stdout = false;
         let mut network = false;
         let mut web = false;
+        let mut heap = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
@@ -184,6 +254,7 @@ impl Parser {
                 ("std", "io") => &mut stdout,
                 ("std", "net") => &mut network,
                 ("std", "web") => &mut web,
+                ("std", "heap") => &mut heap,
                 _ => {
                     return Err(Diagnostic::new(
                         "SEC-001",
@@ -224,31 +295,7 @@ impl Parser {
                 });
                 self.eat(&T::Semi);
             } else if self.eat(&T::Struct) {
-                let start = self.tokens[self.i - 1].span.start;
-                let (name, _) = self.name()?;
-                let type_params = self.type_params()?;
-                self.expect(&T::LBrace, "'{'")?;
-                let mut fields = Vec::new();
-                while !self.at(&T::RBrace) {
-                    let (name, span) = self.name()?;
-                    self.expect(&T::Colon, "':'")?;
-                    let ty = self.ty()?;
-                    let end = ty.span.end;
-                    fields.push(FieldDecl {
-                        name,
-                        ty,
-                        span: span.start..end,
-                    });
-                    self.eat(&T::Comma);
-                    self.eat(&T::Semi);
-                }
-                let end = self.expect(&T::RBrace, "'}'")?.span.end;
-                structs.push(StructDecl {
-                    name,
-                    type_params,
-                    fields,
-                    span: start..end,
-                });
+                structs.push(self.struct_after_keyword()?);
                 self.eat(&T::Semi);
             } else if self.eat(&T::Enum) {
                 let start = self.tokens[self.i - 1].span.start;
@@ -303,6 +350,7 @@ impl Parser {
             stdout,
             network,
             web,
+            heap,
             distinct,
             structs,
             enums,
@@ -645,11 +693,13 @@ impl Parser {
             }
             match &e.kind {
                 ExprKind::Unary(_, v) => pending.push((v, depth + 1)),
-                ExprKind::Binary(_, a, b) => {
+                ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                     pending.push((a, depth + 1));
                     pending.push((b, depth + 1));
                 }
-                ExprKind::Call(_, args) | ExprKind::GenericCall(_, _, args) => {
+                ExprKind::Call(_, args)
+                | ExprKind::GenericCall(_, _, args)
+                | ExprKind::ArrayLiteral(args) => {
                     for v in args {
                         pending.push((v, depth + 1));
                     }
@@ -666,17 +716,194 @@ impl Parser {
         Ok(())
     }
     fn prefix(&mut self) -> Result<Expr> {
-        let mut expr = self.primary()?;
-        while self.eat(&T::Dot) {
-            let (name, field_span) = self.name()?;
-            let span = expr.span.start..field_span.end;
-            expr = Expr {
-                kind: ExprKind::Field(Box::new(expr), name, field_span),
-                span,
-            };
+        let expr = self.primary()?;
+        self.postfix(expr)
+    }
+    #[inline(never)]
+    fn postfix(&mut self, mut expr: Expr) -> Result<Expr> {
+        loop {
+            if self.eat(&T::Dot) {
+                let (name, field_span) = self.name()?;
+                let span = expr.span.start..field_span.end;
+                expr = Expr {
+                    kind: ExprKind::Field(Box::new(expr), name, field_span),
+                    span,
+                };
+            } else if self.eat(&T::LBracket) {
+                expr = self.index_expression(expr)?;
+            } else {
+                break;
+            }
             self.validate_expr_depth(&expr)?;
         }
         Ok(expr)
+    }
+    #[inline(never)]
+    fn index_expression(&mut self, expr: Expr) -> Result<Expr> {
+        let index = self.expression(0)?;
+        let end = self.expect(&T::RBracket, "']' after array index")?.span.end;
+        let span = expr.span.start..end;
+        Ok(Expr {
+            kind: ExprKind::Index(Box::new(expr), Box::new(index)),
+            span,
+        })
+    }
+    #[inline(never)]
+    fn array_literal(&mut self, start: usize) -> Result<Expr> {
+        let mut values = Vec::new();
+        if !self.at(&T::RBracket) {
+            loop {
+                values.push(self.expression(0)?);
+                if values.len() > 16 {
+                    return Err(self.err("TYPE-016", "maximum sixteen initialized array elements"));
+                }
+                if !self.eat(&T::Comma) || self.at(&T::RBracket) {
+                    break;
+                }
+            }
+        }
+        let end = self
+            .expect(&T::RBracket, "']' after array literal")?
+            .span
+            .end;
+        Ok(Expr {
+            kind: ExprKind::ArrayLiteral(values),
+            span: start..end,
+        })
+    }
+    #[inline(never)]
+    fn identifier_primary(&mut self, mut n: String, span: Span) -> Result<Expr> {
+        let start = span.start;
+        let end = span.end;
+        // Double colon unambiguously separates explicit type arguments
+        // from ordinary arithmetic and relational expressions.
+        if self.at(&T::Colon)
+            && matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(T::Colon))
+        {
+            self.bump();
+            self.bump();
+            self.expect(&T::Lt, "'<' after '::'")?;
+            let mut types = Vec::new();
+            loop {
+                types.push(self.ty()?);
+                if types.len() > 4 {
+                    return Err(self.err(
+                        "GEN-001",
+                        "generic call supports at most four type arguments",
+                    ));
+                }
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+            }
+            let type_end = self.expect(&T::Gt, "'>' after type arguments")?.span.end;
+            let named = self.at(&T::LParen)
+                && matches!(
+                    self.tokens.get(self.i + 1).map(|t| &t.kind),
+                    Some(T::Ident(_))
+                )
+                && matches!(self.tokens.get(self.i + 2).map(|t| &t.kind), Some(T::Colon))
+                && !matches!(self.tokens.get(self.i + 3).map(|t| &t.kind), Some(T::Colon));
+            if self.at(&T::Dot) || named {
+                if matches!(n.as_str(), "Optional" | "Result") {
+                    return Err(self.err(
+                        "PAR-001",
+                        "built-in value constructors use Type<...>.Variant(...) syntax",
+                    ));
+                }
+                n = self.register_type(n, types, start..type_end).name;
+            } else {
+                self.expect(&T::LParen, "'(' after type arguments")?;
+                let mut args = Vec::new();
+                if !self.at(&T::RParen) {
+                    loop {
+                        args.push(self.expression(0)?);
+                        if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                            break;
+                        }
+                    }
+                }
+                let end = self.expect(&T::RParen, "')'")?.span.end;
+                let result = Expr {
+                    kind: ExprKind::GenericCall(n, types, args),
+                    span: start..end,
+                };
+                self.validate_expr_depth(&result)?;
+                return Ok(result);
+            }
+        }
+        let generic = matches!(n.as_str(), "Optional" | "Result");
+        if generic {
+            n = self.type_after_name(n, span.clone())?.name;
+        }
+        // Preserve existing qualified external-call parsing, including
+        // rejection of unknown external calls. A bare dot is a field.
+        let qualified_call = matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Dot))
+            && matches!(
+                self.tokens.get(self.i + 1).map(|t| &t.kind),
+                Some(T::Ident(_))
+            )
+            && matches!(
+                self.tokens.get(self.i + 2).map(|t| &t.kind),
+                Some(T::LParen)
+            );
+        if generic && !qualified_call {
+            return Err(self.err(
+                "PAR-001",
+                "generic value requires an explicit qualified variant constructor",
+            ));
+        }
+        if qualified_call {
+            self.bump();
+            let (part, _) = self.name()?;
+            n.push('.');
+            n.push_str(&part);
+        }
+        if self.eat(&T::LParen) {
+            let named = matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Ident(_)))
+                && matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(T::Colon))
+                && !matches!(self.tokens.get(self.i + 2).map(|t| &t.kind), Some(T::Colon));
+            let kind = if named {
+                let mut fields = Vec::new();
+                loop {
+                    let (name, field_span) = self.name()?;
+                    self.expect(&T::Colon, "':'")?;
+                    let value = self.expression(0)?;
+                    let end = value.span.end;
+                    fields.push(FieldInit {
+                        name,
+                        value,
+                        span: field_span.start..end,
+                    });
+                    if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                        break;
+                    }
+                }
+                ExprKind::Construct(n, fields)
+            } else {
+                let mut args = Vec::new();
+                if !self.at(&T::RParen) {
+                    loop {
+                        args.push(self.expression(0)?);
+                        if !self.eat(&T::Comma) || self.at(&T::RParen) {
+                            break;
+                        }
+                    }
+                }
+                ExprKind::Call(n, args)
+            };
+            let e = self.expect(&T::RParen, "')'")?.span.end;
+            let result = Expr {
+                kind,
+                span: start..e,
+            };
+            self.validate_expr_depth(&result)?;
+            return Ok(result);
+        }
+        Ok(Expr {
+            kind: ExprKind::Name(n),
+            span: start..end,
+        })
     }
     fn primary(&mut self) -> Result<Expr> {
         let token = self.bump();
@@ -739,148 +966,14 @@ impl Parser {
                 self.validate_expr_depth(&result)?;
                 return Ok(result);
             }
+            T::LBracket => return self.array_literal(start),
             T::LParen => {
                 let mut expr = self.expression(0)?;
                 let e = self.expect(&T::RParen, "')'")?.span.end;
                 expr.span = start..e;
                 return Ok(expr);
             }
-            T::Ident(mut n) => {
-                // Double colon unambiguously separates explicit type arguments
-                // from ordinary arithmetic and relational expressions.
-                if self.at(&T::Colon)
-                    && matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(T::Colon))
-                {
-                    self.bump();
-                    self.bump();
-                    self.expect(&T::Lt, "'<' after '::'")?;
-                    let mut types = Vec::new();
-                    loop {
-                        types.push(self.ty()?);
-                        if types.len() > 4 {
-                            return Err(self.err(
-                                "GEN-001",
-                                "generic call supports at most four type arguments",
-                            ));
-                        }
-                        if !self.eat(&T::Comma) {
-                            break;
-                        }
-                    }
-                    let type_end = self.expect(&T::Gt, "'>' after type arguments")?.span.end;
-                    let named = self.at(&T::LParen)
-                        && matches!(
-                            self.tokens.get(self.i + 1).map(|t| &t.kind),
-                            Some(T::Ident(_))
-                        )
-                        && matches!(self.tokens.get(self.i + 2).map(|t| &t.kind), Some(T::Colon))
-                        && !matches!(self.tokens.get(self.i + 3).map(|t| &t.kind), Some(T::Colon));
-                    if self.at(&T::Dot) || named {
-                        if matches!(n.as_str(), "Optional" | "Result") {
-                            return Err(self.err(
-                                "PAR-001",
-                                "built-in value constructors use Type<...>.Variant(...) syntax",
-                            ));
-                        }
-                        n = self.register_type(n, types, start..type_end).name;
-                    } else {
-                        self.expect(&T::LParen, "'(' after type arguments")?;
-                        let mut args = Vec::new();
-                        if !self.at(&T::RParen) {
-                            loop {
-                                args.push(self.expression(0)?);
-                                if !self.eat(&T::Comma) || self.at(&T::RParen) {
-                                    break;
-                                }
-                            }
-                        }
-                        let end = self.expect(&T::RParen, "')'")?.span.end;
-                        let result = Expr {
-                            kind: ExprKind::GenericCall(n, types, args),
-                            span: start..end,
-                        };
-                        self.validate_expr_depth(&result)?;
-                        return Ok(result);
-                    }
-                }
-                let generic = matches!(n.as_str(), "Optional" | "Result");
-                if generic {
-                    n = self.type_after_name(n, token.span.clone())?.name;
-                }
-                // Preserve existing qualified external-call parsing, including
-                // rejection of unknown external calls. A bare dot is a field.
-                let qualified_call =
-                    matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Dot))
-                        && matches!(
-                            self.tokens.get(self.i + 1).map(|t| &t.kind),
-                            Some(T::Ident(_))
-                        )
-                        && matches!(
-                            self.tokens.get(self.i + 2).map(|t| &t.kind),
-                            Some(T::LParen)
-                        );
-                if generic && !qualified_call {
-                    return Err(self.err(
-                        "PAR-001",
-                        "generic value requires an explicit qualified variant constructor",
-                    ));
-                }
-                if qualified_call {
-                    self.bump();
-                    let (part, _) = self.name()?;
-                    n.push('.');
-                    n.push_str(&part);
-                }
-                if self.eat(&T::LParen) {
-                    let named =
-                        matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Ident(_)))
-                            && matches!(
-                                self.tokens.get(self.i + 1).map(|t| &t.kind),
-                                Some(T::Colon)
-                            )
-                            && !matches!(
-                                self.tokens.get(self.i + 2).map(|t| &t.kind),
-                                Some(T::Colon)
-                            );
-                    let kind = if named {
-                        let mut fields = Vec::new();
-                        loop {
-                            let (name, field_span) = self.name()?;
-                            self.expect(&T::Colon, "':'")?;
-                            let value = self.expression(0)?;
-                            let end = value.span.end;
-                            fields.push(FieldInit {
-                                name,
-                                value,
-                                span: field_span.start..end,
-                            });
-                            if !self.eat(&T::Comma) || self.at(&T::RParen) {
-                                break;
-                            }
-                        }
-                        ExprKind::Construct(n, fields)
-                    } else {
-                        let mut args = Vec::new();
-                        if !self.at(&T::RParen) {
-                            loop {
-                                args.push(self.expression(0)?);
-                                if !self.eat(&T::Comma) || self.at(&T::RParen) {
-                                    break;
-                                }
-                            }
-                        }
-                        ExprKind::Call(n, args)
-                    };
-                    let e = self.expect(&T::RParen, "')'")?.span.end;
-                    let result = Expr {
-                        kind,
-                        span: start..e,
-                    };
-                    self.validate_expr_depth(&result)?;
-                    return Ok(result);
-                }
-                ExprKind::Name(n)
-            }
+            T::Ident(n) => return self.identifier_primary(n, token.span),
             _ => {
                 return Err(Diagnostic::new(
                     "PAR-001",

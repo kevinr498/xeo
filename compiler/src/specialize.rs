@@ -26,6 +26,7 @@ fn reserved(name: &str) -> bool {
                 | "Result"
                 | "Owned"
                 | "ArenaBox"
+                | "HeapBox"
                 | "allocate"
                 | "extract"
                 | "drop"
@@ -86,6 +87,15 @@ impl Expander {
         subst: &Substitution,
         depth: usize,
     ) -> Result<String> {
+        if let Some((element, len)) = name
+            .strip_prefix('[')
+            .and_then(|n| n.strip_suffix(']'))
+            .and_then(|n| n.split_once(';'))
+        {
+            // Arrays are fixed concrete value types, not user specializations.
+            let element = self.type_name(element, span, subst, depth)?;
+            return Ok(format!("[{element};{len}]"));
+        }
         if let Some(v) = subst.get(name) {
             return Ok(v.clone());
         }
@@ -114,7 +124,7 @@ impl Expander {
             }
             if !matches!(
                 generic.base.as_str(),
-                "Optional" | "Result" | "Owned" | "ArenaBox"
+                "Optional" | "Result" | "Owned" | "ArenaBox" | "HeapBox"
             ) {
                 self.request_aggregate(&generic.base, &key, &args, span, depth + 1)?;
                 return Ok(key);
@@ -232,7 +242,10 @@ impl Expander {
         Ok(())
     }
     fn validate_arg(&self, ty: &TypeRef) -> Result<()> {
-        if ty.name.starts_with("Owned<") || ty.name.starts_with("ArenaBox<") {
+        if ty.name.starts_with("Owned<")
+            || ty.name.starts_with("ArenaBox<")
+            || ty.name.starts_with("HeapBox<")
+        {
             return Err(err(
                 "affine values are not explicit generic type arguments in this milestone",
                 &ty.span,
@@ -363,8 +376,13 @@ impl Expander {
                     self.expression(&mut field.value, subst, depth)?;
                 }
             }
+            ExprKind::ArrayLiteral(values) => {
+                for v in values {
+                    self.expression(v, subst, depth)?;
+                }
+            }
             ExprKind::Unary(_, v) | ExprKind::Field(v, _, _) => self.expression(v, subst, depth)?,
-            ExprKind::Binary(_, a, b) => {
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
                 self.expression(a, subst, depth)?;
                 self.expression(b, subst, depth)?;
             }

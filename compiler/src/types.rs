@@ -91,9 +91,11 @@ pub enum Type {
     Nominal { name: String, repr: Primitive },
     Struct { name: String, words: usize },
     Enum { name: String, words: usize },
+    Array { element: Box<Type>, len: usize },
     Reference { mutable: bool, pointee: Box<Type> },
     Owned(Box<Type>),
     ArenaBox(Box<Type>),
+    HeapBox(Box<Type>),
 }
 impl Type {
     pub const INT: Self = Self::Primitive(Primitive::Integer(Integer::INT));
@@ -110,14 +112,21 @@ impl Type {
         match self {
             Self::Unit => 0,
             Self::Struct { words, .. } | Self::Enum { words, .. } => *words,
+            Self::Array { element, len } => element.words() * len,
             _ => 1,
         }
     }
     pub fn aggregate(&self) -> bool {
-        matches!(self, Self::Struct { .. } | Self::Enum { .. })
+        matches!(
+            self,
+            Self::Struct { .. } | Self::Enum { .. } | Self::Array { .. }
+        )
     }
     pub fn affine(&self) -> bool {
-        matches!(self, Self::Owned(_) | Self::ArenaBox(_))
+        matches!(self, Self::Owned(_) | Self::ArenaBox(_) | Self::HeapBox(_))
+    }
+    pub fn heap(&self) -> bool {
+        matches!(self, Self::HeapBox(_))
     }
     pub fn arena(&self) -> bool {
         matches!(self, Self::ArenaBox(_))
@@ -129,9 +138,11 @@ impl Type {
             Self::Unit
             | Self::Struct { .. }
             | Self::Enum { .. }
+            | Self::Array { .. }
             | Self::Reference { .. }
             | Self::Owned(_)
-            | Self::ArenaBox(_) => false,
+            | Self::ArenaBox(_)
+            | Self::HeapBox(_) => false,
         }
     }
 }
@@ -139,9 +150,11 @@ impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unit => write!(f, "Unit"),
+            Self::Array { element, len } => write!(f, "[{element};{len}]"),
             Self::Primitive(p) => write!(f, "{p}"),
             Self::Owned(inner) => write!(f, "Owned<{inner}>"),
             Self::ArenaBox(inner) => write!(f, "ArenaBox<{inner}>"),
+            Self::HeapBox(inner) => write!(f, "HeapBox<{inner}>"),
             Self::Reference { mutable, pointee } => {
                 write!(f, "&{}{pointee}", if *mutable { "mut " } else { "" })
             }

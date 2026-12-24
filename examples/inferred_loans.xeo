@@ -1,0 +1,23 @@
+import std.io
+
+struct Account { balance:UInt64 }
+
+fn main() {
+    var account=Account(balance:42)
+    let view=&account
+    io.println((*view).balance)
+    // Last use of the shared loan was above.
+    account=Account(balance:58)
+    let edit=&mut account
+    let before=(*edit).balance;
+    *edit=Account(balance:before+10)
+    io.println((*edit).balance)
+    // Exclusive loan ends after its last use.
+    io.println(account.balance)
+    var n:UInt64=0
+    while n<3 {
+        let loop_view=&n
+        io.println(*loop_view)
+        n+=1
+    }
+}

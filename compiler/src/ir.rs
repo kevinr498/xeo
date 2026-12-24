@@ -8,6 +8,8 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Program {
     pub stdout: bool,
+    /// Exact approved pages if the checked program actually allocates heap storage.
+    pub heap_pages: Option<u8>,
     pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,
@@ -41,6 +43,7 @@ pub struct Function {
     pub locals: usize,
     pub scratch: usize,
     pub arena_slots: Vec<usize>,
+    pub heap_slots: Vec<usize>,
     pub body: Vec<Stmt>,
 }
 #[derive(Debug, Clone)]
@@ -58,6 +61,8 @@ pub enum ExprKind {
     ArenaAllocate(Box<Expr>),
     ArenaExtract(Box<Expr>),
     ArenaDrop(Box<Expr>),
+    HeapAllocate(Box<Expr>),
+    HeapUnbox(Box<Expr>),
     Borrow {
         slot: usize,
         mutable: bool,
@@ -70,6 +75,11 @@ pub enum ExprKind {
         fields: Vec<(usize, Expr)>,
     },
     Field(Box<Expr>, usize),
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    ArrayLength(Box<Expr>),
     Print(Box<Expr>),
     Convert {
         from: Integer,
@@ -155,6 +165,10 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => {
                 e.ty.words() + fields.iter().map(|(_, v)| expr(v)).sum::<usize>()
             }
+            ExprKind::HeapAllocate(v) => expr(v) + usize::from(!v.ty.aggregate()),
+            ExprKind::HeapUnbox(v) => expr(v) + e.ty.words(),
+            ExprKind::Index { base, index } => base.ty.words() + expr(base) + expr(index),
+            ExprKind::ArrayLength(v) => expr(v),
             ExprKind::ArenaAllocate(v)
             | ExprKind::ArenaExtract(v)
             | ExprKind::ArenaDrop(v)
@@ -205,7 +219,9 @@ pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
         ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields
             .iter()
             .any(|(_, v)| conflicts_with_loan(v, root, exclusive)),
-        ExprKind::ArenaAllocate(v)
+        ExprKind::HeapAllocate(v)
+        | ExprKind::HeapUnbox(v)
+        | ExprKind::ArenaAllocate(v)
         | ExprKind::ArenaExtract(v)
         | ExprKind::ArenaDrop(v)
         | ExprKind::Field(v, _)
@@ -214,6 +230,11 @@ pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
         | ExprKind::NominalUnwrap(v)
         | ExprKind::Convert { value: v, .. }
         | ExprKind::Unary(_, v) => conflicts_with_loan(v, root, exclusive),
+        ExprKind::Index { base, index } => {
+            conflicts_with_loan(base, root, exclusive)
+                || conflicts_with_loan(index, root, exclusive)
+        }
+        ExprKind::ArrayLength(v) => conflicts_with_loan(v, root, exclusive),
         ExprKind::Binary(_, a, b) => {
             conflicts_with_loan(a, root, exclusive) || conflicts_with_loan(b, root, exclusive)
         }
@@ -239,7 +260,11 @@ pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) 
             effect |= throwing.contains(id);
         }
         ExprKind::MoveLocal(_) => affine = true,
-        ExprKind::ArenaAllocate(v) | ExprKind::ArenaExtract(v) | ExprKind::ArenaDrop(v) => {
+        ExprKind::HeapAllocate(v)
+        | ExprKind::HeapUnbox(v)
+        | ExprKind::ArenaAllocate(v)
+        | ExprKind::ArenaExtract(v)
+        | ExprKind::ArenaDrop(v) => {
             visit(v);
             affine = true;
         }
@@ -248,12 +273,17 @@ pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) 
                 visit(v);
             }
         }
-        ExprKind::Field(v, _)
+        ExprKind::ArrayLength(v)
+        | ExprKind::Field(v, _)
         | ExprKind::Print(v)
         | ExprKind::NominalWrap(v)
         | ExprKind::NominalUnwrap(v)
         | ExprKind::Convert { value: v, .. }
         | ExprKind::Unary(_, v) => visit(v),
+        ExprKind::Index { base, index } => {
+            visit(base);
+            visit(index);
+        }
         ExprKind::Binary(_, a, b) => {
             visit(a);
             visit(b);

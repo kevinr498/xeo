@@ -43,3 +43,5 @@ The [0.10 arena owners](native-arena.md) are deliberately excluded from referenc
 The [0.11 exception mode](typed-exceptions.md) conservatively excludes reference parameters across the whole source until combined effect/borrow safety is implemented.
 
 The later [0.13 exceptional arena cleanup](exceptional-cleanup.md) permits local affine/arena owners with conservative whole-expression and lexical-floor restrictions in exception mode. Affine signatures, reference parameters and general ownership unwinding remain excluded.
+
+The later [0.73 bounded inferred local loans](inferred-local-loans.md) extend this initial call-only profile to nonescaping immutable local reference bindings and conservative last-use liveness; exception-enabled source still disallows reference parameters.

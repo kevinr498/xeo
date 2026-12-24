@@ -1,0 +1,35 @@
+import std.db
+type InvoiceId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    rate: UInt64
+}
+@table("rates")
+model Rate {
+    @primary id: UInt64
+    cents: UInt64
+    fee: Optional<UInt16>
+}
+query invoice_rate(id:InvoiceId) {
+    SELECT rate FROM Invoice WHERE id=:id
+}
+query rate_details(id:UInt64) {
+    SELECT cents,fee FROM Rate WHERE id=:id
+}
+struct RateDetails {
+    cents:UInt64
+    fee:Optional<UInt16>
+}
+input invoice:InvoiceId
+fn nextRate(x:UInt64)->UInt64 {return x+1}
+fn sum(row:RateDetails)->UInt64 {match row.fee {Some(fee)=>{return row.cents+UInt64(fee)} None=>{return row.cents+17}}}
+fn main(){
+    transaction db input nullable record read plan {
+        let rate=db.readRequired(invoice_rate,input.invoice)
+        let key=nextRate(rate)
+        let row=db.readRecord(rate_details,RateDetails,key)
+        let total=sum(row)
+        db.returnScalar(UInt64,total)
+    }
+}

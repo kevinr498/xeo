@@ -346,6 +346,14 @@ pub fn run(args: &[OsString]) -> Result<i32> {
             .map_err(|d| d.render(&source.to_string_lossy(), &text))?
         || db::is_input_relational_transfer_ordered_application(&text)
             .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_read_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_nullable_record_read_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_record_read_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_optional_read_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
         return run_ordered_profile(
             &source,
@@ -949,6 +957,8 @@ struct OrderedPolicy {
     inputs: Vec<(String, String)>,
     native_input: Option<String>,
     second_native_input: Option<String>,
+    optional_steps: std::collections::BTreeSet<usize>,
+    record_steps: std::collections::BTreeSet<usize>,
 }
 #[cfg(test)]
 fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
@@ -1209,6 +1219,7 @@ fn parse_ordered_policy_input_row_mode(
         false,
     )
 }
+#[cfg(test)]
 fn parse_ordered_policy_input_transfer_mode(
     raw: &[u8],
     tenant: bool,
@@ -1225,6 +1236,169 @@ fn parse_ordered_policy_input_transfer_mode(
     relational: bool,
     input_row: bool,
     transfer: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_read_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        input_row,
+        transfer,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_read_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+    transfer: bool,
+    read_only: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_optional_read_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        input_row,
+        transfer,
+        read_only,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_optional_read_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+    transfer: bool,
+    read_only: bool,
+    optional_read: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_record_read_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        input_row,
+        transfer,
+        read_only,
+        optional_read,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_record_read_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+    transfer: bool,
+    read_only: bool,
+    optional_read: bool,
+    record_read: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_nullable_record_read_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        input_row,
+        transfer,
+        read_only,
+        optional_read,
+        record_read,
+        false,
+    )
+}
+fn parse_ordered_policy_input_nullable_record_read_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+    transfer: bool,
+    read_only: bool,
+    optional_read: bool,
+    record_read: bool,
+    nullable_record: bool,
 ) -> Result<OrderedPolicy> {
     if usize::from(tenant) + usize::from(outbox) + usize::from(update) > 1 {
         return Err(fail("mixed ordered profile unsupported"));
@@ -1258,7 +1432,15 @@ fn parse_ordered_policy_input_transfer_mode(
     {
         return Err(fail("input profile must be ordinary"));
     }
-    let expected_table = if transfer {
+    let expected_table = if nullable_record {
+        "[database.input_nullable_record_read_plan]"
+    } else if record_read {
+        "[database.input_record_read_plan]"
+    } else if optional_read {
+        "[database.input_optional_read_plan]"
+    } else if read_only {
+        "[database.input_read_plan]"
+    } else if transfer {
         "[database.input_relational_transfer_plan]"
     } else if input_row {
         "[database.input_relational_row_plan]"
@@ -1385,6 +1567,8 @@ fn parse_ordered_policy_input_transfer_mode(
         .and_then(|v| v.strip_suffix(']'))
         .ok_or_else(|| fail("ordered steps must be a literal list"))?;
     let mut steps = Vec::new();
+    let mut optional_steps = std::collections::BTreeSet::new();
+    let mut record_steps = std::collections::BTreeSet::new();
     for entry in entries.split(',') {
         let e = entry.trim_matches([' ', '\t']);
         let e = e
@@ -1395,8 +1579,21 @@ fn parse_ordered_policy_input_transfer_mode(
             .split_once(':')
             .ok_or_else(|| fail("ordered step must be kind:name"))?;
         let kind = match k {
-            "lookup" => db::OrderedKind::Lookup,
-            "insert" => db::OrderedKind::Insert,
+            "read" if read_only => db::OrderedKind::Lookup,
+            "nullable_record" if nullable_record => {
+                record_steps.insert(steps.len());
+                db::OrderedKind::Lookup
+            }
+            "record" if record_read && !nullable_record => {
+                record_steps.insert(steps.len());
+                db::OrderedKind::Lookup
+            }
+            "optional" if optional_read => {
+                optional_steps.insert(steps.len());
+                db::OrderedKind::Lookup
+            }
+            "lookup" if !read_only => db::OrderedKind::Lookup,
+            "insert" if !read_only => db::OrderedKind::Insert,
             "enqueue" if outbox => db::OrderedKind::Enqueue,
             "update" if update => db::OrderedKind::Update,
             _ => return Err(fail("unknown ordered step kind")),
@@ -1414,7 +1611,9 @@ fn parse_ordered_policy_input_transfer_mode(
     }
     let insert = steps.iter().any(|(k, _)| *k == db::OrderedKind::Insert);
     let lookup = steps.iter().any(|(k, _)| *k == db::OrderedKind::Lookup);
-    let valid = if update {
+    let valid = if read_only {
+        lookup && steps.iter().all(|(k, _)| *k == db::OrderedKind::Lookup)
+    } else if update {
         steps.iter().any(|(k, _)| *k == db::OrderedKind::Update) && (insert || lookup)
     } else if outbox {
         insert
@@ -1427,6 +1626,14 @@ fn parse_ordered_policy_input_transfer_mode(
     } else {
         lookup && insert
     };
+    if record_read && record_steps.is_empty() {
+        return Err(fail("record read manifest requires explicit record step"));
+    }
+    if optional_read && optional_steps.is_empty() {
+        return Err(fail(
+            "optional read manifest requires explicit optional step",
+        ));
+    }
     if steps.len() < 2 || !valid {
         return Err(fail(if update {
             "update manifest requires UPDATE and another Lookup/INSERT"
@@ -1547,6 +1754,8 @@ fn parse_ordered_policy_input_transfer_mode(
         inputs,
         native_input,
         second_native_input,
+        optional_steps,
+        record_steps,
     })
 }
 fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
@@ -1996,6 +2205,21 @@ fn run_ordered_profile(
     input_path: Option<&Path>,
 ) -> Result<i32> {
     let input_profile = input_path.is_some();
+    let nullable_record = input_profile
+        && db::is_input_nullable_record_read_ordered_application(text)
+            .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let record_read = nullable_record
+        || input_profile
+            && db::is_input_record_read_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let optional_read = input_profile
+        && db::is_input_optional_read_ordered_application(text)
+            .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let read_only = record_read
+        || optional_read
+        || input_profile
+            && db::is_input_read_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let transfer = input_profile
         && db::is_input_relational_transfer_ordered_application(text)
             .map_err(|d| d.render(&source.to_string_lossy(), text))?;
@@ -2020,7 +2244,15 @@ fn run_ordered_profile(
         || (input_profile
             && db::is_input_computed_ordered_application(text)
                 .map_err(|d| d.render(&source.to_string_lossy(), text))?);
-    let app = if transfer {
+    let app = if nullable_record {
+        db::parse_input_nullable_record_read_ordered_application(text)
+    } else if record_read {
+        db::parse_input_record_read_ordered_application(text)
+    } else if optional_read {
+        db::parse_input_optional_read_ordered_application(text)
+    } else if read_only {
+        db::parse_input_read_ordered_application(text)
+    } else if transfer {
         db::parse_input_relational_transfer_ordered_application(text)
     } else if input_row {
         db::parse_input_relational_row_ordered_application(text)
@@ -2058,7 +2290,7 @@ fn run_ordered_profile(
     .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let (_, raw) =
         crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
-    let policy = parse_ordered_policy_input_transfer_mode(
+    let policy = parse_ordered_policy_input_nullable_record_read_mode(
         &raw,
         tenant,
         outbox,
@@ -2074,6 +2306,10 @@ fn run_ordered_profile(
         relational,
         input_row,
         transfer,
+        read_only,
+        optional_read,
+        record_read,
+        nullable_record,
     )?;
     if policy.steps.len() != app.steps().len()
         || policy
@@ -2083,6 +2319,24 @@ fn run_ordered_profile(
             .any(|((kind, name), s)| *kind != s.kind() || name != s.name())
     {
         return Err(fail("ordered step sequence differs from explicit approval"));
+    }
+    if policy.record_steps
+        != (0..app.steps().len())
+            .filter(|i| app.read_step_record(*i))
+            .collect()
+    {
+        return Err(fail(
+            "record read step shape differs from explicit approval",
+        ));
+    }
+    if policy.optional_steps
+        != (0..app.steps().len())
+            .filter(|i| app.read_step_optional(*i))
+            .collect()
+    {
+        return Err(fail(
+            "optional read step cardinality differs from explicit approval",
+        ));
     }
     if policy.inputs
         != app
@@ -2214,6 +2468,89 @@ fn run_ordered_profile(
         })
         .collect::<Vec<_>>();
     let approval = match &policy.identity {
+        OrderedIdentity::Role(role) if nullable_record => {
+            ordered::Approval::InputNullableRecordRead(
+                xeo_postgres::ApprovedReadPlan::with_nullable_records(
+                    policy.port,
+                    &policy.database,
+                    role,
+                    &ca,
+                    app.schema(),
+                    &policy
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, n))| {
+                            if policy.record_steps.contains(&i) {
+                                xeo_postgres::ReadStepSpec::NullableRecord(n)
+                            } else {
+                                xeo_postgres::ReadStepSpec::Required(n)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|_| fail("invalid approved nullable record read endpoint or plans"))?,
+            )
+        }
+        OrderedIdentity::Role(role) if record_read => ordered::Approval::InputRecordRead(
+            xeo_postgres::ApprovedReadPlan::with_records(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &policy
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, n))| {
+                        if policy.record_steps.contains(&i) {
+                            xeo_postgres::ReadStepSpec::Record(n)
+                        } else {
+                            xeo_postgres::ReadStepSpec::Required(n)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| fail("invalid approved record read endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if optional_read => ordered::Approval::InputOptionalRead(
+            xeo_postgres::ApprovedReadPlan::with_cardinality(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &policy
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, n))| {
+                        if policy.optional_steps.contains(&i) {
+                            xeo_postgres::ReadStepSpec::Optional(n)
+                        } else {
+                            xeo_postgres::ReadStepSpec::Required(n)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| fail("invalid approved optional read endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if read_only => ordered::Approval::InputRead(
+            xeo_postgres::ApprovedReadPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &policy
+                    .steps
+                    .iter()
+                    .map(|(_, n)| n.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|_| fail("invalid approved read-only endpoint or plans"))?,
+        ),
         OrderedIdentity::Role(role) if transfer => ordered::Approval::InputRelationalTransfer(
             xeo_postgres::ApprovedUpdatePlan::new(
                 policy.port,
@@ -2403,11 +2740,25 @@ fn run_ordered_profile(
     let steps = policy
         .steps
         .iter()
-        .map(|(k, n)| {
+        .enumerate()
+        .map(|(i, (k, n))| {
             format!(
                 "{}:{n}",
                 match k {
-                    db::OrderedKind::Lookup => "lookup",
+                    db::OrderedKind::Lookup =>
+                        if policy.record_steps.contains(&i) {
+                            if nullable_record {
+                                "nullable_record"
+                            } else {
+                                "record"
+                            }
+                        } else if policy.optional_steps.contains(&i) {
+                            "optional"
+                        } else if read_only {
+                            "read"
+                        } else {
+                            "lookup"
+                        },
                     db::OrderedKind::Insert => "insert",
                     db::OrderedKind::Enqueue => "enqueue",
                     db::OrderedKind::Update => "update",
@@ -2425,6 +2776,10 @@ fn run_ordered_profile(
         None
     };
     let canonical=match &policy.identity{
+        OrderedIdentity::Role(role) if nullable_record=>format!("xeo-db-broker-v28\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=repeatable-read-input-nullable-record-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Role(role) if record_read=>format!("xeo-db-broker-v27\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=repeatable-read-input-record-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Role(role) if optional_read=>format!("xeo-db-broker-v26\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=repeatable-read-input-optional-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
+        OrderedIdentity::Role(role) if read_only=>format!("xeo-db-broker-v25\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=repeatable-read-input-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role) if transfer=>format!("xeo-db-broker-v24\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-transfer-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
         OrderedIdentity::Role(role) if input_row=>format!("xeo-db-broker-v23\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-row-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
         OrderedIdentity::Role(role) if relational=>format!("xeo-db-broker-v22\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_inputs={},{}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),policy.second_native_input.as_deref().expect("checked second native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
@@ -3406,5 +3761,200 @@ mod relational_input_row_policy_tests {
             true
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod read_input_policy_tests {
+    use super::*;
+    #[test]
+    fn read_input_manifest_requires_read_only_kind_and_no_native_import() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_read_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"reader\"\nca_sha256=\"{}\"\nsteps=[\"read:invoice_rate\",\"read:rate_cents\"]\ninputs=[\"invoice:InvoiceId\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_read_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            )
+        };
+        assert!(parse(&base).is_ok());
+        for bad in [
+            base.replace("read:rate_cents", "lookup:rate_cents"),
+            base.replace("read:rate_cents", "insert:rate_cents"),
+            base.replace("[database.input_read_plan]", "[database.input_plan]"),
+            format!("{base}native_input=\"invoice:InvoiceId\"\n"),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod optional_read_input_policy_tests {
+    use super::*;
+    #[test]
+    fn optional_read_input_manifest_seals_cardinality_separately() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_optional_read_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"reader\"\nca_sha256=\"{}\"\nsteps=[\"read:invoice_rate\",\"optional:rate_cents\"]\ninputs=[\"invoice:InvoiceId\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_optional_read_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+            )
+        };
+        assert_eq!(
+            parse(&base).unwrap().optional_steps,
+            [1].into_iter().collect()
+        );
+        for bad in [
+            base.replace("optional:rate_cents", "read:rate_cents"),
+            base.replace("optional:rate_cents", "lookup:rate_cents"),
+            base.replace(
+                "[database.input_optional_read_plan]",
+                "[database.input_read_plan]",
+            ),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+        assert!(parse_ordered_policy_input_read_mode(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod record_read_input_policy_tests {
+    use super::*;
+    #[test]
+    fn record_manifest_is_not_scalar_optional_or_mixed() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_record_read_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"reader\"\nca_sha256=\"{}\"\nsteps=[\"read:invoice_rate\",\"record:rate_details\"]\ninputs=[\"invoice:InvoiceId\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_record_read_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+            )
+        };
+        assert_eq!(
+            parse(&base).unwrap().record_steps,
+            std::collections::BTreeSet::from([1])
+        );
+        for bad in [
+            base.replace("record:rate_details", "read:rate_details"),
+            base.replace("record:rate_details", "optional:rate_details"),
+            base.replace("record:rate_details", "insert:rate_details"),
+            base.replace(
+                "[database.input_record_read_plan]",
+                "[database.input_read_plan]",
+            ),
+            format!("{base}native_input=\"invoice:InvoiceId\"\n"),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod nullable_record_read_input_policy_tests {
+    use super::*;
+    #[test]
+    fn nullable_record_manifest_is_explicit() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_nullable_record_read_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"reader\"\nca_sha256=\"{}\"\nsteps=[\"read:invoice_rate\",\"nullable_record:rate_details\"]\ninputs=[\"invoice:InvoiceId\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_nullable_record_read_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                true,
+            )
+        };
+        assert_eq!(
+            parse(&base).unwrap().record_steps,
+            std::collections::BTreeSet::from([1])
+        );
+        for bad in [
+            base.replace("nullable_record:rate_details", "record:rate_details"),
+            base.replace("nullable_record:rate_details", "read:rate_details"),
+            base.replace("nullable_record:rate_details", "optional:rate_details"),
+            base.replace(
+                "[database.input_nullable_record_read_plan]",
+                "[database.input_record_read_plan]",
+            ),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
     }
 }

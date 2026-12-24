@@ -330,6 +330,10 @@ pub const MAX_TRANSACTION_STEPS: usize = 16;
 #[derive(Clone)]
 #[cfg_attr(not(feature = "libpq"), allow(dead_code))]
 enum PlanStep {
+    Read(xeo_compiler::db::Query),
+    ReadOptional(xeo_compiler::db::Query),
+    ReadRecord(xeo_compiler::db::Query),
+    ReadNullableRecord(xeo_compiler::db::Query),
     Lookup(xeo_compiler::db::Lookup),
     Insert(xeo_compiler::db::Insert),
     Enqueue(xeo_compiler::db::Enqueue),
@@ -338,7 +342,11 @@ enum PlanStep {
 impl PlanStep {
     fn kind(&self) -> StepKind {
         match self {
-            Self::Lookup(_) => StepKind::Lookup,
+            Self::Lookup(_)
+            | Self::Read(_)
+            | Self::ReadOptional(_)
+            | Self::ReadRecord(_)
+            | Self::ReadNullableRecord(_) => StepKind::Lookup,
             Self::Insert(_) => StepKind::Insert,
             Self::Enqueue(_) => StepKind::Enqueue,
             Self::Update(_) => StepKind::Update,
@@ -467,6 +475,159 @@ fn resolve_plan_steps(
     }
 
     Ok(steps)
+}
+/// Explicit immutable ordinary read-only authority. The public wrapper
+/// exposes no mutation methods or generic transaction handle.
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedReadPlan {
+    endpoint: ApprovedLoopback,
+    schema: xeo_compiler::db::Schema,
+    steps: Vec<PlanStep>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStepSpec<'a> {
+    Required(&'a str),
+    Optional(&'a str),
+    Record(&'a str),
+    NullableRecord(&'a str),
+}
+impl ApprovedReadPlan {
+    pub fn new(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        names: &[&str],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        let specs = names
+            .iter()
+            .map(|n| ReadStepSpec::Required(n))
+            .collect::<Vec<_>>();
+        Self::with_cardinality(port, database, role, ca, schema, &specs)
+    }
+    pub fn with_cardinality(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[ReadStepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        Self::read_mode(port, database, role, ca, schema, specs, false, false)
+    }
+    pub fn with_records(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[ReadStepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        Self::read_mode(port, database, role, ca, schema, specs, true, false)
+    }
+    pub fn with_nullable_records(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[ReadStepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        Self::read_mode(port, database, role, ca, schema, specs, true, true)
+    }
+    fn read_mode(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[ReadStepSpec<'_>],
+        records: bool,
+        nullable: bool,
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        if records
+            && !specs.iter().any(|s| {
+                if nullable {
+                    matches!(s, ReadStepSpec::NullableRecord(_))
+                } else {
+                    matches!(s, ReadStepSpec::Record(_))
+                }
+            })
+        {
+            return Err(PlanApprovalError::Configuration);
+        }
+        if schema.is_tenant_scoped()
+            || schema.has_outbox()
+            || schema.has_versions()
+            || schema.has_updates()
+            || !schema.lookups().is_empty()
+            || !schema.inserts().is_empty()
+            || !schema.enqueues().is_empty()
+            || schema.queries().is_empty()
+            || schema.queries().iter().any(|q| {
+                !q.at_most_one
+                    || !(1..=if records { 4 } else { 1 }).contains(&q.projection.len())
+                    || q.projection.iter().any(|p| {
+                        (!nullable && p.nullable)
+                            || !matches!(p.ty.scalar, xeo_compiler::db::Scalar::Integer(_))
+                    })
+            })
+        {
+            return Err(PlanApprovalError::Configuration);
+        }
+        if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
+            return Err(PlanApprovalError::Length);
+        }
+        let mut steps = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let (name, mode) = match spec {
+                ReadStepSpec::Required(n) => (*n, 0),
+                ReadStepSpec::Optional(n) if !records => (*n, 1),
+                ReadStepSpec::Record(n) if records && !nullable => (*n, 2),
+                ReadStepSpec::NullableRecord(n) if nullable => (*n, 3),
+                _ => return Err(PlanApprovalError::Configuration),
+            };
+            let q = schema.queries().iter().find(|q| q.name == name).ok_or(
+                PlanApprovalError::UnknownStep {
+                    step: i + 1,
+                    kind: StepKind::Lookup,
+                },
+            )?;
+            let nulls = q.projection.iter().filter(|p| p.nullable).count();
+            if (mode >= 2) != (q.projection.len() > 1)
+                || if mode == 3 {
+                    !(1..=2).contains(&nulls) || nulls == q.projection.len()
+                } else {
+                    nulls != 0
+                }
+            {
+                return Err(PlanApprovalError::Configuration);
+            }
+            steps.push(if mode == 3 {
+                PlanStep::ReadNullableRecord(q.clone())
+            } else if mode == 2 {
+                PlanStep::ReadRecord(q.clone())
+            } else if mode == 1 {
+                PlanStep::ReadOptional(q.clone())
+            } else {
+                PlanStep::Read(q.clone())
+            });
+        }
+        let endpoint = ApprovedLoopback::new(port, database, role, ca)
+            .map_err(|_| PlanApprovalError::Configuration)?;
+        Ok(Self {
+            endpoint,
+            schema: schema.clone(),
+            steps,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
 }
 /// Explicit separate authority for fixed ordinary UPDATE-bearing plans.
 #[cfg_attr(not(feature = "libpq"), allow(dead_code))]
@@ -614,7 +775,12 @@ impl ApprovedTenantPlan {
         if steps.iter().any(|p| match p {
             PlanStep::Lookup(q) => q.tenant_parameter().is_none(),
             PlanStep::Insert(q) => q.tenant_parameter().is_none(),
-            PlanStep::Enqueue(_) | PlanStep::Update(_) => true,
+            PlanStep::Enqueue(_)
+            | PlanStep::Update(_)
+            | PlanStep::Read(_)
+            | PlanStep::ReadOptional(_)
+            | PlanStep::ReadRecord(_)
+            | PlanStep::ReadNullableRecord(_) => true,
         }) {
             return Err(PlanApprovalError::Configuration);
         }
@@ -981,10 +1147,11 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
-    begin_read_insert, begin_tenant_plan, begin_transaction_plan, begin_update_plan, begin_write,
-    migrate, migration_status, read, write_pair, ApprovedMigration, MigrationError,
-    MigrationFailure, MigrationReceipt, OwnedTransactionPlan, ReadInsertTransaction, TenantPool,
-    TenantTransactionPlan, WriteTransaction,
+    begin_read_insert, begin_read_plan, begin_tenant_plan, begin_transaction_plan,
+    begin_update_plan, begin_write, migrate, migration_status, read, write_pair, ApprovedMigration,
+    MigrationError, MigrationFailure, MigrationReceipt, OwnedTransactionPlan,
+    ReadInsertTransaction, ReadTransactionPlan, TenantPool, TenantTransactionPlan,
+    WriteTransaction,
 };
 
 #[cfg(feature = "libpq")]

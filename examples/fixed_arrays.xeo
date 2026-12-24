@@ -1,0 +1,25 @@
+import std.io
+
+struct Rate {
+    cents: UInt64
+    fee: UInt16
+}
+
+fn rates() -> [Rate;2] {
+    return [Rate(cents:42,fee:3), Rate(cents:58,fee:7)]
+}
+
+fn pick(rows:[Rate;2], index:UInt64) -> Rate {
+    return rows[index]
+}
+
+fn main() {
+    let readings:[UInt64;4] = [10,20,30,40]
+    var i:UInt64 = 0
+    while i < readings.len {
+        io.println(readings[i])
+        i += 1
+    }
+    let row = pick(rates(),1)
+    io.println(row.cents+UInt64(row.fee))
+}

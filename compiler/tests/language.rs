@@ -795,6 +795,8 @@ fn bounded_reference_parameters_are_statically_checked() {
         "fn get(p:&mut Int)->Int{*p+=1 return *p} fn both(a:&Int,b:Int)->Int{return *a+b} fn main(){let x=1 var y=1 let a=both(&x,get(&mut y))}",
         "fn read(p:&Int)->Int{return *p} fn f(p:&Int)->Int{let copy=*p return read(&copy)} fn main(){let x=1 let n=f(&x)}",
         "fn f(p:&Int)->Int{if true{let p=2 return p}else{return *p}} fn main(){let x=1 let y=f(&x)}",
+        "fn main(){let x=1 let p=&x}",
+        "fn main(){var x=1 let p=&mut x}",
     ] {check(src).unwrap_or_else(|e|panic!("{src}: {}",e.render("test",src)));}
     for src in [
         "fn f(p:&Int){} fn main(){f(1)}",
@@ -808,8 +810,6 @@ fn bounded_reference_parameters_are_statically_checked() {
         "fn f(p:&Unit){} fn main(){}",
         "fn f(p:&&Int){} fn main(){}",
         "fn f(p:&mut &Int){} fn main(){}",
-        "fn main(){let x=1 let p=&x}",
-        "fn main(){var x=1 let p=&mut x}",
         "fn main(){let x=1 let p:&Int=&x}",
         "fn main(){let x=1 let y=*x}",
         "fn main(){var x=1; *x=2}",
@@ -1810,4 +1810,208 @@ fn finite_requires_budget_charges_all_inputs_even_if_almost_all_excluded() {
     let dead = vec!["true"; 60].join(" && ");
     let src=(0..3).map(|i|format!("fn f{i}(a:UInt8,b:UInt8)->Bool requires a==0 && b==0 ensures true || ({dead}) {{return true}} ")).collect::<String>()+"fn main(){}";
     assert_eq!(xeo_compiler::check(&src).unwrap_err().code, "VERIFY-003");
+}
+
+#[test]
+fn fixed_arrays_exact_types_and_bounded_layout() {
+    use xeo_compiler::types::Type;
+    let p = check(include_str!("../../examples/fixed_arrays.xeo")).unwrap();
+    assert!(matches!(p.functions[0].result, Type::Array { len: 2, .. }));
+    assert_eq!(p.functions[0].result.words(), 4);
+    for source in [
+        "fn main(){let a:[UInt64;0]=[]}",
+        "fn main(){let a:[UInt64;17]=[]}",
+        "fn main(){let a:[UInt64;01]=[1]}",
+        "fn main(){let a:[UInt64;2]=[1]}",
+        "fn main(){let a:[UInt64;2]=[1,2,3]}",
+        "fn main(){let a:[UInt8;2]=[1,256]}",
+        "fn main(){let a=[1,2]}",
+        "fn main(){let a:[UInt8;2]=[UInt16(1),2]}",
+        "type A=distinct UInt64 type B=distinct UInt64 fn main(){let a:[A;1]=[B(1)]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a[2]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a[-1]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:Int=1 let v=a[i]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:UInt8=1 let v=a[i]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let i:Bool=true let v=a[i]}",
+        "fn main(){let a=1 let v=a[0]}",
+        "fn main(){let a:[UInt64;2]=[1,2] let v=a.capacity}",
+        "fn main(){let a:[UInt64;2]=[1,2] let b:[UInt64;1]=a}",
+        "fn main(){let a:[UInt64;2]=[1,2] let b:[UInt8;2]=a}",
+        "fn main(){var a:[UInt64;2]=[1,2] a[0]=3}",
+        "fn main(){let a:[String;1]=[\"x\"]}",
+        "fn main(){let a:[Owned<UInt64>;1]=[own(1)]}",
+        "fn main(){let a:[[UInt64;2];2]=[[1,2],[3,4]]}",
+        "struct X {a:[UInt64;2]} fn main(){}",
+        "fn f(a:&[UInt64;2]){} fn main(){}",
+        "struct Large {a:Int b:Int c:Int d:Int e:Int} fn main(){let a:[Large;16]=[]}",
+        "fn f(a:[UInt8;2])->UInt8 ensures result==0{return a[0]} fn main(){}",
+    ] {
+        assert!(check(source).is_err(), "unexpected acceptance: {source}");
+    }
+}
+
+#[test]
+fn fixed_array_recursive_syntax_budget_and_effect_loan_hardening() {
+    for source in [
+        format!(
+            "fn f(x:Int)->Int{{return x}} fn main(){{let n={}1{}}}",
+            "f(".repeat(160),
+            ")".repeat(160)
+        ),
+        format!("fn main(){{let a={}1{}}}", "[".repeat(160), "]".repeat(160)),
+        format!(
+            "fn main(){{let n={}0{}}}",
+            "a[".repeat(160),
+            "]".repeat(160)
+        ),
+        format!("fn main(){{let n={}true}}", "!".repeat(160)),
+    ] {
+        assert_eq!(check(&source).unwrap_err().code, "PAR-002");
+    }
+    let s="fn index(n:&mut UInt64)->UInt64{return *n} fn f(n:&mut UInt64,x:UInt64){} fn main(){var n:UInt64=0 let a:[UInt64;1]=[7] f(&mut n,a[index(&mut n)])}";
+    assert_eq!(check(s).unwrap_err().code, "BORROW-003");
+    let s="type Fault=distinct UInt64 fn f()->UInt64 throws Fault{throw Fault(1)} fn main(){try{let x=own(UInt64(7)) let a:[UInt64;2]=[take(x),f()]}catch Fault{}}";
+    assert_eq!(check(s).unwrap_err().code, "EXC-006");
+    let s="type Fault=distinct UInt64 fn f()->UInt64 throws Fault{throw Fault(1)} fn make(x:UInt64)->[UInt64;1]{return [x]} fn main(){let x=make(f()).len}";
+    assert_eq!(check(s).unwrap_err().code, "EXC-002");
+}
+
+#[test]
+fn owned_heap_capability_and_local_affine_restrictions() {
+    use xeo_compiler::{check_with_manifest, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1").unwrap();
+    assert_eq!(m.heap_pages_approved(), Some(1));
+    for bad in ["0", "17", "01", "1.0", "-1", "\"1\"", "true"] {
+        assert!(Manifest::parse(&format!(
+            "[security]\ndefault=\"deny\"\n[memory.heap]\npages={bad}"
+        ))
+        .is_err());
+    }
+    for bad in [
+        "[security]\ndefault=\"deny\"\n[memory.heap]",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\npages=2",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n[memory.heap]\npages=1",
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n[network.inbound]\ntcp=[8080]",
+    ] {
+        assert!(Manifest::parse(bad).is_err());
+    }
+    assert!(check("import std.heap fn main(){let b=heap.box(1)}").is_err());
+    assert!(check_with_manifest("fn main(){let b=heap.box(1)}", Some(&m)).is_err());
+    let p = check_with_manifest("import std.heap fn main(){}", Some(&m)).unwrap();
+    assert_eq!(p.heap_pages, None);
+    let p=check_with_manifest("import std.heap fn main(){let a:[UInt64;2]=[1,2] let b:HeapBox<[UInt64;2]>=heap.box(a) let v=heap.unbox(b)}",Some(&m)).unwrap();
+    assert_eq!(p.heap_pages, Some(1));
+    for bad in [
+        "fn main(){let b=heap.box(1) let c=b let x=heap.unbox(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.unbox(b) let y=heap.unbox(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.box(b)}",
+        "fn main(){let b=heap.box(1) drop(b)}",
+        "fn main(){let b=heap.box(1) let p=&b}",
+        "fn f(b:HeapBox<Int>){} fn main(){}",
+        "fn f(b:&HeapBox<Int>){} fn main(){}",
+        "fn f()->HeapBox<Int>{return heap.box(1)} fn main(){}",
+        "struct Bad{box:HeapBox<Int>} fn main(){}",
+        "fn main(){let b:Optional<HeapBox<Int>>=Optional<HeapBox<Int>>.None()}",
+        "fn main(){let b:[HeapBox<Int>;2]=[heap.box(1),heap.box(2)]}",
+        "fn main(){let b=heap.box(own(1))}",
+        "fn main(){let b=heap.unbox(allocate(1))}",
+        "fn main(){let b=heap.box(1) let x=extract(b)}",
+        "fn main(){let b=heap.box(1) let x=heap.unbox(UInt64(129))}",
+        "fn main(){let b=heap.box(1) let x=heap.box(heap.box(2))}",
+        "type Fault=distinct Int fn err()->Int throws Fault{throw Fault(1)} fn main(){try{let b=heap.box(err())}catch Fault{}}",
+    ]{let source=format!("import std.heap {bad}");assert!(check_with_manifest(&source,Some(&m)).is_err(),"unexpected acceptance: {source}");}
+}
+
+#[test]
+fn inferred_local_loans_exact_root_and_last_use() {
+    for source in [
+        "fn main(){var x=1 let r=&x let n=*r x=2}",
+        "fn main(){var x=1 let r=&mut x; *r+=1 let n=*r let result=x}",
+        "fn main(){var x=1 let a=&x let b=&x let n=*a+*b x+=1}",
+        "fn main(){var x=1 let a=&mut x; *a=2 let b=&mut x; *b=3 let y=x}",
+        "fn main(){var x=1 let outer=&mut x if true{var x=9 let inner=&mut x; *inner=7 let n=x} let n=*outer let y=x}",
+        "fn main(){var x=1 let r=&x if true{let n=*r}else{x=2}}",
+        "fn main(){var x=1 let r=&x if true{let n=*r}else{let n=*r} x=2}",
+        "fn main(){var x=0 while x<3{let r=&x let n=*r x+=1}}",
+        "fn main(){var x=1 var n=0 let r=&x while n<3{let y=*r n+=1} x=2}",
+        "fn bump(v:&mut Int){*v+=1} fn main(){var x=1 let r=&x let n=*r bump(&mut x)}",
+        "fn read(v:&Int)->Int{return *v} fn main(){let x=1 let r=&x let y=read(&x) let n=*r}",
+        "enum E{A B} fn main(){var e=E.A() let r=&mut e; *r=E.B() match *r{A=>{} B=>{}} let y=e}",
+        "struct P{x:Int} fn main(){var p=P(x:1) let r=&mut p; *r=P(x:2) let n=(*r).x let y=p.x}",
+        "type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{f()}catch Fault{let y=*r}finally{let y=*r} x=2}",
+        "type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 try{let r=&mut x; *r=2 f()}catch Fault{x=3}}",
+    ]{assert!(check(source).is_ok(),"{source}: {:?}",check(source));}
+    for source in [
+        "fn main(){var x=1 let r=&x x=2 let n=*r}",
+        "fn main(){var x=1 let r=&mut x let n=x let y=*r}",
+        "fn main(){var x=1 let r=&mut x x=2 let y=*r}",
+        "fn main(){var x=1 let a=&mut x let b=&x let n=*a+*b}",
+        "fn main(){var x=1 let a=&x let b=&mut x let n=*a+*b}",
+        "fn main(){var x=1 let a=&mut x let b=&mut x let n=*a+*b}",
+        "fn main(){var x=1 let a=&mut x let b=&x let n=*a}",
+        "fn main(){var x=1 let r=&x if true{x=2}else{let n=*r} let y=*r}",
+        "fn main(){var x=1 let r=&x if true{x=2}else{} let n=*r}",
+        "fn main(){var x=1 let r=&x var n=0 while n<2{let y=*r x=2 n+=1}}",
+        "fn main(){var x=1 let r=&x var n=0 while n<2{x=2 let y=*r n+=1}}",
+        "fn bump(v:&mut Int){} fn main(){var x=1 let r=&x bump(&mut x) let n=*r}",
+        "fn read(v:&Int)->Int{return *v} fn main(){var x=1 let r=&mut x let a=read(&x) let n=*r}",
+        "fn main(){var x=1 let r=&x x=*r}",
+        "type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{x=2 f()}catch Fault{let y=*r}}",
+        "type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{f()}catch Fault{x=2}finally{let y=*r}}",
+        "type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{x=2 f()}catch Fault{}finally{let y=*r}}",
+        "fn f()->Int{var x=1 let r=&x try{x=2 return 3}finally{let y=*r}} fn main(){let n=f()}",
+    ]{assert_eq!(check(source).unwrap_err().code,"BORROW-004","{source}");}
+    for source in [
+        "fn main(){let x=1 let r=&mut x}",
+        "fn main(){var x=1 var r=&x}",
+        "fn main(){let x=1 let r=&x let c=r}",
+        "fn main(){let x=1 let r=&x let c=&r}",
+        "fn main(){var x=1 let r=&mut x let c=&mut r}",
+        "fn main(){let x=1 let r=&x; *r=2}",
+        "fn main(){var x=1 let r=&x r=&x}",
+        "fn main(){let a:[UInt64;1]=[1] let r=&a}",
+        "fn main(){let a=own(1) let r=&a}",
+        "fn main(){let a=allocate(1) let r=&a}",
+        "fn f(v:&Int){} fn main(){let x=1 let r=&x f(r)}",
+        "fn f()->Int{let x=1 let r=&x return r} fn main(){}",
+        "struct P{x:Int} fn main(){let p=P(x:1) let r=&p.x}",
+        "struct P{x:Int} fn main(){var p=P(x:1) let r=&mut p (*r).x=2}",
+        "fn main(){let x=1 let r=&x let a:[Int;1]=[r]}",
+        "fn main(){let x=1 let r=&x let a=Optional<Int>.Some(value:r)}",
+    ] {
+        assert!(check(source).is_err(), "unexpected acceptance: {source}");
+    }
+}
+
+#[test]
+fn inferred_local_loans_bounded_budget_and_owner_denial() {
+    let source = |n: usize| {
+        format!(
+            "fn main(){{let x=1 {} let result=x}}",
+            (0..n).map(|i| format!("let r{i}=&x ")).collect::<String>()
+        )
+    };
+    assert!(check(&source(64)).is_ok());
+    assert_eq!(check(&source(65)).unwrap_err().code, "BORROW-004");
+    let s = "fn main(){var x=0 let r=&mut x while *r<3{*r+=1} let end=x}";
+    assert!(check(s).is_ok());
+    let s = "fn main(){var x=1 let r=&x if *r==1{x=2}else{x=3}}";
+    assert!(check(s).is_ok());
+    let s = "enum E{A B} fn main(){var e=E.A() let r=&e match *r{A=>{e=E.B()} B=>{e=E.A()}}}";
+    assert!(check(s).is_ok());
+    let m = xeo_compiler::manifest::Manifest::parse(
+        "[security]\ndefault=\"deny\"\n[memory.heap]\npages=1",
+    )
+    .unwrap();
+    assert_eq!(
+        xeo_compiler::check_with_manifest(
+            "import std.heap fn main(){let h=heap.box(1) let view=&h}",
+            Some(&m)
+        )
+        .unwrap_err()
+        .code,
+        "BORROW-004"
+    );
+    let s="type Fault=distinct Int fn f() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{try{x=2 f()}finally{let y=*r}}catch Fault{let y=*r}}";
+    assert_eq!(check(s).unwrap_err().code, "BORROW-004");
 }

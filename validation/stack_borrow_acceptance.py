@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as td:
         ('shared-to-exclusive','var x=1\nbump(&x)',M),
         ('immutable-to-exclusive','let x=1\nbump(&mut x)',M),
         ('wrong-pointee','let x="x"\nread(&x)',R),
-        ('borrow-value-binding','let x=1\nlet b=&x',''),
+        ('borrow-value-binding','let x=41\nlet b=&x\nio.println(*b+1)',''),
         ('borrow-local-type','let x=1\nlet b:&Int=&x',''),
         ('return-ref','let x=1\nf(&x)','fn f(x:&Int)->&Int{return x}'),
         ('store-field','let a=1\nlet x=Bad(v:&a)','struct Bad{v:&Int}'),
@@ -64,5 +64,11 @@ with tempfile.TemporaryDirectory() as td:
         ('print-reference','let a=1\nf(&a)','fn f(a:&Int){io.println(a)}'),
         ('compare-reference','let a=1\nf(&a)','fn f(a:&Int){let b=a==a}'),
         ('aggregate-field-mutation','var p=P(x:1,y:2)\nf(&mut p)',P+'\nfn f(p:&mut P){(*p).x=8}'),
-    ]: case(root,name,body,defs)
+    ]:
+        # 0.73 adds inferred immutable local loan bindings. Preserve the
+        # historic case identity but now require actual native dereference.
+        if name == 'borrow-value-binding':
+            case(root,name,body,defs,'42\n',repro=True)
+        else:
+            case(root,name,body,defs)
 summary={'total':len(results),'passed':sum(x['passed'] for x in results),'results':results};a.report.parent.mkdir(parents=True,exist_ok=True);a.report.write_text(json.dumps(summary,indent=2));print(summary['passed'],'/',summary['total']);raise SystemExit(summary['passed']!=summary['total'])

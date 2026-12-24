@@ -12,9 +12,10 @@ use xeo_compiler::{
     db_ordered_child::{self as wire, Status},
 };
 use xeo_postgres::{
-    begin_tenant_plan, begin_transaction_plan, begin_update_plan, ApprovedTenantPlan,
-    ApprovedTransactionPlan, ApprovedUpdatePlan, MixedFailure as F, OwnedTransactionPlan, Password,
-    PlanError as E, PlanReceipt, RollbackCertainty as R, RollbackReceipt, TenantTransactionPlan,
+    begin_read_plan, begin_tenant_plan, begin_transaction_plan, begin_update_plan,
+    ApprovedReadPlan, ApprovedTenantPlan, ApprovedTransactionPlan, ApprovedUpdatePlan,
+    MixedFailure as F, OwnedTransactionPlan, Password, PlanError as E, PlanReceipt,
+    ReadTransactionPlan, RollbackCertainty as R, RollbackReceipt, TenantTransactionPlan,
     TypedValue,
 };
 enum ReceiveError {
@@ -125,12 +126,48 @@ impl Pipes {
             .as_mut()
             .ok_or_else(|| fail("missing staged child response pipe"))?;
         input
-            .write_all(&wire::response_for(self.profile, plan, step, status, word))
+            .write_all(&if self.profile == wire::Profile::InputNullableRecordRead {
+                wire::nullable_record_response(plan, step, status, [word, 0, 0, 0, 0, 0]).to_vec()
+            } else if self.profile == wire::Profile::InputRecordRead {
+                wire::record_response(plan, step, status, [word, 0, 0, 0]).to_vec()
+            } else {
+                wire::response_for(self.profile, plan, step, status, word).to_vec()
+            })
             .map_err(|_| fail("staged child response pipe failed"))?;
         if terminal {
             self.input.take();
         }
         Ok(())
+    }
+    fn send_record(&mut self, plan: &[u8; 32], step: usize, words: [u64; 4]) -> Result<()> {
+        if self.profile != wire::Profile::InputRecordRead {
+            return Err(fail("wrong record response profile"));
+        }
+        self.input
+            .as_mut()
+            .ok_or_else(|| fail("missing record response pipe"))?
+            .write_all(&wire::record_response(plan, step, Status::Ack, words))
+            .map_err(|_| fail("record response pipe failed"))
+    }
+    fn send_nullable_record(
+        &mut self,
+        plan: &[u8; 32],
+        step: usize,
+        words: [u64; 6],
+    ) -> Result<()> {
+        if self.profile != wire::Profile::InputNullableRecordRead {
+            return Err(fail("wrong nullable record response profile"));
+        }
+        self.input
+            .as_mut()
+            .ok_or_else(|| fail("missing nullable record response pipe"))?
+            .write_all(&wire::nullable_record_response(
+                plan,
+                step,
+                Status::Ack,
+                words,
+            ))
+            .map_err(|_| fail("nullable record response pipe failed"))
     }
     fn eof(&mut self) -> Result<()> {
         wait_input(
@@ -191,7 +228,15 @@ fn terminal(
     };
     if status == Status::Committed {
         let (lookups, inserts, business, enqueued, updated) = counts.expect("confirmed receipt");
-        if p.profile == wire::Profile::InputRelationalTransfer {
+        if p.profile == wire::Profile::InputNullableRecordRead {
+            println!("Native nullable record read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRecordRead {
+            println!("Native record read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputOptionalRead {
+            println!("Native optional read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRead {
+            println!("Native read-only DB transaction confirmed committed (plan SHA-256 {hash}; reads {lookups}; repeatable read snapshot; affected rows {inserts}).");
+        } else if p.profile == wire::Profile::InputRelationalTransfer {
             println!("Native relational transfer DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved shared-amount conservation and actual keys, versions, SETs, balance readbacks and mathematical total cross-checked).")
         } else if p.profile == wire::Profile::InputRelationalRow {
             println!("Native relational row debit DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved debit and actual version bind, SET and balance readback cross-checked).")
@@ -294,6 +339,10 @@ pub(super) enum Approval {
     InputRelational(ApprovedTransactionPlan),
     InputRelationalRow(ApprovedUpdatePlan),
     InputRelationalTransfer(ApprovedUpdatePlan),
+    InputRead(ApprovedReadPlan),
+    InputOptionalRead(ApprovedReadPlan),
+    InputRecordRead(ApprovedReadPlan),
+    InputNullableRecordRead(ApprovedReadPlan),
     Verified(ApprovedTransactionPlan, bool),
     VerifiedVersion(ApprovedUpdatePlan),
     VerifiedRow(ApprovedUpdatePlan),
@@ -304,6 +353,7 @@ pub(super) enum Approval {
     Tenant(ApprovedTenantPlan),
 }
 enum Transaction {
+    Read(ReadTransactionPlan),
     Ordinary(OwnedTransactionPlan),
     Outbox(OwnedTransactionPlan),
     Update(OwnedTransactionPlan),
@@ -312,6 +362,12 @@ enum Transaction {
 impl Approval {
     fn begin(&self, password: &Password) -> std::result::Result<Transaction, E> {
         match self {
+            Self::InputRead(a)
+            | Self::InputOptionalRead(a)
+            | Self::InputRecordRead(a)
+            | Self::InputNullableRecordRead(a) => {
+                begin_read_plan(a, password).map(Transaction::Read)
+            }
             Self::Ordinary(a)
             | Self::Input(a, _)
             | Self::InputVerified(a)
@@ -335,6 +391,10 @@ impl Approval {
     }
     fn valid_profile(&self) -> bool {
         match self {
+            Self::InputRead(_)
+            | Self::InputOptionalRead(_)
+            | Self::InputRecordRead(_)
+            | Self::InputNullableRecordRead(_) => true,
             Self::Ordinary(a)
             | Self::Input(a, _)
             | Self::InputVerified(a)
@@ -360,6 +420,10 @@ impl Approval {
             Self::InputRelational(_) => wire::Profile::InputRelational,
             Self::InputRelationalRow(_) => wire::Profile::InputRelationalRow,
             Self::InputRelationalTransfer(_) => wire::Profile::InputRelationalTransfer,
+            Self::InputRead(_) => wire::Profile::InputRead,
+            Self::InputOptionalRead(_) => wire::Profile::InputOptionalRead,
+            Self::InputRecordRead(_) => wire::Profile::InputRecordRead,
+            Self::InputNullableRecordRead(_) => wire::Profile::InputNullableRecordRead,
             Self::Input(_, true) => wire::Profile::InputComputed,
             Self::Input(_, false) => wire::Profile::Input,
             Self::VerifiedVersion(_) => wire::Profile::VerifiedVersion,
@@ -390,24 +454,33 @@ impl Transaction {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.lookup_next(p),
             Self::Tenant(t) => t.lookup_next(p),
+            Self::Read(t) => t.read_next(p),
         }
     }
     fn insert_next(&mut self, p: &[TypedValue]) -> std::result::Result<(), E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.insert_next(p),
             Self::Tenant(t) => t.insert_next(p),
+            Self::Read(t) => {
+                let _ = t;
+                Err(E::Begin {
+                    cleanup_confirmed: false,
+                })
+            }
         }
     }
     fn commit(self) -> std::result::Result<PlanReceipt, E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.commit(),
             Self::Tenant(t) => t.commit(),
+            Self::Read(t) => t.commit(),
         }
     }
     fn rollback(self) -> std::result::Result<RollbackReceipt, E> {
         match self {
             Self::Ordinary(t) | Self::Outbox(t) | Self::Update(t) => t.rollback(),
             Self::Tenant(t) => t.rollback(),
+            Self::Read(t) => t.rollback(),
         }
     }
 }
@@ -553,6 +626,16 @@ pub(super) fn run(
             "ordered authority/profile mismatch; no transaction dispatched",
         ));
     }
+    if matches!(
+        profile,
+        wire::Profile::InputRead
+            | wire::Profile::InputOptionalRead
+            | wire::Profile::InputRecordRead
+            | wire::Profile::InputNullableRecordRead
+    ) && app.steps().iter().any(|s| s.kind() != OrderedKind::Lookup)
+    {
+        return Err(fail("read-only authority forbids mutations"));
+    }
     if static_args.len() != app.steps().len()
         || static_args.iter().zip(app.steps()).any(|(args, step)| {
             args.len() != step.arguments().len()
@@ -687,9 +770,124 @@ pub(super) fn run(
                 return Ok(mismatch(tx, &mut p, child, fp, hash, number));
             }
         }
+        if app.is_nullable_record() && app.read_step_record(i) {
+            let Transaction::Read(t) = &mut tx else {
+                return Ok(cleanup(tx, ChildFailure::Other));
+            };
+            match t.read_nullable_record_next(&args) {
+                Ok(row) => {
+                    let shape = app.record_shape().expect("sealed nullable record");
+                    let mut payload = [0; 6];
+                    let mut n = 0;
+                    if row.len() != shape.fields.len() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    for ((name, v), f) in row.iter().zip(&shape.fields) {
+                        let Scalar::Integer(integer) = f.ty.scalar else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        if name != &f.name {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        }
+                        if f.nullable {
+                            payload[n] = u64::from(v.is_some());
+                            n += 1;
+                        }
+                        payload[n] = match v {
+                            Some(v) => {
+                                let Some(w) = super::word(v.value()).filter(|w| {
+                                    wire::integer_word(integer, *w).is_some()
+                                        && v.logical_type() == &f.ty
+                                }) else {
+                                    return Ok(cleanup(tx, ChildFailure::Other));
+                                };
+                                w
+                            }
+                            None if f.nullable => 0,
+                            None => return Ok(cleanup(tx, ChildFailure::Other)),
+                        };
+                        n += 1;
+                    }
+                    if p.send_nullable_record(fp, number, payload).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Ok(terminal(
+                        &mut p,
+                        child,
+                        fp,
+                        hash,
+                        number,
+                        operation_status(e, Some(step.kind())),
+                        None,
+                    ))
+                }
+            }
+        }
+        if app.read_step_record(i) {
+            let Transaction::Read(t) = &mut tx else {
+                return Ok(cleanup(tx, ChildFailure::Other));
+            };
+            match t.read_record_next(&args) {
+                Ok(row) => {
+                    let shape = app.record_shape().expect("sealed record");
+                    let mut payload = [0; 4];
+                    if row.len() != shape.fields.len() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    for (j, ((name, v), f)) in row.iter().zip(&shape.fields).enumerate() {
+                        let Scalar::Integer(integer) = f.ty.scalar else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        let Some(w) = super::word(v.value()).filter(|w| {
+                            wire::integer_word(integer, *w).is_some()
+                                && v.logical_type() == &f.ty
+                                && name == &f.name
+                        }) else {
+                            return Ok(cleanup(tx, ChildFailure::Other));
+                        };
+                        payload[j] = w;
+                    }
+                    if p.send_record(fp, number, payload).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Ok(terminal(
+                        &mut p,
+                        child,
+                        fp,
+                        hash,
+                        number,
+                        operation_status(e, Some(step.kind())),
+                        None,
+                    ))
+                }
+            }
+        }
         let payload = match step.kind() {
-            OrderedKind::Lookup => match tx.lookup_next(&args) {
-                Ok(v) => {
+            OrderedKind::Lookup => match if app.read_step_optional(i) {
+                if let Transaction::Read(t) = &mut tx {
+                    t.read_optional_next(&args)
+                } else {
+                    return Ok(cleanup(tx, ChildFailure::Other));
+                }
+            } else {
+                tx.lookup_next(&args).map(Some)
+            } {
+                Ok(None) => {
+                    if !app.read_step_optional(i) {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    if p.send(fp, number, Status::Absent, 0, false).is_err() {
+                        return Ok(cleanup(tx, ChildFailure::Other));
+                    }
+                    continue;
+                }
+                Ok(Some(v)) => {
                     if runtime
                         .as_mut()
                         .is_some_and(|checker| checker.observe(number, &v).is_err())
@@ -791,17 +989,32 @@ pub(super) fn run(
         }
     }
     let end = app.steps().len() + 1;
-    if let Err(trap) = receive_or_cleanup(
+    let mut final_mask = [false; wire::WORDS];
+    final_mask[0] = app.read_result().is_some();
+    let final_words = match receive_or_cleanup(
         &mut p,
         child,
         fp,
         end,
-        &[false; wire::WORDS],
+        &final_mask,
         true,
         app.phase_can_fail_precondition(end),
     ) {
-        return Ok(cleanup(tx, trap));
-    }
+        Ok(w) => w,
+        Err(trap) => return Ok(cleanup(tx, trap)),
+    };
+    let result = if let Some(slot) = app.read_result() {
+        let ty = &app.slots()[slot];
+        let Scalar::Integer(i) = ty.scalar else {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        };
+        let Some(n) = wire::integer_word(i, final_words[0]) else {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        };
+        Some((ty.name(), n))
+    } else {
+        None
+    };
     if runtime.as_ref().is_some_and(|checker| !checker.complete()) {
         return Ok(mismatch(tx, &mut p, child, fp, hash, end));
     }
@@ -818,7 +1031,13 @@ pub(super) fn run(
         ),
         Err(e) => (operation_status(e, None), None),
     };
-    Ok(terminal(&mut p, child, fp, hash, end, status, counts))
+    let exit = terminal(&mut p, child, fp, hash, end, status, counts);
+    if exit == 0 && status == Status::Committed {
+        if let Some((ty, n)) = result {
+            println!("Read result {ty}: {n}");
+        }
+    }
+    Ok(exit)
 }
 
 #[cfg(test)]

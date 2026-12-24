@@ -4216,3 +4216,481 @@ fn actual_native_transfer_input_v24_late_credit_gate_and_status() {
         assert_eq!(c.wait().unwrap().code(), Some(exit));
     }
 }
+
+const READ_INPUT: &str = include_str!("../../examples/postgresql_native_input_read/billing.xeo");
+#[test]
+fn read_input_compiler_seals_query_dependency_and_explicit_result() {
+    use db::OrderedArgument as A;
+    let a = db::parse_input_read_ordered_application(READ_INPUT).unwrap();
+    assert_eq!(a.steps().len(), 2);
+    assert_eq!(a.read_result(), Some(3));
+    assert_eq!(a.steps()[0].arguments(), [A::Input(0)]);
+    assert_eq!(a.steps()[1].arguments(), [A::Slot(1)]);
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v19\0"));
+    assert!(db::parse_input_ordered_application(READ_INPUT).is_err());
+    for (from, to) in [
+        (
+            "transaction db input read plan",
+            "transaction db input plan",
+        ),
+        ("db.readRequired", "db.lookupRequired"),
+        (
+            "db.returnScalar(UInt64,total)",
+            "db.returnScalar(UInt8,total)",
+        ),
+        (
+            "db.returnScalar(UInt64,total)",
+            "db.returnScalar(UInt64,missing)",
+        ),
+        ("db.returnScalar(UInt64,total)", ""),
+        (
+            "db.returnScalar(UInt64,total)",
+            "db.returnScalar(UInt64,total)\n db.returnScalar(UInt64,total)",
+        ),
+        (
+            "SELECT cents FROM Rate WHERE id=:id",
+            "SELECT id,cents FROM Rate WHERE id=:id",
+        ),
+        ("query rate_cents", "lookup rate_cents"),
+        ("cents: UInt64", "cents: Optional<UInt64>"),
+        (
+            "input invoice:InvoiceId",
+            "input invoice:InvoiceId\ninput unused:UInt64",
+        ),
+        ("rate_cents,key", "rate_cents,input.invoice"),
+        (
+            "let total=double(cents)",
+            "let total=double(cents)\n db.insert(nope)",
+        ),
+    ] {
+        assert!(
+            db::parse_input_read_ordered_application(&READ_INPUT.replace(from, to)).is_err(),
+            "{from}->{to}"
+        );
+    }
+}
+#[test]
+fn actual_native_read_input_v25_dependent_query_and_scalar_final_frame() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let a = db::parse_input_read_ordered_application(READ_INPUT).unwrap();
+    let fp = [0xa9; 32];
+    let z = [0; w::WORDS];
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    for (rate, cents, exit) in [(7, 42, 0), (0, 0, 0), (u64::MAX, 42, 70), (7, u64::MAX, 70)] {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        let mut b = [0; w::REQUEST_BYTES];
+        for (step, word) in [(0, 0), (1, rate)] {
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputRead, &fp, step, z));
+            input
+                .write_all(&w::response_for(P::InputRead, &fp, step, S::Ack, word))
+                .unwrap();
+        }
+        if rate != u64::MAX {
+            let mut words = z;
+            words[0] = rate + 1;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputRead, &fp, 2, words));
+            input
+                .write_all(&w::response_for(P::InputRead, &fp, 2, S::Ack, cents))
+                .unwrap();
+        }
+        if exit == 0 {
+            let mut words = z;
+            words[0] = cents * 2;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputRead, &fp, 3, words));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::response_for(P::InputRead, &fp, 3, S::Committed, 0))
+                .unwrap();
+        } else {
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+        }
+        drop(input);
+        assert_eq!(c.wait().unwrap().code(), Some(exit));
+    }
+}
+
+const OPTIONAL_READ_INPUT: &str =
+    include_str!("../../examples/postgresql_native_input_optional_read/billing.xeo");
+#[test]
+fn optional_read_input_sealed_cardinality_and_exhaustive_typed_handler() {
+    let a = db::parse_input_optional_read_ordered_application(OPTIONAL_READ_INPUT).unwrap();
+    assert!(a.is_optional_read());
+    assert!(!a.read_step_optional(0));
+    assert!(a.read_step_optional(1));
+    assert!(a.optional_handler(1));
+    assert_eq!(a.read_result(), Some(3));
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v20\0"));
+    assert!(db::parse_input_read_ordered_application(OPTIONAL_READ_INPUT).is_err());
+    for (from,to) in [
+ ("db.readOptional","db.readRequired"),
+ ("let total=handle(row)","let total=handle(key)"),
+ ("let total=handle(row)","let total=nextRate(row)"),
+ ("db.returnScalar(UInt64,total)","db.returnScalar(UInt64,row)"),
+ ("readOptional(rate_cents,key)","readOptional(rate_cents,row)"),
+ ("Optional<UInt64>","Optional<UInt8>"),
+ ("None=>{return 17}",""),
+ ("match row {\n        Some(value)=>{return value+value}\n        None=>{return 17}\n    }","return 17"),
+ ("cents: UInt64","cents: Optional<UInt64>"),
+ ] {
+ assert!(db::parse_input_optional_read_ordered_application(&OPTIONAL_READ_INPUT.replace(from,to)).is_err(),"{from}->{to}");
+ }
+}
+#[test]
+fn actual_native_optional_read_v26_some_zero_none_and_error_distinct() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let a = db::parse_input_optional_read_ordered_application(OPTIONAL_READ_INPUT).unwrap();
+    let fp = [0xba; 32];
+    let z = [0; w::WORDS];
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    for (first, status, word, want, exit) in [
+        (S::Ack, S::Ack, 42, Some(84), 0),
+        (S::Ack, S::Ack, 0, Some(0), 0),
+        (S::Ack, S::Absent, 0, Some(17), 0),
+        (S::Ack, S::Absent, 8, None, 81),
+        (S::Ack, S::Ack, u64::MAX, None, 70),
+        (S::Absent, S::Ack, 0, None, 81),
+        (S::Ack, S::LookupFailed, 0, None, 85),
+        (S::Ack, S::Missing, 0, None, 92),
+    ] {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        let mut b = [0; w::REQUEST_BYTES];
+        for (step, reply, word) in [
+            (0, S::Ack, 0),
+            (1, first, if first == S::Ack { 7 } else { 0 }),
+        ] {
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputOptionalRead, &fp, step, z));
+            input
+                .write_all(&w::response_for(
+                    P::InputOptionalRead,
+                    &fp,
+                    step,
+                    reply,
+                    word,
+                ))
+                .unwrap();
+        }
+        if first == S::Ack {
+            let mut words = z;
+            words[0] = 8;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputOptionalRead, &fp, 2, words));
+            let mut frame = w::response_for(
+                P::InputOptionalRead,
+                &fp,
+                2,
+                status,
+                if status == S::Ack { word } else { 0 },
+            );
+            frame[56..].copy_from_slice(&word.to_le_bytes());
+            input.write_all(&frame).unwrap();
+        }
+        if let Some(n) = want {
+            let mut words = z;
+            words[0] = n;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputOptionalRead, &fp, 3, words));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::response_for(
+                    P::InputOptionalRead,
+                    &fp,
+                    3,
+                    S::Committed,
+                    0,
+                ))
+                .unwrap();
+        } else {
+            drop(input);
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            assert_eq!(c.wait().unwrap().code(), Some(exit));
+            continue;
+        }
+        drop(input);
+        assert_eq!(c.wait().unwrap().code(), Some(exit));
+    }
+}
+
+const RECORD_READ_INPUT: &str =
+    include_str!("../../examples/postgresql_native_input_record_read/billing.xeo");
+#[test]
+fn record_profile_typed_struct_and_exact_projection() {
+    let a = db::parse_input_record_read_ordered_application(RECORD_READ_INPUT).unwrap();
+    assert!(a.read_step_record(1));
+    assert!(!a.read_step_record(0));
+    assert!(a.record_handler(1));
+    assert_eq!(a.read_result(), Some(3));
+    assert_eq!(a.record_shape().unwrap().fields.len(), 2);
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v21\0"));
+    assert!(db::parse_input_read_ordered_application(RECORD_READ_INPUT).is_err());
+    assert!(db::parse_input_optional_read_ordered_application(RECORD_READ_INPUT).is_err());
+    for (from, to) in [
+        ("SELECT cents,fee", "SELECT fee,cents"),
+        ("SELECT cents,fee", "SELECT cents"),
+        ("fee:UInt16", "fee:UInt32"),
+        ("fee: UInt16", "fee: Optional<UInt16>"),
+        ("fee:UInt16", "other:UInt16"),
+        ("RateDetails,key", "Wrong,key"),
+        ("let total=sum(row)", "let total=nextRate(row)"),
+        ("let total=sum(row)", "let total=sum(key)"),
+        (
+            "db.returnScalar(UInt64,total)",
+            "db.returnScalar(UInt64,row)",
+        ),
+        (
+            "readRecord(rate_details,RateDetails,key)",
+            "readRecord(rate_details,RateDetails,row)",
+        ),
+        (
+            "readRecord(rate_details,RateDetails,key)",
+            "readRequired(rate_details,key)",
+        ),
+        ("row.cents+UInt64(row.fee)", "nextRate(row.cents)"),
+        ("row.cents+UInt64(row.fee)", "row.unknown"),
+        ("row.cents+UInt64(row.fee)", "0"),
+    ] {
+        assert!(
+            db::parse_input_record_read_ordered_application(&RECORD_READ_INPUT.replace(from, to))
+                .is_err(),
+            "{from}->{to}"
+        );
+    }
+}
+#[test]
+fn actual_native_record_v27_exact_words_and_terminal_scalar() {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let a = db::parse_input_record_read_ordered_application(RECORD_READ_INPUT).unwrap();
+    let fp = [0x27; 32];
+    let z = [0; w::WORDS];
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    for (status, words, want, exit) in [
+        (S::Ack, [42, 3, 0, 0], Some(45), 0),
+        (S::Ack, [0, 0, 0, 0], Some(0), 0),
+        (S::Ack, [0, 65535, 0, 0], Some(65535), 0),
+        (S::Ack, [u64::MAX, 1, 0, 0], None, 70),
+        (S::Ack, [42, 65536, 0, 0], None, 81),
+        (S::Ack, [42, 3, 1, 0], None, 81),
+        (S::Ack, [42, 3, 0, 1], None, 81),
+        (S::Missing, [0; 4], None, 92),
+        (S::LookupFailed, [0; 4], None, 85),
+        (S::Absent, [0; 4], None, 81),
+        (S::Missing, [0, 1, 0, 0], None, 81),
+    ] {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        let mut b = [0; w::REQUEST_BYTES];
+        for (step, word) in [(0, 0), (1, 7)] {
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputRecordRead, &fp, step, z));
+            input
+                .write_all(&w::record_response(&fp, step, S::Ack, [word, 0, 0, 0]))
+                .unwrap();
+        }
+        let mut req = z;
+        req[0] = 8;
+        out.read_exact(&mut b).unwrap();
+        assert_eq!(b, w::request_for(P::InputRecordRead, &fp, 2, req));
+        let mut frame = w::record_response(
+            &fp,
+            2,
+            status,
+            if status == S::Ack { words } else { [0; 4] },
+        );
+        for (i, v) in words.iter().enumerate() {
+            frame[56 + i * 8..64 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        input.write_all(&frame).unwrap();
+        if let Some(v) = want {
+            req[0] = v;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputRecordRead, &fp, 3, req));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::record_response(&fp, 3, S::Committed, [0; 4]))
+                .unwrap();
+        } else {
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+        }
+        drop(input);
+        assert_eq!(c.wait().unwrap().code(), Some(exit));
+    }
+}
+
+const NULLABLE_RECORD_READ_INPUT: &str =
+    include_str!("../../examples/postgresql_native_input_nullable_record_read/billing.xeo");
+#[test]
+fn nullable_record_exact_match_tree() {
+    let a = db::parse_input_nullable_record_read_ordered_application(NULLABLE_RECORD_READ_INPUT)
+        .unwrap();
+    assert!(a.is_nullable_record());
+    assert!(a.read_step_record(1));
+    assert_eq!(a.record_shape().unwrap().words(), 3);
+    assert!(a
+        .canonical_arguments()
+        .starts_with(b"xeo-ordered-arguments-v22\0"));
+    assert!(db::parse_input_record_read_ordered_application(NULLABLE_RECORD_READ_INPUT).is_err());
+    for (from, to) in [
+        ("fee:Optional<UInt16>", "fee:UInt16"),
+        ("fee: Optional<UInt16>", "fee: UInt16"),
+        (
+            "Some(fee)=>{return row.cents+UInt64(fee)}",
+            "Some(_)=>{return row.cents}",
+        ),
+        ("None=>{return row.cents+17}", ""),
+        (
+            "match row.fee {Some(fee)=>{return row.cents+UInt64(fee)} None=>{return row.cents+17}}",
+            "return row.cents",
+        ),
+        ("SELECT cents,fee", "SELECT fee,cents"),
+    ] {
+        assert!(
+            db::parse_input_nullable_record_read_ordered_application(
+                &NULLABLE_RECORD_READ_INPUT.replace(from, to)
+            )
+            .is_err(),
+            "{from}->{to}"
+        );
+    }
+}
+
+fn run_nullable_record_native(
+    source: &str,
+    cases: &[(
+        xeo_compiler::db_ordered_child::Status,
+        [u64; 6],
+        Option<u64>,
+        i32,
+    )],
+) {
+    use w::{Profile as P, Status as S};
+    use xeo_compiler::db_ordered_child as w;
+    let a = db::parse_input_nullable_record_read_ordered_application(source).unwrap();
+    let fp = [0x28; 32];
+    let z = [0; w::WORDS];
+    let (_d, x) = compile(&w::generate(&a, &fp));
+    for &(status, words, want, exit) in cases {
+        let mut c = Command::new(&x)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = c.stdin.take().unwrap();
+        let mut out = c.stdout.take().unwrap();
+        let mut b = [0; w::REQUEST_BYTES];
+        for (step, word) in [(0, 0), (1, 7)] {
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputNullableRecordRead, &fp, step, z));
+            input
+                .write_all(&w::nullable_record_response(
+                    &fp,
+                    step,
+                    S::Ack,
+                    [word, 0, 0, 0, 0, 0],
+                ))
+                .unwrap();
+        }
+        let mut req = z;
+        req[0] = 8;
+        out.read_exact(&mut b).unwrap();
+        assert_eq!(b, w::request_for(P::InputNullableRecordRead, &fp, 2, req));
+        let mut frame = w::nullable_record_response(
+            &fp,
+            2,
+            status,
+            if status == S::Ack { words } else { [0; 6] },
+        );
+        for (i, v) in words.iter().enumerate() {
+            frame[56 + i * 8..64 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        input.write_all(&frame).unwrap();
+        if let Some(v) = want {
+            req[0] = v;
+            out.read_exact(&mut b).unwrap();
+            assert_eq!(b, w::request_for(P::InputNullableRecordRead, &fp, 3, req));
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+            input
+                .write_all(&w::nullable_record_response(&fp, 3, S::Committed, [0; 6]))
+                .unwrap();
+        } else {
+            assert_eq!(out.read(&mut [0]).unwrap(), 0);
+        }
+        drop(input);
+        assert_eq!(c.wait().unwrap().code(), Some(exit));
+    }
+}
+#[test]
+fn actual_native_nullable_record_v28_tags_exact_words_and_result() {
+    use xeo_compiler::db_ordered_child::Status as S;
+    run_nullable_record_native(
+        NULLABLE_RECORD_READ_INPUT,
+        &[
+            (S::Ack, [42, 1, 3, 0, 0, 0], Some(45), 0),
+            (S::Ack, [42, 1, 0, 0, 0, 0], Some(42), 0),
+            (S::Ack, [42, 0, 0, 0, 0, 0], Some(59), 0),
+            (S::Ack, [u64::MAX, 1, 1, 0, 0, 0], None, 70),
+            (S::Ack, [u64::MAX, 0, 0, 0, 0, 0], None, 70),
+            (S::Ack, [42, 2, 0, 0, 0, 0], None, 81),
+            (S::Ack, [42, 0, 1, 0, 0, 0], None, 81),
+            (S::Ack, [42, 1, 65536, 0, 0, 0], None, 81),
+            (S::Ack, [42, 1, 1, 9, 0, 0], None, 81),
+            (S::Ack, [42, 1, 1, 0, 0, 9], None, 81),
+            (S::Missing, [0; 6], None, 92),
+            (S::LookupFailed, [0; 6], None, 85),
+            (S::Absent, [0; 6], None, 81),
+            (S::Missing, [0, 0, 1, 0, 0, 0], None, 81),
+        ],
+    );
+}
+#[test]
+fn actual_native_nullable_record_two_optional_fields_full_aggregate() {
+    use xeo_compiler::db_ordered_child::Status as S;
+    let source=NULLABLE_RECORD_READ_INPUT
+       .replace("fee: Optional<UInt16>","fee: Optional<UInt16>\n    tax: Optional<UInt8>\n    surcharge: UInt16")
+       .replace("fee:Optional<UInt16>","fee:Optional<UInt16>\n    tax:Optional<UInt8>\n    surcharge:UInt16")
+       .replace("SELECT cents,fee","SELECT cents,fee,tax,surcharge")
+       .replace("Some(fee)=>{return row.cents+UInt64(fee)} None=>{return row.cents+17}","Some(fee)=>{match row.tax {Some(tax)=>{return row.cents+UInt64(fee)+UInt64(tax)+UInt64(row.surcharge)} None=>{return row.cents+UInt64(fee)+100+UInt64(row.surcharge)}}} None=>{match row.tax {Some(tax)=>{return row.cents+17+UInt64(tax)+UInt64(row.surcharge)} None=>{return row.cents+117+UInt64(row.surcharge)}}}");
+    let a = db::parse_input_nullable_record_read_ordered_application(&source).unwrap();
+    assert_eq!(a.record_shape().unwrap().words(), 6);
+    run_nullable_record_native(
+        &source,
+        &[
+            (S::Ack, [42, 1, 3, 1, 4, 5], Some(54), 0),
+            (S::Ack, [42, 0, 0, 1, 0, 5], Some(64), 0),
+            (S::Ack, [42, 1, 0, 0, 0, 5], Some(147), 0),
+            (S::Ack, [42, 0, 0, 0, 0, 5], Some(164), 0),
+            (S::Ack, [42, 1, 0, 1, 256, 5], None, 81),
+        ],
+    );
+    assert!(db::parse_input_nullable_record_read_ordered_application(&source.replace("match row.tax {Some(tax)=>{return row.cents+17+UInt64(tax)+UInt64(row.surcharge)} None=>{return row.cents+117+UInt64(row.surcharge)}}","return row.cents")).is_err());
+}

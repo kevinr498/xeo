@@ -2474,7 +2474,13 @@ pub fn parse_application(source: &str) -> Result<Application> {
                 }
                 (
                     None,
-                    Some(check_handler(&schema, &q.projection[0].ty, f, instances)?),
+                    Some(check_handler(
+                        &schema,
+                        &q.projection[0].ty,
+                        f,
+                        instances,
+                        None,
+                    )?),
                 )
             }
             _ => return Err(fail(
@@ -2495,6 +2501,7 @@ fn check_handler(
     projection: &LogicalType,
     f: crate::ast::Function,
     instances: Vec<crate::ast::GenericInstance>,
+    integer_result: Option<&LogicalType>,
 ) -> Result<CheckedHandler> {
     use crate::{
         ast, ir,
@@ -2516,6 +2523,21 @@ fn check_handler(
         name: format!("Optional<{}>", payload),
         words: 2,
     };
+    let result = if let Some(t) = integer_result {
+        let Scalar::Integer(i) = t.scalar else {
+            return Err(fail("optional read handler requires exact integer result"));
+        };
+        if let Some(n) = &t.nominal {
+            Type::Nominal {
+                name: n.clone(),
+                repr: Primitive::Integer(i),
+            }
+        } else {
+            Type::Primitive(Primitive::Integer(i))
+        }
+    } else {
+        Type::BOOL
+    };
     if !logical_name(&f.name)
         || schema.nominals.contains_key(&f.name)
         || schema.models.iter().any(|m| m.name == f.name)
@@ -2523,7 +2545,7 @@ fn check_handler(
         || f.args.len() != 1
         || f.args[0].borrow.is_some()
         || f.args[0].ty.name != optional.to_string()
-        || f.result.name != "Bool"
+        || f.result.name != result.to_string()
         || !f.type_params.is_empty()
         || !f.throws.is_empty()
         || f.requires.is_some()
@@ -2554,6 +2576,7 @@ fn check_handler(
         stdout: false,
         network: false,
         web: false,
+        heap: false,
         distinct,
         structs: vec![],
         enums: vec![],
@@ -2594,7 +2617,7 @@ fn check_handler(
     }
     let f = &program.functions[0];
     if f.args != [optional.clone()]
-        || f.result != Type::BOOL
+        || f.result != result
         || !f.throws.is_empty()
         || f.requires.is_some()
         || !f.arena_slots.is_empty()
@@ -2656,6 +2679,15 @@ fn check_handler(
             }
             _ => false,
         })
+    }
+    if integer_result.is_some()
+        && !matches!(f.body.as_slice(),[ir::Stmt::Match(e,arms)] if matches!(e.kind,ir::ExprKind::Local(0)) && arms.len()==2 && arms.iter().any(|a|a.tag==0) && arms.iter().any(|a|a.tag==1))
+    {
+        return Err(err(
+            "DB-010",
+            "optional read handler must explicitly exhaustively match its argument",
+            span.clone(),
+        ));
     }
     if !body(&f.body, &optional, &payload) {
         return Err(invalid());
@@ -2998,6 +3030,7 @@ fn check_rollback_handler(
         stdout: false,
         network: false,
         web: false,
+        heap: false,
         distinct,
         structs: vec![],
         enums: vec![reason_enum, rollback_enum],
@@ -3413,6 +3446,7 @@ fn check_calculation(
         stdout: false,
         network: false,
         web: false,
+        heap: false,
         distinct,
         structs: vec![],
         enums: vec![],
@@ -3521,6 +3555,290 @@ fn check_calculation(
     })
 }
 
+fn check_record_handler(
+    schema: &Schema,
+    decl: crate::ast::StructDecl,
+    shape: &RecordShape,
+    output: &LogicalType,
+    f: crate::ast::Function,
+    instances: Vec<crate::ast::GenericInstance>,
+    struct_instances: Vec<crate::ast::GenericInstance>,
+) -> Result<CheckedHandler> {
+    use crate::{
+        ast, ir,
+        types::{Primitive, Type},
+    };
+    let span = f.span.clone();
+    let bad = || {
+        err(
+            "DB-016",
+            "record handler requires pure ordinary native struct-to-integer direct return",
+            span.clone(),
+        )
+    };
+    if f.args.len() != 1
+        || f.args[0].borrow.is_some()
+        || !f.type_params.is_empty()
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+        || f.ensures.is_some()
+        || !instances.is_empty()
+        || schema.nominals.contains_key(&f.name)
+        || schema.models.iter().any(|m| m.name == f.name)
+        || schema.queries.iter().any(|q| q.name == f.name)
+        || f.name == shape.name
+    {
+        return Err(bad());
+    }
+    let distinct = schema
+        .nominals
+        .iter()
+        .filter_map(|(name, s)| {
+            if let Scalar::Integer(i) = s {
+                Some(ast::DistinctDecl {
+                    name: name.clone(),
+                    base: ast::TypeRef {
+                        name: i.to_string(),
+                        span: span.clone(),
+                    },
+                    span: span.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let program = crate::sema::lower(&crate::specialize::expand(ast::Program {
+        stdout: false,
+        network: false,
+        web: false,
+        heap: false,
+        distinct,
+        structs: vec![decl],
+        enums: vec![],
+        generic_instances: struct_instances,
+        functions: vec![
+            f,
+            ast::Function {
+                name: "main".into(),
+                type_params: vec![],
+                args: vec![],
+                result: ast::TypeRef {
+                    name: "Unit".into(),
+                    span: span.clone(),
+                },
+                throws: vec![],
+                requires: None,
+                ensures: None,
+                body: vec![],
+                span: span.clone(),
+            },
+        ],
+    })?)?;
+    let record = Type::Struct {
+        name: shape.name.clone(),
+        words: shape.words(),
+    };
+    let Scalar::Integer(i) = output.scalar else {
+        return Err(bad());
+    };
+    let result = if let Some(n) = &output.nominal {
+        Type::Nominal {
+            name: n.clone(),
+            repr: Primitive::Integer(i),
+        }
+    } else {
+        Type::Primitive(Primitive::Integer(i))
+    };
+    if program.functions.len() != 2
+        || program.main != 1
+        || program.stdout
+        || program.listener.is_some()
+        || !program.proofs.is_empty()
+    {
+        return Err(bad());
+    }
+    let f = &program.functions[0];
+    if f.args != [record.clone()]
+        || f.result != result
+        || !f.arena_slots.is_empty()
+        || !f.throws.is_empty()
+        || f.requires.is_some()
+    {
+        return Err(bad());
+    }
+    fn expr(e: &ir::Expr, record: &Type) -> bool {
+        use ir::ExprKind as E;
+        if !matches!(
+            e.ty,
+            Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                | Type::Nominal {
+                    repr: Primitive::Integer(_),
+                    ..
+                }
+        ) {
+            return false;
+        }
+        match &e.kind {
+            E::Int(_) | E::Bool(_) => true,
+            E::Field(v, _) => v.ty == *record && matches!(v.kind, E::Local(0)),
+            E::Convert { value, .. }
+            | E::NominalWrap(value)
+            | E::NominalUnwrap(value)
+            | E::Unary(_, value) => expr(value, record),
+            E::Binary(_, a, b) => expr(a, record) && expr(b, record),
+            _ => false,
+        }
+    }
+    fn reads_field(e: &ir::Expr) -> bool {
+        use ir::ExprKind as E;
+        match &e.kind {
+            E::Field(_, _) => true,
+            E::Convert { value, .. }
+            | E::NominalWrap(value)
+            | E::NominalUnwrap(value)
+            | E::Unary(_, value) => reads_field(value),
+            E::Binary(_, a, b) => reads_field(a) || reads_field(b),
+            _ => false,
+        }
+    }
+    // Exact aggregate layout from ordinary sema. For the nullable profile, each
+    // returning branch must have explicitly and exhaustively matched every
+    // nullable field exactly once. Only actual Some payload bindings can be
+    // referenced as scalar locals; no fabricated Optional or borrowed record.
+    if shape.nullable() {
+        fn scalar(t: &LogicalType) -> Type {
+            let Scalar::Integer(i) = t.scalar else {
+                unreachable!()
+            };
+            if let Some(n) = &t.nominal {
+                Type::Nominal {
+                    name: n.clone(),
+                    repr: Primitive::Integer(i),
+                }
+            } else {
+                Type::Primitive(Primitive::Integer(i))
+            }
+        }
+        let mut offset = 0;
+        let mut fields = BTreeMap::new();
+        for f in &shape.fields {
+            fields.insert(offset, (scalar(&f.ty), f.nullable));
+            offset += if f.nullable { 2 } else { 1 };
+        }
+        fn field(e: &ir::Expr, record: &Type) -> Option<usize> {
+            if let ir::ExprKind::Field(v, offset) = &e.kind {
+                if v.ty == *record && matches!(v.kind, ir::ExprKind::Local(0)) {
+                    return Some(*offset);
+                }
+            }
+            None
+        }
+        fn value(
+            e: &ir::Expr,
+            record: &Type,
+            fields: &BTreeMap<usize, (Type, bool)>,
+            locals: &BTreeMap<usize, Type>,
+        ) -> bool {
+            use ir::ExprKind as E;
+            if !matches!(
+                e.ty,
+                Type::Primitive(Primitive::Integer(_) | Primitive::Bool)
+                    | Type::Nominal {
+                        repr: Primitive::Integer(_),
+                        ..
+                    }
+            ) {
+                return false;
+            }
+            match &e.kind {
+                E::Int(_) | E::Bool(_) => true,
+                E::Local(slot) => locals.get(slot) == Some(&e.ty),
+                E::Field(_, _) => field(e, record)
+                    .and_then(|i| fields.get(&i))
+                    .is_some_and(|(t, n)| !n && *t == e.ty),
+                E::Convert { value: v, .. }
+                | E::NominalWrap(v)
+                | E::NominalUnwrap(v)
+                | E::Unary(_, v) => value(v, record, fields, locals),
+                E::Binary(_, a, b) => {
+                    value(a, record, fields, locals) && value(b, record, fields, locals)
+                }
+                _ => false,
+            }
+        }
+        fn tree(
+            stmts: &[ir::Stmt],
+            record: &Type,
+            fields: &BTreeMap<usize, (Type, bool)>,
+            seen: &BTreeSet<usize>,
+            locals: &BTreeMap<usize, Type>,
+        ) -> bool {
+            match stmts {
+                [ir::Stmt::Return(Some(e))] => {
+                    seen.len() == fields.values().filter(|(_, n)| *n).count()
+                        && value(e, record, fields, locals)
+                }
+                [ir::Stmt::Match(e, arms)] => {
+                    let Some(i) = field(e, record) else {
+                        return false;
+                    };
+                    let Some((payload, true)) = fields.get(&i) else {
+                        return false;
+                    };
+                    if seen.contains(&i)
+                        || e.ty
+                            != (Type::Enum {
+                                name: format!("Optional<{payload}>"),
+                                words: 2,
+                            })
+                        || arms.len() != 2
+                        || !arms.iter().any(|a| a.tag == 0)
+                        || !arms.iter().any(|a| a.tag == 1)
+                    {
+                        return false;
+                    }
+                    let mut next = seen.clone();
+                    next.insert(i);
+                    arms.iter().all(|arm| {
+                        let mut binds = locals.clone();
+                        match (arm.tag, arm.binds.as_slice()) {
+                            (0, []) => {}
+                            (1, [b])
+                                if b.offset == 1
+                                    && b.ty == *payload
+                                    && b.slot >= record.words()
+                                    && !binds.contains_key(&b.slot) =>
+                            {
+                                binds.insert(b.slot, b.ty.clone());
+                            }
+                            _ => return false,
+                        }
+                        tree(&arm.body, record, fields, &next, &binds)
+                    })
+                }
+                _ => false,
+            }
+        }
+        if !tree(
+            &f.body,
+            &record,
+            &fields,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        ) {
+            return Err(err("DB-016","nullable record handler must exhaustively match each exact nullable field on every return path",span.clone()));
+        }
+    } else {
+        if !matches!(&f.body[..],[ir::Stmt::Return(Some(e))] if expr(e,&record)&&reads_field(e)) {
+            return Err(bad());
+        }
+    }
+    Ok(CheckedHandler {
+        function: f.clone(),
+        proof: None,
+    })
+}
 /// Closed, linear native transaction orchestration. All SQL, parameter types,
 /// slot indices and calculation identities are fixed by checked source.
 pub const MAX_ORDERED_DB_STEPS: usize = 16;
@@ -3578,6 +3896,29 @@ pub enum OrderedAction {
 }
 mod row;
 pub use row::{CheckedConservationLeg, CheckedConservationSpec};
+#[derive(Debug, Clone)]
+pub struct RecordShape {
+    pub name: String,
+    pub fields: Vec<RecordField>,
+}
+#[derive(Debug, Clone)]
+pub struct RecordField {
+    pub name: String,
+    pub ty: LogicalType,
+    pub nullable: bool,
+}
+impl RecordShape {
+    pub fn words(&self) -> usize {
+        self.fields
+            .iter()
+            .map(|f| if f.nullable { 2 } else { 1 })
+            .sum()
+    }
+    pub fn nullable(&self) -> bool {
+        self.fields.iter().any(|f| f.nullable)
+    }
+}
+
 pub struct OrderedApplication {
     tenant: bool,
     outbox: bool,
@@ -3592,6 +3933,12 @@ pub struct OrderedApplication {
     relational: bool,
     input_row: Option<InputDebitSpec>,
     input_transfer: Option<InputTransferSpec>,
+    read_result: Option<usize>,
+    record: Option<RecordShape>,
+    record_slots: BTreeSet<usize>,
+    record_handlers: BTreeSet<usize>,
+    optional_slots: BTreeSet<usize>,
+    optional_handlers: BTreeSet<usize>,
     schema: Schema,
     steps: Vec<OrderedStep>,
     actions: Vec<OrderedAction>,
@@ -3605,6 +3952,38 @@ impl OrderedApplication {
     /// Index of the sole primitive input explicitly exposed to slot zero.
     pub fn native_input(&self) -> Option<usize> {
         self.native_input
+    }
+    /// Explicit native scalar result slot for the dedicated read-only plan.
+    pub fn is_nullable_record(&self) -> bool {
+        self.record.as_ref().is_some_and(|r| r.nullable())
+    }
+    pub fn record_shape(&self) -> Option<&RecordShape> {
+        self.record.as_ref()
+    }
+    pub fn read_step_record(&self, i: usize) -> bool {
+        self.steps[i]
+            .result_slot
+            .is_some_and(|s| self.record_slots.contains(&s))
+    }
+    pub fn record_handler(&self, i: usize) -> bool {
+        self.record_handlers.contains(&i)
+    }
+    pub fn is_optional_read(&self) -> bool {
+        !self.optional_slots.is_empty()
+    }
+    pub fn optional_slot(&self, slot: usize) -> bool {
+        self.optional_slots.contains(&slot)
+    }
+    pub fn optional_handler(&self, index: usize) -> bool {
+        self.optional_handlers.contains(&index)
+    }
+    pub fn read_step_optional(&self, index: usize) -> bool {
+        self.steps[index]
+            .result_slot
+            .is_some_and(|slot| self.optional_slot(slot))
+    }
+    pub fn read_result(&self) -> Option<usize> {
+        self.read_result
     }
     pub fn input_transfer(&self) -> Option<&InputTransferSpec> {
         self.input_transfer.as_ref()
@@ -3847,7 +4226,15 @@ impl OrderedApplication {
             field(o, t.name().as_bytes());
             field(o, t.scalar.logical_name().as_bytes());
         }
-        let mut o = if self.input_transfer().is_some() {
+        let mut o = if self.is_nullable_record() {
+            b"xeo-ordered-arguments-v22\0".to_vec()
+        } else if self.record.is_some() {
+            b"xeo-ordered-arguments-v21\0".to_vec()
+        } else if self.is_optional_read() {
+            b"xeo-ordered-arguments-v20\0".to_vec()
+        } else if self.read_result().is_some() {
+            b"xeo-ordered-arguments-v19\0".to_vec()
+        } else if self.input_transfer().is_some() {
             b"xeo-ordered-arguments-v18\0".to_vec()
         } else if self.input_debit().is_some() {
             b"xeo-ordered-arguments-v17\0".to_vec()
@@ -3896,6 +4283,38 @@ impl OrderedApplication {
         }
         if let Some(index) = self.second_native_input {
             number(&mut o, index);
+        }
+        if let Some(slot) = self.read_result() {
+            number(&mut o, slot);
+        }
+        if let Some(r) = &self.record {
+            field(&mut o, r.name.as_bytes());
+            number(&mut o, r.fields.len());
+            for f in &r.fields {
+                field(&mut o, f.name.as_bytes());
+                ty(&mut o, &f.ty);
+                if r.nullable() {
+                    o.push(u8::from(f.nullable));
+                }
+            }
+            number(&mut o, self.record_slots.len());
+            for n in &self.record_slots {
+                number(&mut o, *n);
+            }
+            number(&mut o, self.record_handlers.len());
+            for n in &self.record_handlers {
+                number(&mut o, *n);
+            }
+        }
+        if self.is_optional_read() {
+            number(&mut o, self.optional_slots.len());
+            for slot in &self.optional_slots {
+                number(&mut o, *slot);
+            }
+            number(&mut o, self.optional_handlers.len());
+            for index in &self.optional_handlers {
+                number(&mut o, *index);
+            }
         }
         number(&mut o, self.slots.len());
         for t in &self.slots {
@@ -3974,6 +4393,22 @@ impl OrderedApplication {
         }
         o
     }
+}
+pub fn is_input_nullable_record_read_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(7).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..},Token{kind:T::Ident(f),..},Token{kind:T::Ident(g),..}]if a=="transaction"&&b=="db"&&c=="input"&&d=="nullable"&&e=="record"&&f=="read"&&g=="plan")))
+}
+pub fn is_input_record_read_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(6).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..},Token{kind:T::Ident(f),..}]if a=="transaction"&&b=="db"&&c=="input"&&d=="record"&&e=="read"&&f=="plan")))
+}
+pub fn is_input_optional_read_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(6).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..},Token{kind:T::Ident(f),..}]if a=="transaction"&&b=="db"&&c=="input"&&d=="optional"&&e=="read"&&f=="plan")))
+}
+pub fn is_input_read_ordered_application(source: &str) -> Result<bool> {
+    let tokens = lex_bounded(source)?;
+    Ok(schema_tokens(&tokens)&&tokens.windows(5).any(|w|matches!(w,[Token{kind:T::Ident(a),..},Token{kind:T::Ident(b),..},Token{kind:T::Ident(c),..},Token{kind:T::Ident(d),..},Token{kind:T::Ident(e),..}]if a=="transaction"&&b=="db"&&c=="input"&&d=="read"&&e=="plan")))
 }
 pub fn is_input_relational_transfer_ordered_application(source: &str) -> Result<bool> {
     let tokens = lex_bounded(source)?;
@@ -4083,97 +4518,97 @@ fn ordered_literal(
 pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, false, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_tenant_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, true, false, false, false, false, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_outbox_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, true, false, false, false, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_update_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, false, false, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_version_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, false, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_verified_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, true, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_verified_version_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, false, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_verified_row_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, true, false, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_verified_conservation_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, true, true, false, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_checked_conservation_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, true, true, true, false, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, false, false, false, false, true, false, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_verified_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, true, false, false, false, true, true, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_computed_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, false, false, false, false, true, true, false, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_verified_pair_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, true, false, false, false, true, true, true, false,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_relational_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, false, false, true, false, false, false, true, true, true, true,
-        false, false,
+        false, false, false, false, false, false,
     )
 }
 pub fn parse_input_relational_row_ordered_application(source: &str) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, false, false, false, true, true, false, true, true,
-        false,
+        false, false, false, false, false,
     )
 }
 pub fn parse_input_relational_transfer_ordered_application(
@@ -4181,7 +4616,33 @@ pub fn parse_input_relational_transfer_ordered_application(
 ) -> Result<OrderedApplication> {
     parse_ordered_profile(
         source, false, false, true, true, true, false, false, false, true, true, false, true, true,
-        true,
+        true, false, false, false, false,
+    )
+}
+pub fn parse_input_read_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, true, false, false, false,
+        false, false, true, false, false, false,
+    )
+}
+pub fn parse_input_optional_read_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, true, false, false, false,
+        false, false, true, true, false, false,
+    )
+}
+pub fn parse_input_record_read_ordered_application(source: &str) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, true, false, false, false,
+        false, false, true, false, true, false,
+    )
+}
+pub fn parse_input_nullable_record_read_ordered_application(
+    source: &str,
+) -> Result<OrderedApplication> {
+    parse_ordered_profile(
+        source, false, false, false, false, false, false, false, false, true, false, false, false,
+        false, false, true, false, true, true,
     )
 }
 /// Sealed mapping for one checked dynamic-row debit. All steps 1-based,
@@ -4573,6 +5034,10 @@ fn parse_ordered_profile(
     relational: bool,
     input_row: bool,
     transfer: bool,
+    read_only: bool,
+    optional_read: bool,
+    record_read: bool,
+    nullable_record: bool,
 ) -> Result<OrderedApplication> {
     let tokens = lex_bounded(source)?;
     let bad = |m: &str| err("DB-017", m, 0..0);
@@ -4615,7 +5080,22 @@ fn parse_ordered_profile(
             ));
         }
     }
-    let mut st = tokens[..input_start].to_vec();
+    let mut schema_end = input_start;
+    let mut record_decl = None;
+    let mut record_instances = Vec::new();
+    if record_read {
+        schema_end = tokens[..input_start]
+            .iter()
+            .position(|t| t.kind == T::Struct)
+            .ok_or_else(|| bad("record read requires an ordinary struct declaration"))?;
+        let (d, instances, end) = crate::parser::parse_struct_at(tokens.clone(), schema_end)?;
+        record_instances = instances;
+        if end != input_start || !d.type_params.is_empty() || !(2..=4).contains(&d.fields.len()) {
+            return Err(bad("exact one nongeneric 2..4 field struct required"));
+        }
+        record_decl = Some(d);
+    }
+    let mut st = tokens[..schema_end].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
     if schema.has_versions() != version
@@ -4627,7 +5107,27 @@ fn parse_ordered_profile(
             "schema requires matching explicit tenant, outbox, update or ordinary plan",
         ));
     }
-    if !schema.queries.is_empty() {
+    if read_only {
+        if !schema.lookups.is_empty()
+            || !schema.inserts.is_empty()
+            || !schema.updates.is_empty()
+            || !schema.enqueues.is_empty()
+            || schema.is_tenant_scoped()
+            || schema.has_versions()
+            || schema.has_outbox()
+            || schema.queries.is_empty()
+            || schema.queries.iter().any(|q| {
+                !q.at_most_one
+                    || !(1..=if record_read { 4 } else { 1 }).contains(&q.projection.len())
+                    || q.projection.iter().any(|p| {
+                        (!nullable_record && p.nullable)
+                            || !matches!(p.ty.scalar, Scalar::Integer(_))
+                    })
+            })
+        {
+            return Err(bad("read-only plan requires only at-most-one ordinary queries with one nonnullable integer projection"));
+        }
+    } else if !schema.queries.is_empty() {
         return Err(bad(
             "read-only query declarations forbidden in ordered mixed application",
         ));
@@ -4690,8 +5190,42 @@ fn parse_ordered_profile(
         }
         Ok(ty)
     };
+    let record = record_decl
+        .as_ref()
+        .map(|d| {
+            let mut seen = BTreeSet::new();
+            if !logical_name(&d.name)
+                || Scalar::from_name(&d.name).is_some()
+                || schema.nominals.contains_key(&d.name)
+                || schema.models.iter().any(|m| m.name == d.name)
+                || schema.queries.iter().any(|q| q.name == d.name)
+            {
+                return Err(bad("record name collision"));
+            }
+            let fields = d
+                .fields
+                .iter()
+                .map(|f| {
+                    if !logical_name(&f.name) || !seen.insert(&f.name) {
+                        return Err(bad("invalid duplicate record field"));
+                    }
+                    let inner=f.ty.name.strip_prefix("Optional<").and_then(|n|n.strip_suffix('>'));
+                    if inner.is_some()&&!nullable_record{return Err(bad("nullable fields require explicit nullable record profile"));}
+                    Ok(RecordField{name:f.name.clone(),ty:resolve_integer(inner.unwrap_or(&f.ty.name))?,nullable:inner.is_some()})
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let nullable=fields.iter().filter(|f|f.nullable).count();
+            if nullable_record && (!(1..=2).contains(&nullable)||nullable==fields.len()){return Err(bad("nullable record requires 1..2 nullable fields and at least one nonnullable field"));}
+            Ok(RecordShape {
+                name: d.name.clone(),
+                fields,
+            })
+        })
+        .transpose()?;
+    let mut record_handlers = BTreeSet::new();
     let mut p = Parser { tokens, i: first };
     let mut functions = Vec::<(CheckedHandler, Vec<LogicalType>, LogicalType)>::new();
+    let mut optional_handlers = BTreeSet::new();
     while p.current().kind == T::Fn
         && !matches!(p.tokens.get(p.i+1).map(|t|&t.kind),Some(T::Ident(n)) if n=="main")
     {
@@ -4716,15 +5250,52 @@ fn parse_ordered_profile(
                 "unique calculation with supported parameter arity required",
             ));
         }
-        let input = f
-            .args
-            .iter()
-            .map(|p| resolve_integer(&p.ty.name))
-            .collect::<Result<Vec<_>>>()?;
+        let optional_payload = if optional_read && f.args.len() == 1 {
+            f.args[0]
+                .ty
+                .name
+                .strip_prefix("Optional<")
+                .and_then(|n| n.strip_suffix('>'))
+                .map(resolve_integer)
+                .transpose()?
+        } else {
+            None
+        };
         let output = resolve_integer(&f.result.name)?;
-        let calculation = check_calculation(
-            &schema, &input, &output, f, instances, verified, relational, transfer,
-        )?;
+        let (calculation, input) = if record.as_ref().is_some_and(|r| f.args[0].ty.name == r.name) {
+            let r = record.as_ref().unwrap();
+            record_handlers.insert(functions.len());
+            (
+                check_record_handler(
+                    &schema,
+                    record_decl.clone().unwrap(),
+                    r,
+                    &output,
+                    f,
+                    instances,
+                    record_instances.clone(),
+                )?,
+                vec![r.fields[0].ty.clone()],
+            )
+        } else if let Some(payload) = optional_payload {
+            optional_handlers.insert(functions.len());
+            (
+                check_handler(&schema, &payload, f, instances, Some(&output))?,
+                vec![payload],
+            )
+        } else {
+            let input = f
+                .args
+                .iter()
+                .map(|p| resolve_integer(&p.ty.name))
+                .collect::<Result<Vec<_>>>()?;
+            (
+                check_calculation(
+                    &schema, &input, &output, f, instances, verified, relational, transfer,
+                )?,
+                input,
+            )
+        };
         functions.push((calculation, input, output));
         p.i = end;
         p.eat(&T::Semi);
@@ -4738,6 +5309,17 @@ fn parse_ordered_profile(
     p.keyword("db")?;
     if input_profile {
         p.keyword("input")?;
+        if read_only {
+            if optional_read {
+                p.keyword("optional")?;
+            } else if record_read {
+                if nullable_record {
+                    p.keyword("nullable")?;
+                }
+                p.keyword("record")?;
+            }
+            p.keyword("read")?;
+        }
         if computed {
             p.keyword(if relational {
                 "relational"
@@ -4823,7 +5405,15 @@ fn parse_ordered_profile(
     let mut found_insert = false;
     let mut found_enqueue = false;
     let mut found_update = false;
+    let mut read_result = None;
+    let mut record_slots = BTreeSet::new();
+    let mut consumed_record = BTreeSet::new();
+    let mut optional_slots = BTreeSet::new();
+    let mut consumed_optional = BTreeSet::new();
     while !p.eat(&T::RBrace) {
+        if read_result.is_some() {
+            return Err(bad("returnScalar must be the final read-only action"));
+        }
         if found_enqueue {
             return Err(bad("enqueue must be the exact final outbox action"));
         }
@@ -4849,10 +5439,50 @@ fn parse_ordered_profile(
             p.expect(&T::Dot, "'.'")?;
             let method = p.ident()?.0;
             p.expect(&T::LParen, "'('")?;
+            if read_only && method == "returnScalar" {
+                if binding.is_some() {
+                    return Err(bad("returnScalar cannot bind another slot"));
+                }
+                let ty = resolve_integer(&p.ident()?.0)?;
+                p.expect(&T::Comma, "','")?;
+                let name = p.ident()?.0;
+                let slot = *names
+                    .get(&name)
+                    .ok_or_else(|| bad("returnScalar requires prior immutable slot"))?;
+                if record_slots.contains(&slot)
+                    || optional_slots.contains(&slot)
+                    || slots[slot] != ty
+                {
+                    return Err(bad("returnScalar exact declared logical type mismatch"));
+                }
+                p.expect(&T::RParen, "')'")?;
+                p.eat(&T::Semi);
+                read_result = Some(slot);
+                continue;
+            }
             let name = p.ident()?.0;
             let (kind, parameters, result, tenant_parameter) =
                 match (method.as_str(), binding.as_ref()) {
-                    ("lookupRequired", Some(_)) => {
+                    ("readRequired",Some(_)) if read_only=>{
+                        let q=schema.queries.iter().find(|q|q.name==name).ok_or_else(||bad("unknown sealed read query"))?;
+                        if q.projection.len()!=1||q.projection[0].nullable{return Err(bad("readRequired requires nonnullable scalar projection"));}
+                        found_lookup=true;
+                        (OrderedKind::Lookup,q.parameters.clone(),Some(q.projection[0].ty.clone()),None)
+                    }
+                    ("readRecord",Some(_)) if record_read=>{
+                        let q=schema.queries.iter().find(|q|q.name==name).ok_or_else(||bad("unknown sealed record query"))?;
+                        let r=record.as_ref().unwrap();
+                        p.expect(&T::Comma,",")?;
+                        if p.ident()?.0!=r.name || q.projection.len()!=r.fields.len() || !q.projection.iter().zip(&r.fields).all(|(a,b)|a.name==b.name && a.ty==b.ty && a.nullable==b.nullable){return Err(bad("record projection must match exact named ordered nonnullable field types"));}
+                        found_lookup=true;
+                        (OrderedKind::Lookup,q.parameters.clone(),Some(r.fields[0].ty.clone()),None)
+                    }
+                    ("readOptional",Some(_)) if optional_read=>{
+                        let q=schema.queries.iter().find(|q|q.name==name).ok_or_else(||bad("unknown sealed optional read query"))?;
+                        found_lookup=true;
+                        (OrderedKind::Lookup,q.parameters.clone(),Some(q.projection[0].ty.clone()),None)
+                    }
+                    ("lookupRequired", Some(_)) if !read_only => {
                         let q = schema
                             .lookups
                             .iter()
@@ -4945,7 +5575,10 @@ fn parse_ordered_profile(
                         let slot = *names
                             .get(&n)
                             .ok_or_else(|| bad("undefined prior immutable slot"))?;
-                        if slots[slot] != param.ty {
+                        if record_slots.contains(&slot)
+                            || optional_slots.contains(&slot)
+                            || slots[slot] != param.ty
+                        {
                             return Err(bad("slot exact logical parameter type mismatch"));
                         }
                         arguments.push(OrderedArgument::Slot(slot));
@@ -4955,6 +5588,12 @@ fn parse_ordered_profile(
             p.expect(&T::RParen, "')'")?;
             let result_slot = if let Some(ty) = result {
                 let i = slots.len();
+                if method == "readRecord" {
+                    record_slots.insert(i);
+                }
+                if method == "readOptional" {
+                    optional_slots.insert(i);
+                }
                 slots.push(ty);
                 names.insert(binding.unwrap(), i);
                 Some(i)
@@ -4989,14 +5628,26 @@ fn parse_ordered_profile(
             let input = *names
                 .get(&name)
                 .ok_or_else(|| bad("undefined calculation input slot"))?;
-            if slots[input] != functions[index].1[0] {
+            if record_slots.contains(&input) != record_handlers.contains(&index)
+                || optional_slots.contains(&input) != optional_handlers.contains(&index)
+                || slots[input] != functions[index].1[0]
+            {
                 return Err(bad("calculation exact input nominal type mismatch"));
+            }
+            if record_slots.contains(&input) {
+                consumed_record.insert(input);
+            }
+            if optional_slots.contains(&input) {
+                consumed_optional.insert(input);
             }
             let second = if let Some(name) = second_name {
                 let slot = *names
                     .get(&name)
                     .ok_or_else(|| bad("undefined second calculation input slot"))?;
-                if slots[slot] != functions[index].1[1] {
+                if record_slots.contains(&slot)
+                    || optional_slots.contains(&slot)
+                    || slots[slot] != functions[index].1[1]
+                {
                     return Err(bad("second calculation exact input type mismatch"));
                 }
                 Some(slot)
@@ -5018,13 +5669,23 @@ fn parse_ordered_profile(
     }
     p.expect(&T::RBrace, "'}'")?;
     p.expect(&T::Eof, "end of source")?;
-    let valid = if update {
+    let valid = if read_only {
+        found_lookup && !found_insert && !found_update && !found_enqueue && read_result.is_some()
+    } else if update {
         found_update && (found_lookup || found_insert) && !found_enqueue
     } else if outbox {
         found_insert && found_enqueue && !found_update
     } else {
         found_lookup && found_insert && !found_enqueue && !found_update
     };
+    if record_read && (record_slots.is_empty() || record_slots != consumed_record) {
+        return Err(bad("every record requires exact native struct handler"));
+    }
+    if optional_read && (optional_slots.is_empty() || consumed_optional != optional_slots) {
+        return Err(bad(
+            "optional read requires every optional slot to be consumed by an exact typed handler",
+        ));
+    }
     if steps.len() < 2 || !valid {
         return Err(bad(if update {
             "update plan requires UPDATE and another Lookup/INSERT"
@@ -5154,6 +5815,12 @@ fn parse_ordered_profile(
         relational,
         input_row: input_debit,
         input_transfer,
+        read_result,
+        record,
+        record_slots,
+        record_handlers,
+        optional_slots,
+        optional_handlers,
         schema,
         steps,
         actions,

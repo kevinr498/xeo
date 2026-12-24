@@ -207,6 +207,7 @@ pub(super) enum CatalogMode {
     OutboxDispatchEvent,
     OutboxBusiness,
     UpdateBusiness,
+    ReadBusiness,
 }
 pub(super) fn verify_table(
     c: &Connection,
@@ -222,7 +223,10 @@ pub(super) fn verify_table(
     let migration_owner = matches!(mode, CatalogMode::MigrationOwner);
     let exact_app_grants = matches!(
         mode,
-        CatalogMode::TenantApp | CatalogMode::OutboxEnqueue | CatalogMode::OutboxDispatchEvent
+        CatalogMode::TenantApp
+            | CatalogMode::OutboxEnqueue
+            | CatalogMode::OutboxDispatchEvent
+            | CatalogMode::ReadBusiness
     );
     let valid = match mode {
         CatalogMode::TenantApp => key.is_some() && !m.outbox,
@@ -231,6 +235,14 @@ pub(super) fn verify_table(
         CatalogMode::OutboxDispatchEvent => schema.has_delivery() && m.outbox && key.is_none(),
         CatalogMode::OutboxBusiness => schema.has_outbox() && !m.outbox && key.is_none(),
         CatalogMode::UpdateBusiness => schema.has_updates() && !m.outbox && key.is_none(),
+        CatalogMode::ReadBusiness => {
+            !schema.has_updates()
+                && !schema.has_versions()
+                && !schema.has_outbox()
+                && key.is_none()
+                && select
+                && !insert
+        }
     };
     if !valid || schema.is_tenant_scoped() != key.is_some() {
         return Err(E::Table);

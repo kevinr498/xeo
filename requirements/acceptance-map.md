@@ -170,3 +170,17 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.65 partial evidence for 4,11,21–23: exact upper-sum clipped unsigned integer domain for a direct total type-max-minus-parameter predicate, checked affine extrema, intermediate widths, actual original native gate and v5 evidence. No SMT/general DB theorem. See [sum relation](../specification/sum-relational-affine-contracts.md).
 
 0.66 experimental evidence: exact typed dynamic two-row shared-amount conservation, static approved plan and parameter bounds, independent actual runtime key/version/SET/readback and wide total checks, confirmed rollback on failure, no automatic retry. This is not general financial, tenant authorization or database correctness proof; see the 0.66 transfer profile.
+
+0.67 experimental evidence: native read-only ordered dependent queries, exact type/cardinality and schema validation, effective mutation-grant denial, one owned actual repeatable-read snapshot and confirmed commit/child-receipt-gated CLI scalar. The trusted internal API observes values during the transaction; no broad authorization or arbitrary query/result support. See the 0.67 read profile.
+
+0.68 experimental evidence: exact approved Optional cardinality, real zero-row decoded absence and non-null scalar presence, canonical independent tagged native representation, mandatory typed exhaustive handler, SQL/shape/transport failure distinct from absence, same read-only and commit-gated CLI semantics. See the 0.68 optional read profile.
+
+0.69 experimental evidence: required named multi-field projections with exact order, logical type and nonnull shape, sealed record-versus-scalar read approval, canonical bounded actual row decoding/native struct ABI and explicit confirmed-commit scalar result. No nullable/list or general user authorization guarantee. See the 0.69 record read profile.
+
+0.70 experimental evidence: exact nullable named struct fields, SQL NULL decoded only in declared Optional fields, distinct required-row missing error, explicit exhaustive nullable-field match on every return path, canonical bounded native aggregate and same read-only commit-gated scalar. No arbitrary rowset or general user authorization guarantee. See the 0.70 nullable record read profile.
+
+0.71 partial evidence for core types, memory safety and native deployment: exact fixed array types/initialization, bounded flattened layout, ordinary aggregate ABI, native unsigned bounds check before indexing and base evaluation snapshot, current unsupported operations rejected. See [fixed arrays](../specification/fixed-arrays.md).
+
+0.72 partial evidence for ownership, cleanup, OS capability and runtime memory: real bounded anonymous non-executable native mapping, generation/occupancy/size checked affine local handles, fully initialized copied payload and deterministic scope/exception reclamation, no post-sandbox memory syscall authority. Optional GC and broader inferred lifetimes remain planned. See [owned heap](../specification/owned-heap.md).
+
+0.73 partial evidence for lifetime inference and ownership integration: bounded nonescaping local shared/exclusive last-use loans, structured backward liveness through branches, loops and conservative exceptional successors; 43 independent actual tests. General lifetimes, heap/reference borrowing and optional GC remain planned. See [inferred local loans](../specification/inferred-local-loans.md).

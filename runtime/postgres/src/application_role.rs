@@ -53,6 +53,12 @@ pub(super) fn verify(
     verify_reservations(c, outbox, delivery)?;
     verify_version_markers(c, None)
 }
+/// More restrictive ordinary read-only authority, not just READ ONLY mode.
+pub(super) fn verify_read(c: &Connection, a: &ApprovedLoopback) -> Result<()> {
+    verify(c, a, false, false)?;
+    let checks=rows(c,b"SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_table_privilege(CURRENT_USER,c.oid,'INSERT')),NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped AND pg_catalog.left(n.nspname::text,3)<>'pg_' AND n.nspname<>'information_schema' AND pg_catalog.has_column_privilege(CURRENT_USER,c.oid,a.attnum,'INSERT'))\0",&[]).map_err(|_|Error::Begin)?;
+    all_true(checks, 2)
+}
 fn verify_reservations(c: &Connection, outbox: bool, delivery: bool) -> Result<()> {
     let reserved=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_events')\0",&[]).map_err(|_|Error::Begin)?;
     if reserved != [vec![if outbox { "t" } else { "f" }]] {

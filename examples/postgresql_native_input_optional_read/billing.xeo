@@ -1,0 +1,35 @@
+import std.db
+type InvoiceId = distinct UUID
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    rate: UInt64
+}
+@table("rates")
+model Rate {
+    @primary id: UInt64
+    cents: UInt64
+}
+query invoice_rate(id:InvoiceId) {
+    SELECT rate FROM Invoice WHERE id=:id
+}
+query rate_cents(id:UInt64) {
+    SELECT cents FROM Rate WHERE id=:id
+}
+input invoice:InvoiceId
+fn nextRate(x:UInt64)->UInt64 {return x+1}
+fn handle(row:Optional<UInt64>)->UInt64 {
+    match row {
+        Some(value)=>{return value+value}
+        None=>{return 17}
+    }
+}
+fn main(){
+    transaction db input optional read plan {
+        let rate=db.readRequired(invoice_rate,input.invoice)
+        let key=nextRate(rate)
+        let row=db.readOptional(rate_cents,key)
+        let total=handle(row)
+        db.returnScalar(UInt64,total)
+    }
+}

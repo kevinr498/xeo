@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.66
+# Xeo language specification — draft 0.73
 
 **Secure by design. Correct by construction.**
 
@@ -115,3 +115,17 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.65 exact upper-sum relational contracts](sum-relational-affine-contracts.md)
 
 - [Implemented 0.66 dynamic verified two-row transfer](postgresql-input-relational-transfer.md)
+
+- [Implemented 0.67 native ordered read-only plans](postgresql-input-read-plan.md)
+
+- [Implemented 0.68 native Optional read-only results](postgresql-input-optional-read-plan.md)
+
+- [Implemented 0.69 native required record projections](postgresql-input-record-read-plan.md)
+
+- [Implemented 0.70 nullable native record fields](postgresql-input-nullable-record-read-plan.md)
+
+- [Implemented 0.71 native fixed-length typed arrays](fixed-arrays.md)
+
+- [Implemented 0.72 bounded native owned heap](owned-heap.md)
+
+- [Implemented 0.73 bounded inferred local loans](inferred-local-loans.md)
