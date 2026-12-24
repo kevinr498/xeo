@@ -753,3 +753,67 @@ and positive remaining time for confirmed arm/live observations. A
 displayed zero remaining seconds during polling is still an element,
 not proof of empty/expired state. Actual absence and the real packet
 denial and shutdown checks remain required.
+
+### Separate one-use explicit renewal fixture (prospective)
+
+The preceding kernel-expiring lease lifecycle passed on actual hosted
+run 51636112065, job 159607095488: native inactive install and exact
+fixture-only gate, verified supervisor SIGKILL, actual gate expiry
+while IPv4 forwarding was still enabled, new and retained traffic in
+both directions denied with retained conntrack state, and verified
+forwarding shutdown and unchanged runner host. That result is not
+proof of renewal or production suitability.
+
+The new `gateway-lease-renewal-ci/**` disconnected guest experiment
+retains that exact prior fixture and rules, native 4096 policy and
+15-second timeout; it makes no changes to the provisioner, original
+traffic, saturation, or one-shot lease sources. A trusted guest
+parent sends a single bounded exact renewal authorization over an
+inherited private pipe to its pinned supervisor. The fixed command
+is bound to the existing policy and plan hashes, actual guest boot
+identity, gateway namespace token, one sequence value and fresh
+monotonic timestamp. The supervisor retains its root-private
+namespace-bound independently opened exclusive lease OFD throughout.
+No network or packet data can authorize renewal. It consumes the
+one-use authorization before any check or mutation and requires
+repeated exact observed live original rules, gate object identities,
+positive remaining time of at least five seconds, actual topology,
+namespace and lease identity, strict forwarding/tracking settings,
+global ceiling and bounded observed nonempty count. Check mode must
+not increase remaining time; authorization and safety margin checks
+are repeated before mutation.
+
+The only proposed renewal mutation is one fixed atomic batch:
+delete the exact existing IPv4 element, then create the exact same
+key with the 15-second inherited set timeout. No standalone delete
+or recreate, add-if-absent, packet-path refresh, renewal loop,
+fallback or retry. An expired/missing prerequisite, invalid command,
+check error, ambiguous acknowledgement or unknown readback is failure,
+never a grant of another lease. The atomic replacement semantics
+must be verified on the actual tested nftables/kernel, not inferred
+from the script. There is no malicious concurrent administrator
+or worst-case real-time guarantee; in particular, transaction
+preparation and commit can straddle an expiration deadline. This is
+not a theorem of uninterrupted service or impossibility of a
+gap/reopen under arbitrary scheduling. The fixture requires a
+conservative positive observed margin before the exact bounded
+operation.
+
+The independent receipt requires extended observed remaining time
+after renewal, a countdown tick before replaying the consumed
+authorization, and no observed lifetime increase after the replay
+refusal. The exact same retained ASSURED socket and a distinct
+previously unused UDP socket must actually echo beyond the
+conservative original arm acknowledgement plus 15 seconds, with
+actual full inverse NAT tuple and listener evidence. The original
+forbidden TCP port must still be denied. Then the exact supervisor
+is SIGKILLed while the renewed lease is observed active; no further
+authorization is possible. Actual empty lease with IPv4 forwarding
+still enabled, captured denial of a new-flow and original/reply
+retained-flow packets, matching retained conntrack, and the
+mandatory final zero-only forwarding shutdown are required.
+All outputs preserve `deployment_ready=false` and
+`conntrack_limit_enforced=false`. This is an isolated proposed
+one-time experiment, not a production daemon, automatic renewal
+mechanism, user identity or production lifecycle claim. Offline
+receipt and authorization tests are not actual guest execution.
