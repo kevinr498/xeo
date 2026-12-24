@@ -14,6 +14,9 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub main: usize,
     pub proofs: Vec<crate::verifier::Proof>,
+    /// Exact nominal error identity at tag-1 in frontend's sorted name order.
+    /// Metadata only; native status tags remain private and unchanged.
+    pub error_types: Vec<Type>,
 }
 #[derive(Debug, Clone)]
 pub struct Listener {

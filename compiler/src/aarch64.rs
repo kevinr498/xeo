@@ -9,7 +9,7 @@ use crate::{
     ir::{self, Expr, ExprKind as E, Stmt as S},
     types::{Integer, Primitive, Type},
 };
-use std::fmt::Write;
+use std::{collections::BTreeSet, fmt::Write};
 
 const ABI_ARGS: usize = 6; // preserve the existing language's scalar limit
 const MAX_SLOTS: usize = 4096;
@@ -188,8 +188,12 @@ fn owners_preserved(before: &Slots, after: &Slots) -> bool {
 }
 // Arena cleanup must never interpret another kind of frame slot as a
 // handle, even if malformed IR attempts a disjoint-branch type overlap.
-fn frame_value(f: &ir::Function, slot: usize, ty: &Type) -> Result<()> {
+fn frame_value(f: &ir::Function, slot: usize, ty: &Type, catches: &BTreeSet<usize>) -> Result<()> {
     let range = slot_range(slot, ty, f.locals)?;
+    require(
+        !catches.range(range.clone()).next().is_some(),
+        "ordinary frame storage overlaps immutable catch binding",
+    )?;
     if arena_value(ty) {
         require(
             f.arena_slots.binary_search(&slot).is_ok(),
@@ -255,6 +259,178 @@ fn aggregate_range(
     slot_range(offset, ty, words)
 }
 
+/// Detect the entire historical exception-mode source, including retained
+/// unused functions and handled-only Try bodies. No effect inference.
+pub fn uses_exceptions(p: &ir::Program) -> bool {
+    fn stmt(s: &S) -> bool {
+        match s {
+            S::Throw(..) | S::Try(..) => true,
+            S::If(_, a, b) => a.iter().any(stmt) || b.iter().any(stmt),
+            S::While(_, b) => b.iter().any(stmt),
+            S::Match(_, arms) => arms.iter().any(|a| a.body.iter().any(stmt)),
+            _ => false,
+        }
+    }
+    p.functions
+        .iter()
+        .any(|f| !f.throws.is_empty() || f.body.iter().any(stmt))
+}
+fn error_type(p: &ir::Program, tag: usize) -> Result<&Type> {
+    tag.checked_sub(1)
+        .and_then(|i| p.error_types.get(i))
+        .ok_or_else(|| unsupported("invalid nominal error tag"))
+}
+fn valid_error_table(p: &ir::Program) -> Result<()> {
+    let mut prev: Option<&str> = None;
+    for t in &p.error_types {
+        let Type::Nominal { name, repr } = t else {
+            return Err(unsupported("non-nominal error type table entry"));
+        };
+        require(
+            !name.is_empty() && primitive(repr) && prev.is_none_or(|n| n < name.as_str()),
+            "invalid or duplicate nominal error identity",
+        )?;
+        prev = Some(name);
+    }
+    Ok(())
+}
+fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize>) -> Result<()> {
+    require(
+        copy_value(&e.ty) || e.ty == Type::Unit,
+        "exception-enabled source must be copy-only",
+    )?;
+    match &e.kind {
+        E::Call(id, args) => {
+            let callee = p
+                .functions
+                .get(*id)
+                .ok_or_else(|| unsupported("invalid effect call ID"))?;
+            for arg in args {
+                exception_effect_expr(p, arg, effects)?;
+            }
+            effects.extend(callee.throws.iter().copied());
+        }
+        E::Construct(fields) | E::EnumConstruct { fields, .. } => {
+            for (_, v) in fields {
+                exception_effect_expr(p, v, effects)?;
+            }
+        }
+        E::Field(v, _)
+        | E::ArrayLength(v)
+        | E::Print(v)
+        | E::NominalWrap(v)
+        | E::NominalUnwrap(v)
+        | E::Convert { value: v, .. }
+        | E::Unary(_, v) => exception_effect_expr(p, v, effects)?,
+        E::Index { base, index } | E::Binary(_, base, index) => {
+            exception_effect_expr(p, base, effects)?;
+            exception_effect_expr(p, index, effects)?;
+        }
+        E::Int(_) | E::Bool(_) | E::String(_) | E::Local(_) => {}
+        _ => {
+            return Err(unsupported(
+                "owner, reference, arena or heap expression in exception-enabled source",
+            ));
+        }
+    }
+    Ok(())
+}
+fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
+    let mut effects = BTreeSet::new();
+    for s in body {
+        match s {
+            S::Store(_, e) | S::Expr(e) => exception_effect_expr(p, e, &mut effects)?,
+            S::Return(Some(e)) => exception_effect_expr(p, e, &mut effects)?,
+            S::Return(None) => {}
+            S::Throw(tag, e) => {
+                exception_effect_expr(p, e, &mut effects)?;
+                require(
+                    &e.ty == error_type(p, *tag)?,
+                    "throw payload does not match nominal error tag",
+                )?;
+                effects.insert(*tag);
+            }
+            S::If(c, a, b) => {
+                exception_effect_expr(p, c, &mut effects)?;
+                effects.extend(exception_effects(p, a)?);
+                effects.extend(exception_effects(p, b)?);
+            }
+            S::While(c, b) => {
+                exception_effect_expr(p, c, &mut effects)?;
+                effects.extend(exception_effects(p, b)?);
+            }
+            S::Match(e, arms) => {
+                exception_effect_expr(p, e, &mut effects)?;
+                for arm in arms {
+                    effects.extend(exception_effects(p, &arm.body)?);
+                }
+            }
+            S::Try(body, catches, finally, _) => {
+                require(
+                    finally.is_none() && (1..=16).contains(&catches.len()),
+                    "finally or invalid catch count is unsupported",
+                )?;
+                let mut protected = exception_effects(p, body)?;
+                for catch in catches {
+                    error_type(p, catch.tag)?;
+                    require(
+                        protected.remove(&catch.tag),
+                        "duplicate or impossible catch tag",
+                    )?;
+                    // Handler errors escape to the outer context, never to
+                    // another catch in this same try.
+                    effects.extend(exception_effects(p, &catch.body)?);
+                }
+                effects.extend(protected);
+            }
+            _ => {
+                return Err(unsupported(
+                    "reference, owner or other resource cleanup in exception-enabled source",
+                ));
+            }
+        }
+    }
+    Ok(effects)
+}
+fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
+    fn walk(body: &[S], limit: usize, slots: &mut BTreeSet<usize>) -> Result<()> {
+        for stmt in body {
+            match stmt {
+                S::Try(body, catches, finally, range) => {
+                    require(
+                        finally.is_none() && range.start <= range.end && range.end <= limit,
+                        "finally or invalid protected frame range",
+                    )?;
+                    walk(body, limit, slots)?;
+                    for catch in catches {
+                        if let Some(slot) = catch.binding {
+                            require(
+                                range.contains(&slot) && slots.insert(slot),
+                                "catch binding overlaps or escapes protected frame",
+                            )?;
+                        }
+                        walk(&catch.body, limit, slots)?;
+                    }
+                }
+                S::If(_, a, b) => {
+                    walk(a, limit, slots)?;
+                    walk(b, limit, slots)?;
+                }
+                S::While(_, b) => walk(b, limit, slots)?,
+                S::Match(_, arms) => {
+                    for arm in arms {
+                        walk(&arm.body, limit, slots)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let mut slots = BTreeSet::new();
+    walk(&f.body, f.locals, &mut slots)?;
+    Ok(slots)
+}
 /// The trusted frontend establishes declaration-specific layout/type identity.
 /// This target also checks every emitted memory range, exact local/call type,
 /// tag range, nonoverlapping fields and complete struct construction, scratch
@@ -273,19 +449,37 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         p.proofs.is_empty(),
         "contracts and native proof evidence are unsupported",
     )?;
+    let exception = uses_exceptions(p);
+    valid_error_table(p)?;
     let main = p
         .functions
         .get(p.main)
         .ok_or_else(|| unsupported("invalid entry ID"))?;
     require(
-        main.args.is_empty() && main.result == Type::Unit,
+        main.args.is_empty() && main.result == Type::Unit && main.throws.is_empty(),
         "entry must take no arguments and return Unit",
     )?;
     for f in &p.functions {
         require(
-            f.throws.is_empty(),
-            "recoverable effects and handlers are unsupported",
+            f.throws.len() <= 16
+                && f.throws.iter().copied().collect::<BTreeSet<_>>().len() == f.throws.len(),
+            "invalid declared error set",
         )?;
+        for tag in &f.throws {
+            error_type(p, *tag)?;
+        }
+        if exception {
+            require(
+                f.args.iter().all(copy_value)
+                    && (f.result == Type::Unit || copy_value(&f.result))
+                    && f.arena_slots.is_empty(),
+                "exception-enabled source must be copy-only",
+            )?;
+            require(
+                f.throws.is_empty() || !f.result.aggregate(),
+                "throwing aggregate result is unsupported",
+            )?;
+        }
         require(
             f.requires.is_none(),
             "native precondition gates are unsupported",
@@ -320,14 +514,22 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         )?;
     }
     for f in &p.functions {
+        if exception {
+            let effects = exception_effects(p, &f.body)?;
+            require(
+                effects.iter().all(|tag| f.throws.contains(tag)),
+                "undeclared recoverable effects",
+            )?;
+        }
+        let catches = catch_slots(f)?;
         let mut slots = vec![None; f.locals];
         let mut next = 0;
         for ty in &f.args {
-            frame_value(f, next, ty)?;
+            frame_value(f, next, ty, &catches)?;
             set_slot(&mut slots, next, ty, true)?;
             next += ty.words();
         }
-        let terminal = validate_stmts(p, f, &mut slots, &f.body)?;
+        let terminal = validate_stmts(p, f, &mut slots, &f.body, &catches)?;
         require(
             f.result == Type::Unit || terminal,
             "missing guaranteed return",
@@ -627,6 +829,7 @@ fn validate_stmts(
     f: &ir::Function,
     slots: &mut Slots,
     body: &[ir::Stmt],
+    catch_bindings: &BTreeSet<usize>,
 ) -> Result<bool> {
     let mut terminal = false;
     for stmt in body {
@@ -638,7 +841,7 @@ fn validate_stmts(
             S::Store(slot, e) => {
                 validate_expr(p, slots, e)?;
                 require(value(&e.ty), "only by-value local storage is supported")?;
-                frame_value(f, *slot, &e.ty)?;
+                frame_value(f, *slot, &e.ty, catch_bindings)?;
                 set_slot(slots, *slot, &e.ty, false)?;
             }
             S::DropArenaSlots(drops) => {
@@ -684,13 +887,58 @@ fn validate_stmts(
                 }
                 terminal = true;
             }
+            S::Throw(tag, e) => {
+                validate_expr(p, slots, e)?;
+                require(&e.ty == error_type(p, *tag)?, "throw payload tag mismatch")?;
+                terminal = true;
+            }
+            S::Try(body, catches, finally, range) => {
+                require(
+                    finally.is_none()
+                        && (1..=16).contains(&catches.len())
+                        && range.start <= range.end
+                        && range.end <= f.locals,
+                    "unsupported try/finally shape",
+                )?;
+                let mut protected = slots.clone();
+                let body_returns = validate_stmts(p, f, &mut protected, body, catch_bindings)?;
+                let mut continuing = if body_returns { None } else { Some(protected) };
+                let mut seen = BTreeSet::new();
+                for catch in catches {
+                    require(seen.insert(catch.tag), "duplicate catch tag")?;
+                    let ty = error_type(p, catch.tag)?;
+                    // The handler sees only incoming lexical roots and its
+                    // newly initialized, immutable exact nominal payload.
+                    let mut handler = slots.clone();
+                    if let Some(slot) = catch.binding {
+                        require(
+                            range.contains(&slot) && catch_bindings.contains(&slot),
+                            "catch binding out of range",
+                        )?;
+                        set_slot(&mut handler, slot, ty, true)?;
+                    }
+                    let returns = validate_stmts(p, f, &mut handler, &catch.body, catch_bindings)?;
+                    if !returns {
+                        if let Some(join) = &mut continuing {
+                            merge_slots(join, &handler);
+                        } else {
+                            continuing = Some(handler);
+                        }
+                    }
+                }
+                if let Some(join) = continuing {
+                    retain_outer(slots, &join);
+                } else {
+                    terminal = true;
+                }
+            }
             S::If(c, yes, no) => {
                 validate_expr(p, slots, c)?;
                 require(c.ty == Type::BOOL, "non-Bool condition")?;
                 let mut a = slots.clone();
                 let mut b = slots.clone();
-                let ra = validate_stmts(p, f, &mut a, yes)?;
-                let rb = validate_stmts(p, f, &mut b, no)?;
+                let ra = validate_stmts(p, f, &mut a, yes, catch_bindings)?;
+                let rb = validate_stmts(p, f, &mut b, no, catch_bindings)?;
                 require(
                     (ra || new_arenas_cleaned(slots, &a)) && (rb || new_arenas_cleaned(slots, &b)),
                     "missing arena scope cleanup on continuing branch",
@@ -714,7 +962,7 @@ fn validate_stmts(
                     "loop condition changes affine availability",
                 )?;
                 let mut loop_slots = slots.clone();
-                let returns = validate_stmts(p, f, &mut loop_slots, block)?;
+                let returns = validate_stmts(p, f, &mut loop_slots, block, catch_bindings)?;
                 require(
                     returns
                         || (owners_preserved(&before, &loop_slots)
@@ -752,10 +1000,10 @@ fn validate_stmts(
                         for i in range {
                             payload[i] = true;
                         }
-                        frame_value(f, bind.slot, &bind.ty)?;
+                        frame_value(f, bind.slot, &bind.ty, catch_bindings)?;
                         set_slot(&mut local, bind.slot, &bind.ty, true)?;
                     }
-                    let returns = validate_stmts(p, f, &mut local, &arm.body)?;
+                    let returns = validate_stmts(p, f, &mut local, &arm.body, catch_bindings)?;
                     if !returns {
                         require(
                             new_arenas_cleaned(slots, &local),
@@ -775,11 +1023,6 @@ fn validate_stmts(
                 } else {
                     terminal = true;
                 }
-            }
-            _ => {
-                return Err(unsupported(
-                    "unsupported statement (effects, arena, heap or other unsupported forms)",
-                ));
             }
         }
     }
@@ -886,6 +1129,9 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         hidden_return: None,
         scratch_next: 0,
         scratch_end: 0,
+        throwing: p.functions.iter().map(|f| f.throws.clone()).collect(),
+        exception_target: None,
+        current_throws: false,
     };
     writeln!(g.out, "  bl .Lfn{}\n  mov x0, #0\n  b .Lexit", p.main).unwrap();
     g.out.push_str(FAILURES);
@@ -994,6 +1240,9 @@ struct Generator {
     hidden_return: Option<usize>,
     scratch_next: usize,
     scratch_end: usize,
+    throwing: Vec<Vec<usize>>,
+    exception_target: Option<String>,
+    current_throws: bool,
 }
 impl Generator {
     fn emit(&mut self, s: impl AsRef<str>) {
@@ -1069,6 +1318,15 @@ impl Generator {
     fn function(&mut self, id: usize, f: &ir::Function) {
         self.depth = 0;
         self.end = self.label();
+        self.current_throws = !f.throws.is_empty();
+        // Do not consume a label on a prior ordinary function: pure
+        // artifacts retain identical generated assembly and evidence.
+        let exception_exit = if self.current_throws {
+            Some(self.label())
+        } else {
+            None
+        };
+        self.exception_target = exception_exit.clone();
         self.mark(&format!(".Lfn{id}"));
         self.emit("stp x29, x30, [sp, #-16]!");
         self.emit("mov x29, sp");
@@ -1103,6 +1361,9 @@ impl Generator {
         self.stmts(&f.body);
         if f.result == Type::Unit {
             self.emit("mov x0, xzr");
+            if self.current_throws {
+                self.emit("mov x1, xzr");
+            }
         } else {
             // Valid typed frontend IR has a guaranteed scalar return.
             self.emit("brk #0");
@@ -1118,11 +1379,46 @@ impl Generator {
         self.emit("mov sp, x29");
         self.emit("ldp x29, x30, [sp], #16");
         self.emit("ret");
+        if let Some(label) = exception_exit {
+            self.mark(&label);
+            self.check_error_tag(&f.throws);
+            // Status and payload survive the ordinary frame teardown. No
+            // owner/borrow/heap/finalizer unwinding in this profile.
+            self.emit("mov sp, x29");
+            self.emit("ldp x29, x30, [sp], #16");
+            self.emit("ret");
+        }
         assert_eq!(self.depth, 0, "unbalanced internal expression stack");
         assert_eq!(
             self.scratch_next, self.scratch_end,
             "checked scratch plan must match lowering"
         );
+    }
+    fn check_error_tag(&mut self, tags: &[usize]) {
+        assert!(!tags.is_empty());
+        let good = self.label();
+        for tag in tags {
+            self.imm("x9", *tag as u64);
+            self.emit("cmp x1, x9");
+            self.emit(format!("b.eq {good}"));
+        }
+        self.emit("brk #0");
+        self.mark(&good);
+    }
+    fn exception_jump(&mut self) {
+        // x0 exact nominal payload, x1 nonzero tag. Each transient
+        // evaluation cell is 16 bytes, including partially evaluated call
+        // arguments and left operands. Real error path restores the
+        // pinned frame SP without changing compile-time normal-path depth.
+        if self.depth != 0 {
+            self.imm("x9", (self.depth * 16) as u64);
+            self.emit("add sp, sp, x9");
+        }
+        if let Some(target) = self.exception_target.clone() {
+            self.emit(format!("b {target}"));
+        } else {
+            self.emit("brk #0");
+        }
     }
     fn drop_arena_slot(&mut self, slot: usize) {
         let skip = self.label();
@@ -1136,6 +1432,42 @@ impl Generator {
     fn stmts(&mut self, body: &[ir::Stmt]) {
         for stmt in body {
             match stmt {
+                S::Throw(tag, value) => {
+                    // A throwing operand can propagate before this exact
+                    // nominal tag is emitted.
+                    self.expr(value);
+                    self.imm("x1", *tag as u64);
+                    self.exception_jump();
+                }
+                S::Try(body, catches, None, _) => {
+                    assert_eq!(self.depth, 0, "try starts at statement depth");
+                    let dispatch = self.label();
+                    let end = self.label();
+                    let outer = self.exception_target.replace(dispatch.clone());
+                    self.stmts(body);
+                    self.emit(format!("b {end}"));
+                    self.exception_target = outer;
+                    self.mark(&dispatch);
+                    let labels: Vec<_> = catches.iter().map(|_| self.label()).collect();
+                    for (catch, label) in catches.iter().zip(&labels) {
+                        self.imm("x9", catch.tag as u64);
+                        self.emit("cmp x1, x9");
+                        self.emit(format!("b.eq {label}"));
+                    }
+                    self.exception_jump();
+                    for (catch, label) in catches.iter().zip(&labels) {
+                        self.mark(label);
+                        if let Some(slot) = catch.binding {
+                            self.slot_address(slot);
+                            self.emit("str x0, [x9]");
+                        }
+                        // Current handler uses outer context, not its own
+                        // try's sibling handlers.
+                        self.stmts(&catch.body);
+                        self.emit(format!("b {end}"));
+                    }
+                    self.mark(&end);
+                }
                 S::Store(slot, e) => {
                     self.expr(e);
                     if e.ty.arena() {
@@ -1184,6 +1516,9 @@ impl Generator {
                         }
                     } else {
                         self.emit("mov x0, xzr");
+                    }
+                    if self.current_throws {
+                        self.emit("mov x1, xzr");
                     }
                     self.emit(format!("b {}", self.end));
                 }
@@ -1426,6 +1761,16 @@ impl Generator {
                     self.frame_address("x8", slot, e.ty.words(), 0);
                 }
                 self.emit(format!("bl .Lfn{id}"));
+                let tags = self.throwing[*id].clone();
+                if !tags.is_empty() {
+                    let success = self.label();
+                    self.emit(format!("cbz x1, {success}"));
+                    // An unexpected returned status may not bind another
+                    // nominal error in a surrounding handler.
+                    self.check_error_tag(&tags);
+                    self.exception_jump();
+                    self.mark(&success);
+                }
                 if let Some(slot) = result {
                     self.frame_address("x0", slot, e.ty.words(), 0);
                 }
@@ -1730,6 +2075,97 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exception_target_rejects_invalid_nominal_effects_and_binding_ir() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original=crate::check("type A=distinct Int type B=distinct Int fn fail() throws A{throw A(1)} fn main(){let outer=0 try{fail()}catch A as e{let n=unwrap(e)}}").unwrap();
+        assert!(uses_exceptions(&original));
+        assert!(generate(&original).is_ok());
+        assert_eq!(original.error_types.len(), 2);
+        let main = original.main;
+        let fail = original
+            .functions
+            .iter()
+            .position(|f| f.name == "fail")
+            .unwrap();
+        for mutation in 0..10 {
+            let mut p = original.clone();
+            match mutation {
+                0 => p.error_types.swap(0, 1),
+                1 => p.error_types[0] = Type::INT,
+                2 => p.functions[fail].throws.clear(), // undeclared actual effect
+                3 => p.functions[fail].throws.push(1), // duplicate
+                4 => p.functions[fail].throws[0] = 0,
+                5 => {
+                    let S::Throw(tag, _) = &mut p.functions[fail].body[0] else {
+                        panic!()
+                    };
+                    *tag = 2;
+                }
+                6..=9 => {
+                    let S::Try(_, catches, _, range) = &mut p.functions[main].body[1] else {
+                        panic!()
+                    };
+                    match mutation {
+                        6 => catches[0].tag = 2, // impossible catch
+                        7 => catches.push(catches[0].clone()),
+                        8 => range.end = usize::MAX,
+                        9 => catches[0].binding = Some(0), // out-of-range outer slot
+                        _ => unreachable!(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        // A nominal catch binding is exact one-word immutable storage.
+        let mut p = original.clone();
+        let S::Try(_, catches, _, _) = &mut p.functions[main].body[1] else {
+            panic!()
+        };
+        let slot = catches[0].binding.unwrap();
+        let S::Store(dst, _) = &mut catches[0].body[0] else {
+            panic!()
+        };
+        *dst = slot;
+        rejected(&p);
+
+        // Declared-but-unraised error remains an exact valid catch Type.
+        let p=crate::check("type A=distinct UInt64 fn ok()->Int throws A{return 1} fn main(){try{let n=ok()}catch A as e{let v=unwrap(e)}}").unwrap();
+        assert!(generate(&p).is_ok());
+        let mut p = original.clone();
+        let S::Try(_, catches, _, _) = &p.functions[main].body[1] else {
+            panic!()
+        };
+        let slot = catches[0].binding.unwrap();
+        p.functions[main].body.push(S::Expr(Expr {
+            ty: p.error_types[0].clone(),
+            kind: E::Local(slot),
+        }));
+        rejected(&p); // catch-local root cannot escape lexical handler.
+
+        let p = crate::check(
+            "type A=distinct Int fn main(){let a=take(own(1)) try{throw A(1)}catch A{}}",
+        )
+        .unwrap();
+        rejected(&p);
+        let p = crate::check(
+            "type A=distinct Int fn main(){let a=extract(allocate(1)) try{throw A(1)}catch A{}}",
+        )
+        .unwrap();
+        rejected(&p);
+        let p = crate::check("type A=distinct Int fn main(){try{throw A(1)}catch A{} finally{}}")
+            .unwrap();
+        rejected(&p);
+
+        let pure = crate::check("type A=distinct Int fn main(){let a=A(7)}").unwrap();
+        assert!(!uses_exceptions(&pure));
+        assert!(generate(&pure).is_ok());
+    }
 
     #[test]
     fn arena_target_rejects_bad_owner_metadata_and_scope_cleanup() {

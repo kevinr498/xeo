@@ -152,6 +152,7 @@ pub fn check(
         }
     };
     Ok(ir::Program {
+        error_types: vec![],
         stdout: false,
         heap_pages: None,
         listener: Some(ir::Listener {

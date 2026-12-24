@@ -23,7 +23,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -41,7 +41,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -102,7 +102,17 @@ def inspect(exe, source, stdout, manifest=None, arena=False):
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-arena-v1" if arena else "console-bootstrap")
+    assert not (arena and exceptions)
+    assert r["profile"]==("console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    if exceptions:
+        assert r["recoverable_exceptions"] is True
+        assert r["typed_error_abi"]=="x0 payload and x1 exact nominal tag"
+        assert r["exception_resource_unwinding"] is False
+        assert "exact declared nominal error tag checks" in reports["verification"]["runtime_checks"]
+        assert "typed exception" in reports["sbom"]["components"][0]["name"]
+    else:
+        assert "recoverable_exceptions" not in r and "typed_error_abi" not in r
+
     if arena:
         assert r["arena_cells"]==128 and r["arena_bss_bytes"]==1152
         assert r["arena_bss_zero_initialized"] is True and r["arena_bss_executable"] is False
@@ -138,7 +148,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -147,7 +157,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -533,7 +543,6 @@ def array_corpus(f):
     case("base-before-index-one-evaluation","io.println(make()[index()])",defs='fn make()->[UInt8;3]{io.println("base") return [5,6,7]}\nfn index()->UInt64{io.println("index") return 1}',want="base\nindex\n6\n")
     case("length-evaluates-base-once","io.println(make().len)",defs='fn make()->[UInt8;2]{io.println("once") return [5,6]}',want="once\n2\n")
     case("throwing-array-return-currently-unsupported", 'try {io.println(make().len)} catch Failure as e {io.println(unwrap(e))}',defs='type Failure=distinct UInt64\nfn make()->[UInt8;2] throws Failure {throw Failure(77)}')
-    case("length-throwing-scalar-in-base-propagates", 'try {io.println(echo([fail(),2]).len)} catch Failure as e {io.println(unwrap(e))}\nio.println("done")',defs='type Failure=distinct UInt64\nfn fail()->UInt8 throws Failure {throw Failure(77)}\nfn echo(a:[UInt8;2])->[UInt8;2]{return a}',diag="TARGET-002")
     case("max-array-arg-and-return-copy","let a=make()\nlet b=echo(a)\nlet p=b[15]\nio.println(p.a)\nio.println(p.d)",defs="struct Quad{a:UInt64 b:UInt64 c:UInt64 d:UInt64}\nfn make()->[Quad;16]{return ["+",".join(f"Quad(a:{i},b:{i+1},c:{i+2},d:{i+3})" for i in range(16))+"]}\nfn echo(v:[Quad;16])->[Quad;16]{return v}",want="15\n18\n")
     case("mixed-affine-throw-array-literal-denied","let work=allocate(1)\ntry {let a:[Int;2]=[extract(work),fail()]} catch Failure as e {io.println(unwrap(e))}",defs="type Failure=distinct Int\nfn fail()->Int throws Failure {throw Failure(7)}")
     case("left-to-right-literal-initialization","let a:[UInt64;3]=[step(1),step(2),step(3)]\nio.println(a[2])",defs="fn step(x:UInt64)->UInt64{io.println(x) return x}",want="1\n2\n3\n3\n")
@@ -1056,6 +1065,168 @@ def arena_map_probe(f):
             child.kill()
             child.communicate()
 
+def exception_corpus(f):
+    # Historical 0.11 independent value/effect tests, actual ARM targets.
+    E='type Failure=distinct Int'
+    F=E+'\nfn fail(n:Int)->Int throws Failure{throw Failure(n)}'
+    def case(label,body,defs="",want=None,status=None,repro=False,diag=None):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None and status is None:
+            f.reject(source,reason=diag)
+            STATS["exception_rejections"]+=1
+        else:
+            f.program(source,(want or "").encode(),status or 0,repeat=repro,exceptions=True)
+            STATS["exception_trap_programs" if status else "exception_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/exceptions.xeo").read_text(),b"Ada\n99\nFinished\n",repeat=True,exceptions=True)
+    STATS["exception_value_programs"]+=1
+    case('direct-throw','try{throw Failure(42)}catch Failure as e{io.println(unwrap(e))}',E,'42\n',repro=True)
+    case('typed-call','try{io.println(fail(17))}catch Failure as e{io.println(unwrap(e))}',F,'17\n')
+    case('success-skips-catch','try{io.println(ok())}catch Failure {io.println("bad")}',E+' fn ok()->Int throws Failure{return 42}','42\n')
+    case('unit-success','try{ok() io.println("ok")}catch Failure{io.println("bad")}',E+' fn ok() throws Failure{}','ok\n')
+    case('propagation','try{io.println(outer(5))}catch Failure as e{io.println(unwrap(e))}',F+' fn outer(x:Int)->Int throws Failure{return fail(x)}','5\n')
+    case('multi-types','try{f(false)}catch A as e{io.println(unwrap(e))}catch B as e{io.println(unwrap(e))}','type A=distinct Int type B=distinct Int fn f(flag:Bool) throws A,B{if flag{throw A(1)}else{throw B(2)}}','2\n')
+    case('string-error','try{f()}catch Bad as e{io.println(unwrap(e))}','type Bad=distinct String fn f() throws Bad{throw Bad("bad-input")}','bad-input\n')
+    case('boolean-error','try{throw Invalid(true)}catch Invalid as e{if unwrap(e){io.println("yes")}}','type Invalid=distinct Bool','yes\n')
+    case('nested-rethrow','try{try{throw Failure(2)}catch Failure as e{throw e}}catch Failure as e{io.println(unwrap(e))}',E,'2\n')
+    case('catch-other-outer','try{try{throw A(1)}catch A{throw B(9)}}catch B as e{io.println(unwrap(e))}','type A=distinct Int type B=distinct Int','9\n')
+    case('catch-return','io.println(f())',F+' fn f()->Int{try{return fail(7)}catch Failure as e{return unwrap(e)}}','7\n')
+    case('recursive-propagation','try{io.println(f(10))}catch Failure as e{io.println(unwrap(e))}',E+' fn f(n:Int)->Int throws Failure{if n==0{throw Failure(12)} return n+f(n-1)}','12\n')
+    case('partial-args','try{sink(mark(1),10+fail(2),mark(3))}catch Failure as e{io.println(unwrap(e))}\nio.println(mark(4))',F+' fn mark(n:Int)->Int{io.println(n) return n} fn sink(a:Int,b:Int,c:Int){}','1\n2\n4\n4\n')
+    case('short-circuit','try{if false && check(){io.println("bad")}else{io.println("ok")}}catch Failure{io.println("bad")}',E+' fn check()->Bool throws Failure{throw Failure(1)}','ok\n')
+    case('generic-error','try{thrower::<Failure>(Failure(6))}catch Failure as e{io.println(unwrap(e))}',E+' fn thrower<T>(value:T) throws T{throw value}','6\n')
+    case('aggregate-return-handled','let p=f()\nio.println(p.x)',F+' struct P{x:Int} fn f()->P{try{return P(x:fail(9))}catch Failure as e{return P(x:unwrap(e))}}','9\n')
+    case('payload-eval-throws','try{throw A(boom())}catch A{io.println("wrong")}catch B as e{io.println(unwrap(e))}','type A=distinct Int type B=distinct Int fn boom()->Int throws B{throw B(5)}','5\n')
+    case('fatal-not-caught','try{let z=0\nio.println(1/z)\nthrow Failure(1)}catch Failure{io.println("incorrect")}',E,status=70)
+    for name,body,defs in [
+        ('undeclared-throw','f()',E+' fn f(){throw Failure(1)}'),
+        ('unhandled-main','fail(5)',F),
+        ('undeclared-propagation','try{f()}catch Failure{}',F+' fn f(){let x=fail(1)}'),
+        ('main-throws','',E+' fn f() throws Int{}'),
+        ('primitive-error','try{throw 1}catch Failure{}',E),
+        ('primitive-declaration','', 'fn f() throws Int{}'),
+        ('unknown-error','', 'fn f() throws Missing{}'),
+        ('duplicate-decl','',E+' fn f() throws Failure,Failure{}'),
+        ('duplicate-catch','try{throw Failure(1)}catch Failure{}catch Failure{}',E),
+        ('impossible-catch','try{io.println(1)}catch Failure{}',E),
+        ('different-nominal','try{throw A(1)}catch B{}','type A=distinct Int type B=distinct Int'),
+        ('catch-body-escapes','try{throw A(1)}catch A{throw B(1)}','type A=distinct Int type B=distinct Int'),
+        ('same-try-sibling-rethrow','try{if false{throw B(1)} throw A(1)}catch A{throw B(2)}catch B{}','type A=distinct Int type B=distinct Int'),
+        ('catch-binding-scope','try{throw Failure(1)}catch Failure as e{}\nio.println(unwrap(e))',E),
+        ('bare-rethrow','try{throw Failure(1)}catch Failure{throw}',E),
+        ('finally-escaping-error','try{throw Failure(1)}catch Failure{}finally{throw Failure(2)}',E),
+        ('no-typed-catch','try{throw Failure(1)}catch {}',E),
+        ('incomplete-return','try{io.println(f())}catch Failure{}',E+' fn f()->Int throws Failure{if true{throw Failure(1)}}'),
+        ('generic-primitive-error','try{f::<Int>(1)}catch Failure{}',E+' fn f<T>(x:T) throws T{throw x}'),
+        ('throwing-aggregate-return','',E+' struct P{x:Int} fn f()->P throws Failure{return P(x:1)}'),
+        ('exception-outer-affine-move','let a=own(1)\ntry{let b=take(a) throw Failure(1)}catch Failure{}',E),
+        ('exception-outer-arena-move','let a=allocate(1)\ntry{drop(a) throw Failure(1)}catch Failure{}',E),
+        ('exception-ref-unused','try{throw Failure(1)}catch Failure{}',E+' fn read(n:&Int)->Int{return *n}'),
+        ('exception-affine-signature','try{throw Failure(1)}catch Failure{}',E+' fn f(n:Owned<Int>){}'),
+        ('partial-arena-arg','try{sink(allocate(1),fail(2))}catch Failure{}',F+' fn sink(n:ArenaBox<Int>,x:Int){}'),
+    ]:case(name,body,defs)
+    # native_typed_exceptions_propagate_and_restore_partial_expression_stack
+    f.program(r'''import std.io
+        type First=distinct Int
+        type Second=distinct String
+        type Flag=distinct Bool
+        struct P{x:Int}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn fail(n:Int)->Int throws First{io.println(n) throw First(n+10)}
+        fn sink(a:Int,b:Int,c:Int)->Int{io.println("sink") return a+b+c}
+        fn cascade(n:Int)->Int throws First{
+            if n==0{return fail(5)}
+            return 100 + cascade(n-1)
+        }
+        fn choose(flag:Bool)->Int throws First,Second{
+            if flag{throw Second("second")}
+            return 42
+        }
+        fn unit(flag:Bool) throws Flag{if flag{throw Flag(true)}}
+        fn generic<T>(e:T) throws T{throw e}
+        fn nested()->First throws Second{throw Second("payload")}
+        fn wrap() throws First,Second{throw nested()}
+        fn aggregate()->P{try{return P(x:fail(7))}catch First as e{return P(x:unwrap(e))}}
+        fn main(){
+            try{let x=sink(mark(1),10+fail(2),mark(3)) io.println(x)}
+            catch First as e{io.println(unwrap(e))}
+            io.println(sink(1,2,3))
+            try{let x=cascade(4)}catch First as e{io.println(unwrap(e))}
+            try{let x=choose(false) io.println(x)}catch First{}catch Second{}
+            try{try{let x=choose(true)}catch Second as e{io.println(unwrap(e)) throw e}}catch First{}catch Second as e{io.println(unwrap(e))}
+            try{unit(false) io.println("unit ok") unit(true)}catch Flag as e{io.println(unwrap(e))}
+            try{generic::<First>(First(99))}catch First as e{io.println(unwrap(e))}
+            try{wrap()}catch First{io.println("wrong")}catch Second as e{io.println(unwrap(e))}
+            let p=aggregate()
+            io.println(p.x)
+            try{let x=false && fail(99)>0 io.println(x)}catch First{io.println("wrong")}
+            io.println("done")
+        }''', b'1\n2\n12\nsink\n6\n5\n15\n42\nsecond\nsecond\nunit ok\ntrue\n99\npayload\n7\n17\nfalse\ndone\n',exceptions=True)
+    STATS["exception_value_programs"]+=1
+
+    case("length-throwing-scalar-in-base-propagates", 'try {io.println(echo([fail(),2]).len)} catch Failure as e {io.println(unwrap(e))}\nio.println("done")',defs='type Failure=distinct UInt64\nfn fail()->UInt8 throws Failure {throw Failure(77)}\nfn echo(a:[UInt8;2])->[UInt8;2]{return a}',want="77\ndone\n")
+    # All exact nominal tags, including declared but never thrown catch.
+    types=" ".join(f"type E{i}=distinct UInt64" for i in range(16))
+    declared=",".join(f"E{i}" for i in range(16))
+    catches=" ".join(f"catch E{i} as e{{io.println(unwrap(e))}}" for i in range(16))
+    case("sixteen-error-types","try{fail()} "+catches,
+         types+" fn fail() throws "+declared+"{throw E15(18446744073709551615)}",want="18446744073709551615\n")
+    case("unused-declared-error-binding","try{io.println(ok())}catch E as e{io.println(unwrap(e))}",
+         "type E=distinct UInt64 fn ok()->Int throws E{return 1+2}",want="3\n")
+    case("unit-success-status-cleared","try{ok() io.println(7)}catch E{io.println(99)}",
+         "type E=distinct Int fn ok() throws E{let n=1+2}",want="7\n")
+    case("unit-explicit-return-status-cleared","try{ok() io.println(7)}catch E{io.println(99)}",
+         "type E=distinct Int fn ok() throws E{let n=1+2 return}",want="7\n")
+    case("partial-constructor-no-replay",
+         'try{let p=P(a:mark(1),b:fail(2),c:mark(3))}catch Failure as e{io.println(unwrap(e))} io.println(99)',
+         F+" struct P{a:Int b:Int c:Int} fn mark(n:Int)->Int{io.println(n) return n}",want="1\n2\n99\n")
+    case("partial-array-no-replay",
+         "try{let a:[Int;3]=[mark(1),fail(2),mark(3)]}catch Failure as e{io.println(unwrap(e))} io.println(99)",
+         F+" fn mark(n:Int)->Int{io.println(n) return n}",want="1\n2\n99\n")
+    case("index-failed-after-base",
+         "try{io.println(make()[idx()])}catch Failure as e{io.println(unwrap(e))} io.println(99)",
+         E+' fn make()->[Int;2]{io.println("base") return [1,2]} fn idx()->UInt64 throws Failure{throw Failure(7)}',
+         want="base\n7\n99\n")
+    case("length-base-failure",
+         "try{io.println(echo([fail(5),2]).len)}catch Failure as e{io.println(unwrap(e))} io.println(99)",
+         F+" fn echo(a:[Int;2])->[Int;2]{return a}",want="5\n99\n")
+    case("handled-array-return",
+         "let a=make() io.println(a[1])",
+         F+" fn make()->[Int;2]{try{return [1,fail(8)]}catch Failure as e{return [2,unwrap(e)]}}",want="8\n")
+    case("handled-aggregate-return-five-args",
+         "let p=f(1,2,3,4,5) io.println(p.x)",
+         F+" struct P{x:Int} fn f(a:Int,b:Int,c:Int,d:Int,e:Int)->P{try{return P(x:fail(a+b+c+d+e))}catch Failure as err{return P(x:unwrap(err))}}",want="15\n")
+    case("repeated-partial-argument-failure",
+         "var i=0 while i<4000{try{sink(1,2,3,4,5,10+fail(i))}catch Failure{} i+=1} io.println(i)",
+         F+" fn sink(a:Int,b:Int,c:Int,d:Int,e:Int,f:Int){}",want="4000\n")
+    case("outer-copy-state-kept-on-error",
+         "var i=0 try{i=7 throw Failure(1)}catch Failure{} io.println(i)",E,want="7\n")
+    case("same-type-tag-lexical-catch",
+         "try{try{throw A(1)}catch A as e{throw B(unwrap(e)+1)}}catch B as e{io.println(unwrap(e))}",
+         "type A=distinct UInt64 type B=distinct UInt64",want="2\n")
+    case("fatal-array-bounds-not-caught",
+         'let a:[UInt64;2]=[1,2] try{io.println("before") io.println(a[idx()]) throw Failure(1)}catch Failure{io.println("wrong")}',
+         E+" fn idx()->UInt64{return 18446744073709551615}",want="before\n",status=70)
+    case("finally-even-empty-rejected",
+         "try{throw Failure(1)}catch Failure{}finally{}",E,diag="TARGET-002")
+    case("owned-temp-outside-protected-rejected",
+         "let a=take(own(1)) try{throw Failure(1)}catch Failure{}",E,diag="TARGET-002")
+    case("arena-temp-outside-protected-rejected",
+         "let a=extract(allocate(1)) try{throw Failure(1)}catch Failure{}",E,diag="TARGET-002")
+    case("owner-unused-function-rejected",
+         "try{throw Failure(1)}catch Failure{}",E+" fn other(){let a=own(1)}",diag="TARGET-002")
+    case("arena-unused-function-rejected",
+         "try{throw Failure(1)}catch Failure{}",E+" fn other(){let a=allocate(1)}",diag="TARGET-002")
+    case("catch-binding-immutable",
+         "try{throw Failure(1)}catch Failure as e{e=Failure(2)}",E)
+    case("throwing-result-array-rejected","",E+" fn f()->[Int;2] throws Failure{return [1,2]}")
+    f.program("type E=distinct Int fn main(){try{throw E(7)}catch E{}}",
+        stdout=False,exceptions=True,repeat=True)
+    STATS["exception_value_programs"]+=1
+    f.program('import std.io type E=distinct Int fn main(){try{throw E(7)}catch E as e{io.println(unwrap(e))}}',b"7\n",
+        manifest='[security]\ndefault="deny"\n[console]\nstdout=true\n',compiler=True,exceptions=True,repeat=True)
+    STATS["exception_value_programs"]+=1
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -1098,7 +1269,8 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     owned_corpus(f)
     arena_corpus(f)
     arena_map_probe(f)
-    for name in ("exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    exception_corpus(f)
+    for name in ("finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -1163,7 +1335,7 @@ def x86_compare(f,baseline):
         STATS["x86_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","manifest_console/hello.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","manifest_console/hello.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1174,7 +1346,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

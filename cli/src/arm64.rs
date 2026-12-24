@@ -279,8 +279,11 @@ pub(crate) fn security_report(
     embedded: bool,
     stdout: bool,
     arena: bool,
+    exceptions: bool,
 ) -> String {
-    let profile = if arena {
+    let profile = if exceptions {
+        "console-exceptions-v1"
+    } else if arena {
         "console-arena-v1"
     } else {
         "console-bootstrap"
@@ -294,7 +297,14 @@ pub(crate) fn security_report(
     } else {
         String::new()
     };
-    let limitations = if arena {
+    let exception_fields = if exceptions {
+        "  \"recoverable_exceptions\": true,\n  \"typed_error_abi\": \"x0 payload and x1 exact nominal tag\",\n  \"exception_resource_unwinding\": false,\n".to_owned()
+    } else {
+        String::new()
+    };
+    let limitations = if exceptions {
+        "Experimental copy-only typed exceptions console subset; no finally, ownership, reference, arena, heap or resource unwinding; no network, database or contract backend"
+    } else if arena {
         "Experimental bounded 128-cell scalar arena console subset only; no listener, database, escaping or local references, heap, exception or contract backend"
     } else {
         "Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend"
@@ -319,7 +329,7 @@ pub(crate) fn security_report(
   "manifest_inbound_tcp_approved": null,
   "inbound_tcp_ports": [],
   "inbound_bind_address": null,
-{arena_fields}  "outbound": [],
+{arena_fields}{exception_fields}  "outbound": [],
   "filesystem_read": [],
   "filesystem_write": [],
   "environment_access": [],
@@ -335,16 +345,25 @@ pub(crate) fn security_report(
     )
 }
 
-pub(crate) fn verification_report(sha: &str, arena: bool) -> String {
-    let checks = if arena {
+pub(crate) fn verification_report(sha: &str, arena: bool, exceptions: bool) -> String {
+    let checks = if exceptions {
+        r#", "exact declared nominal error tag checks", "restoration of transient expression stack on recoverable transfer""#
+    } else if arena {
         r#", "unsigned arena handle range and occupancy", "arena capacity and deterministic normal cleanup", "bounded page-separated zero-file-byte non-executable arena BSS", "startup personality query rejects READ_IMPLIES_EXEC and failure""#
     } else {
         ""
     };
-    let unsupported = if arena {
+    let unsupported = if exceptions {
+        "owner, arena, heap and reference interaction"
+    } else if arena {
         "heap owners"
     } else {
         "arena and heap owners"
+    };
+    let exception_limit = if exceptions {
+        "finally and resource unwinding"
+    } else {
+        "recoverable exceptions"
     };
     format!(
         r#"{{
@@ -354,14 +373,16 @@ pub(crate) fn verification_report(sha: &str, arena: bool) -> String {
   "runtime_checks": ["fixed-width signed and unsigned checked arithmetic", "division by zero", "checked numeric conversions", "seccomp startup success"{checks}],
   "formal_verification": "unsupported in AArch64 subset",
   "proven_properties": [],
-  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "unsupported array forms and local/escaping references", "{unsupported}", "recoverable exceptions", "network and database profiles"],
+  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "unsupported array forms and local/escaping references", "{unsupported}", "{exception_limit}", "network and database profiles"],
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
 }}
 "#
     )
 }
-pub(crate) fn sbom(sha: &str, arena: bool) -> String {
-    let runtime = if arena {
+pub(crate) fn sbom(sha: &str, arena: bool, exceptions: bool) -> String {
+    let runtime = if exceptions {
+        "Xeo generated AArch64 machine code, console and typed exception runtime"
+    } else if arena {
         "Xeo generated AArch64 machine code, console and fixed scalar arena runtime"
     } else {
         "Xeo generated AArch64 machine code and console runtime"

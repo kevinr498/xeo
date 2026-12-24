@@ -856,6 +856,9 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         functions,
         main,
         proofs,
+        error_types: nominals.iter().map(|(name, repr)| Type::Nominal {
+            name: name.clone(), repr: *repr
+        }).collect(),
     })
 }
 struct Checker<'a> {

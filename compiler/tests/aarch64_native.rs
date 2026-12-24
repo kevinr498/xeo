@@ -274,3 +274,50 @@ fn real_kernel_arena_integrity_release_and_startup_guard() {
     assert_eq!(r.status.signal(), Some(31));
     assert!(r.stdout.is_empty());
 }
+
+// Test-only status corruption and exact SP restoration on real ARM.
+// User source cannot inspect status registers or mutate native instructions.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_typed_exception_status_and_partial_stack_guard() {
+    let asm = generate(
+        "import std.io type E=distinct Int fn fail() throws E{throw E(42)} fn main(){try{fail()}catch E as e{io.println(unwrap(e))}}",
+    );
+    let tag = "  movz x1, #1";
+    assert_eq!(asm.matches(tag).count(), 1);
+    let invalid = run_asm(&asm.replace(tag, "  movz x1, #99"));
+    assert_eq!(invalid.status.signal(), Some(5));
+    assert!(invalid.stdout.is_empty());
+    let call = "  bl .Lfn0";
+    assert_eq!(asm.matches(call).count(), 1);
+    for corrupt in ["movz x1, #99", "movn x1, #0"] {
+        let r = run_asm(&asm.replace(call, &format!("{call}\n  {corrupt}")));
+        assert_eq!(r.status.signal(), Some(5));
+        assert!(r.stdout.is_empty());
+    }
+    let valid = run_asm(&asm);
+    assert!(valid.status.success());
+    assert_eq!(valid.stdout, b"42\n");
+
+    let partial = generate(
+        "import std.io type E=distinct Int fn fail()->Int throws E{throw E(1)} fn sink(a:Int,b:Int,c:Int){} fn main(){try{sink(1,10+fail(),3)}catch E{} io.println(99)}",
+    );
+    // First push is in main's argument evaluation; no earlier routine
+    // pushes or x19 use. The source body can never read x19.
+    assert!(!partial.contains("x19"));
+    let push = "  str x0, [sp, #-16]!";
+    let check = "  movz x0, #99";
+    assert_eq!(partial.matches(check).count(), 1);
+    let checked = partial
+        .replacen(push, &format!("  mov x19, sp\n{push}"), 1)
+        .replace(
+            check,
+            &format!("  mov x10, sp\n  cmp x10, x19\n  b.ne .Larithmetic_fail\n{check}"),
+        );
+    let r = run_asm(&checked);
+    assert!(r.status.success(), "{:?}", r.status);
+    assert_eq!(r.stdout, b"99\n");
+}
