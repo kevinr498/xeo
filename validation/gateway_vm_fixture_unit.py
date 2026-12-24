@@ -19,7 +19,8 @@ def fake_serial(actual=None):
     if actual is None:actual=json.loads(f.REFERENCE.read_bytes())
     before={"nftables":[actual["nftables"][0]]}
     rows=[f"XEO_VM_BOOT {GUEST_BOOT} {KREL} 1 lo marker-verified",
-          "XEO_VM_NETNS net:[41] net:[42]"]
+          "XEO_VM_NETNS net:[41] net:[42]",
+          "XEO_VM_STDIN proc-self-fd-0 pipe-read-verified"]
     for tag,nft in (("before",before),("installed",actual),("duplicate",actual)):
         for key in ("links","addr4","addr6","route4","route6","rule4","rule6","nft"):
             value=nft if key=="nft" else []
@@ -50,6 +51,8 @@ def main():
         ("1 lo marker-verified","2 lo marker-verified"),
         (KREL,"different-kernel"),
         ("net:[41] net:[42]","net:[41] net:[41]"),
+        ("XEO_VM_STDIN proc-self-fd-0 pipe-read-verified","XEO_VM_STDIN wrong-fd pipe-read-verified"),
+        ("XEO_VM_STDIN proc-self-fd-0 pipe-read-verified","missing stdin marker"),
         ('"status": "installed-inactive"','"status": "refused-global-ceiling"'),
         ('"kernel_applied": true','"kernel_applied": false'),
         ('"forwarding_enabled": false','"forwarding_enabled": true'),

@@ -512,7 +512,11 @@ extracted tools, are copied as bytes into the guest and individually
 hashed. Direct Linux boot is not a Secure Boot chain attestation.
 
 The guest initramfs is assembled without host mknod: its console/null device
-entries exist only in the deterministic archive. The guest init requires
+entries exist only in the deterministic archive. The independently booted guest
+creates the standard /dev/stdin symlink to /proc/self/fd/0 in its own
+devtmpfs (never overwrites a path), and tests an actual pipe read through
+that alias inside its pinned gateway namespace before the fixed nft -f -
+invocation. A missing alias previously failed syntax check without application. The guest init requires
 actual PID1, the exact disposable boot marker, the expected kernel release,
 a boot ID different from the runner's, and a loopback-only initial NIC
 inventory before the synthetic guest-only global conntrack configuration.

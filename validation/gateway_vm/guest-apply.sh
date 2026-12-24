@@ -7,6 +7,12 @@ grep -qw 'xeo_gateway_disposable=1' /proc/cmdline
 [ "$(cat /proc/sys/kernel/random/boot_id)" != "$(cat /xeo-runner-boot-id)" ]
 exec 7</proc/self/ns/net
 [ "$(readlink /proc/self/fd/7)" != "$(readlink /proc/self/fd/8)" ]
+# Test the actual /dev/stdin alias from inside the exact isolated gateway
+# netns, with a real pipe as stdin, before invoking the administrator tool.
+[ -L /proc/self/fd/0 ] && [ -L /dev/stdin ]
+[ "$(readlink /dev/stdin)" = /proc/self/fd/0 ]
+[ "$(printf 'xeo-gateway-stdin-v1\n' | /bin/busybox cat /dev/stdin)" = xeo-gateway-stdin-v1 ]
+echo "XEO_VM_STDIN proc-self-fd-0 pipe-read-verified"
 umask 077
 # Namespace-bound exclusive lease marker, guest-private filesystem.
 printf 'xeo-gateway-lease-v1\nnamespace %s\n' "$(stat -Lc '%d:%i' /proc/self/ns/net)" > /run/xeo-gateway-lease

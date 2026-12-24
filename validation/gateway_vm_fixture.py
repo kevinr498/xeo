@@ -453,7 +453,7 @@ def parse_serial(text):
     # Terminal CRLF is transport only; parse exact explicitly delimited
     # synthetic guest receipts. Reject duplicate/missing blocks.
     lines=text.replace("\r","").splitlines()
-    blocks={};settings={};globals_={};exits=[];boots=[];namespaces=[]
+    blocks={};settings={};globals_={};exits=[];boots=[];namespaces=[];stdin_checks=[]
     current=None;data=[]
     for line in lines:
         if line.startswith("XEO_VM_BEGIN "):
@@ -476,11 +476,14 @@ def parse_serial(text):
         elif line.startswith("XEO_VM_DUPLICATE_EXIT "):exits.append(line.split()[-1])
         elif line.startswith("XEO_VM_BOOT "):boots.append(line.split()[1:])
         elif line.startswith("XEO_VM_NETNS "):namespaces.append(line.split()[1:])
+        elif line.startswith("XEO_VM_STDIN "):stdin_checks.append(line.split()[1:])
     require(current is None and lines.count("XEO_VM_DONE")==1
             and not any(x.startswith("XEO_VM_FAILURE") or x=="XEO_VM_DUPLICATE_UNEXPECTED_SUCCESS" for x in lines),
             "guest did not finish all actual checks")
     require(len(boots)==1 and len(boots[0])==5 and len(namespaces)==1 and len(namespaces[0])==2,
             "missing exact guest boot/namespace evidence")
+    require(stdin_checks==[["proc-self-fd-0","pipe-read-verified"]],
+            "exact isolated guest standard input alias receipt missing")
     return blocks,settings,globals_,exits,boots[0],namespaces[0]
 def strict_json(raw):
     def object_pairs(pairs):
@@ -579,7 +582,7 @@ def validate_guest(text,runner_boot_id,kernel_release):
     require(set(settings)=={"before","installed","duplicate"} and
             all(s==(0,0,0,0,*configured) for s in settings.values()),"guest forwarding/conntrack state changed")
     return {"status":"passed","guest_boot_id":guest_boot_id,"guest_kernel_release":kernel,
-            "guest_initial_loopback_only":True,"guest_pid1_verified":True,"guest_outer_netns":ns[0],
+            "guest_initial_loopback_only":True,"guest_pid1_verified":True,"guest_stdin_verified":True,"guest_outer_netns":ns[0],
             "guest_gateway_netns":ns[1],"actual_inactive_apply":a,"actual_readback":v,
             "guest_globals_before":prior,"guest_globals_configured":configured,"guest_globals_after":after,
             "exact_actual_rule_count":len(installed["nft"]["nftables"])-5,
@@ -727,7 +730,7 @@ def main():
         (evidence/"gateway-vm-acceptance.json").write_text(json.dumps(receipt,sort_keys=True,indent=2)+"\n")
         print(json.dumps({k:receipt.get(k) for k in (
             "status","phase","error","qemu_exit","runner_host_unchanged","actual_inactive_apply",
-            "actual_readback","guest_boot_id","guest_kernel_release","guest_initial_loopback_only","guest_pid1_verified",
+            "actual_readback","guest_boot_id","guest_kernel_release","guest_initial_loopback_only","guest_pid1_verified","guest_stdin_verified",
             "guest_outer_netns","guest_gateway_netns","duplicate_refused","guest_forwarding_remained_disabled",
             "deployment_ready","conntrack_limit_enforced")},sort_keys=True))
         if receipt["status"]!="passed" and apt is not None:

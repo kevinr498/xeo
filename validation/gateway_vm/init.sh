@@ -23,6 +23,19 @@ fail() {
     exit "$status"
 }
 trap fail EXIT
+stage=guest-standard-input
+# A minimal devtmpfs does not create the user-space /dev/stdin alias
+# libnftables uses for -f -. Only the already independently booted guest
+# is permitted to create this standard non-device symlink. Never overwrite.
+[ -L /proc/self/fd/0 ]
+if [ -e /dev/stdin ] || [ -L /dev/stdin ]; then
+    [ -L /dev/stdin ]
+    [ "$(readlink /dev/stdin)" = /proc/self/fd/0 ]
+else
+    /bin/busybox ln -s /proc/self/fd/0 /dev/stdin
+fi
+[ "$(readlink /dev/stdin)" = /proc/self/fd/0 ]
+[ "$(printf 'xeo-guest-stdin-v1\n' | /bin/busybox cat /dev/stdin)" = xeo-guest-stdin-v1 ]
 stage=guest-modules
 # These are guest modules from the same verified official kernel package.
 for mod in veth nf_tables nf_conntrack nf_nat nft_ct nft_masq nft_chain_nat; do
