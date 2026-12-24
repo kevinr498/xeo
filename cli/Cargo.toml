@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [features]
 default = []
+gateway-preflight = []
 libpq = ["dep:xeo-postgres", "xeo-postgres/libpq"]
 
 [dependencies]
@@ -20,3 +21,9 @@ path = "src/main.rs"
 [[bin]]
 name = "xeoc"
 path = "src/compiler.rs"
+
+# Opt-in read-only administrator preflight, not an application capability.
+[[bin]]
+name = "xeo-gateway-provision"
+path = "src/gateway_provision.rs"
+required-features = ["gateway-preflight"]

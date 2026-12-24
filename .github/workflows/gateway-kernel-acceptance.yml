@@ -22,6 +22,7 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --locked --release -p xeo-cli
+          cargo +1.100.1 build --locked --release -p xeo-cli --features gateway-preflight --bin xeo-gateway-provision
           target/release/xeo --version
       - name: Retrieve userspace tools without installing or starting services
         run: |
@@ -51,6 +52,14 @@ jobs:
           test -d "$RUNNER_TEMP/xeo-gateway-evidence"
           python3 validation/gateway_kernel_fixture.py \
             --compiler "$PWD/target/release/xeo" \
+            --tools "$RUNNER_TEMP/xeo-gateway-tools/extracted" \
+            --evidence "$RUNNER_TEMP/xeo-gateway-evidence"
+      - name: Actual read-only provisioner preflight in separate disposable namespace
+        run: |
+          set -euo pipefail
+          python3 validation/gateway_preflight_fixture.py \
+            --compiler "$PWD/target/release/xeo" \
+            --provision "$PWD/target/release/xeo-gateway-provision" \
             --tools "$RUNNER_TEMP/xeo-gateway-tools/extracted" \
             --evidence "$RUNNER_TEMP/xeo-gateway-evidence"
       - name: Retain exact gateway plan and observed kernel evidence

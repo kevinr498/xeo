@@ -238,3 +238,115 @@ partial observed kernel checks, not a passing full traffic test, confirmed
 NAT forwarding, general deployment readiness or an enforced conntrack limit.
 The corrected fixture keeps its existing nonce grammar and uses shared
 fixed test inventories checked by its offline guard.
+
+### Observed kernel fixture baseline
+
+Hosted run **51603607978**, job **159498168500**, exact reviewed public
+commit `920ca790d34911a66518fd99176a7c6467433133`, passed all 11 named
+checks in this disposable topology. These include actual kernel syntax,
+atomic new-table conflict and duplicate refusal, disconnected forwarding
+disable, verified installed tables, strict per-namespace TCP tracking,
+reverse-path-filter controls, real TCP/UDP masqueraded peer and return
+nonce, denied-flow captures, and unchanged other namespace/global/host
+readbacks. This demonstrates the frozen sample's actual isolated kernel
+data plane, not a general deployment or every possible policy's correctness.
+The recorded receipt explicitly retains `conntrack_limit_enforced=false`
+and `deployment_ready=false`. The successful fixture does not grant or
+exercise an ordinary Xeo application NAT capability.
+
+## 0.89 separate administrator preflight (observation only)
+
+Build the optional separate executable on Linux x86-64:
+
+```sh
+cargo build --locked --release -p xeo-cli --features gateway-preflight --bin xeo-gateway-provision
+```
+
+This is **not** a gateway installer. Normal `xeo` and native application
+binaries retain their prior authority; the optional executable does not
+create or enter namespaces, change routes/addresses, apply or delete nft
+rules, enable/disable forwarding, or write any sysctl. A trusted administrator
+or separate supervisor explicitly starts it inside the already dedicated
+gateway network namespace, and inherits two live descriptors (not paths):
+one for that exact namespace and one for its outside reference namespace.
+It must hold exclusive/cooperative administrative control of the dedicated
+namespace and provide a stable trusted root filesystem, procfs and genuine
+standard `/usr/sbin/ip`, `/usr/sbin/nft`, `/usr/bin/sha256sum` and
+`/usr/bin/timeout`. No elevated executable bit, automatic sudo, ambient
+authority, or user-provided executable path is installed by Xeo. The trusted
+launcher must close unrelated descriptors and sanitize its environment
+before execution. The identity guard checks actual NS_GET_NSTYPE netns
+descriptors and device/inode equality with current netns, inequality with
+the supplied outside reference, and rechecks around each observation.
+It is not proof against a malicious root/supervisor that lies about the
+outside descriptor, changes the kernel/filesystem, or races the process.
+There is no supported dedicated-host mode.
+
+In addition to the exact original bounded policy source and the offline
+plan directory, the trusted administrator independently supplies the canonical
+policy SHA-256 they approve, exact intended LAN/WAN interface indices,
+static interface addresses and WAN next hop. Paths are absolute, opened
+through no-follow directory descriptors, regular bounded singly-linked
+artifact files are checked for stable metadata, and the compiler reparses
+the sealed source and regenerates the exact canonical policy, nft text,
+report and all digests in memory. An edited or internally self-consistent
+but unapproved policy is not authority. The v1 offline report continues
+to use its frozen 0.88.0 compiler-format label so its exact bytes do not
+change. Example syntax (descriptor values here are illustrative; do not
+run on an existing or attached gateway):
+
+```sh
+xeo-gateway-provision preflight \
+  --policy /approved/policy.xgw --plan /approved/plan \
+  --approve-sha256 3e4040069281b8f76848ae07cb2946674932f47c7ae5374c172968509e79b464 \
+  --namespace-fd 7 --outer-netns-fd 8 \
+  --lan-address 10.20.0.1/24 --wan-address 198.51.100.1/24 \
+  --wan-next-hop 198.51.100.10 --ingress-index 4 --egress-index 5
+```
+
+No mutation path exists in this first preflight. It requires IPv4 and IPv6
+forwarding already disabled. It checks exactly loopback and the two named
+approved, up Ethernet interfaces; exact approved static IPv4 addresses and
+prefixes, no nonloopback IPv6 addresses; a closed static route inventory
+with connected LAN/WAN routes, default via the approved on-link WAN next
+hop, kernel local/loopback routes and standard routing rules. The observed Ethernet name/index/type is not proof of its peer, link kind,
+physical identity or external authorization; absence of nft rules is not a
+full hook/helper/offload audit. Unexpected
+interfaces, addresses, routes, policy routing, nft table/chain/rule/flowtable
+inventory, or unknown JSON schema fields fail closed. nft JSON must contain
+only recognized schema-v1 metadata (no rule expressions admitted at all
+for this preflight); a future apply stage needs independent normalization
+and comparison of the complete effective installed rule AST, not just counts.
+The tool consumes bounded trusted JSON with duplicate keys, unknown values,
+unicode/escaped strings, arbitrary numbers and structural excess refused.
+Exact kernel/tool representation support is deliberately narrow; harmless
+unrecognized kernel/tool output may be refused rather than guessed. Two
+complete topology/nft snapshots and repeated kernel settings checks must agree,
+but this is not an atomic lock against privileged concurrent changes.
+
+The preflight requires empty connection tracking and strict TCP tracking.
+The actual observed global conntrack maximum must be no higher than the
+approved requested maximum; exceeding it is a distinct nonzero
+`refused-global-ceiling` result after all topology checks. Even if the
+global ceiling is small enough, it is **not** an isolated per-policy resource
+limit: the success status is `observed-prerequisites`, not deployment-ready.
+All results retain `conntrack_limit_enforced=false`,
+`deployment_ready=false`, and `kernel_applied=false`. Fixed read-only
+tools run with clean environment, bounded output and trusted timeout wrapper;
+this is not a hard wall-clock guarantee for kernel I/O or an untrusted rootfs.
+Kernel/module lazy initialization is outside the configuration-write claim.
+No global sysctl is written. No nft validation/apply, forwarding enable,
+rollback or replacement is implemented in this executable.
+
+A separate hosted-only preflight fixture constructs a new synthetic
+disconnected topology and verifies the actual same compiled binary reaches
+the global ceiling gate, with the expected refusal if the naturally
+configured global maximum exceeds the requested bound. The fixture itself
+sets only known per-network-namespace test controls and creates veth
+interfaces/routes in a new namespace. It never adjusts global conntrack
+limits. It observes before/after state and host read-only settings, and
+refuses any unexplained change. Genuine standard tools are preferred;
+the test-only fallback binds an exact root-private extracted nft wrapper
+and ip tool in its already-private mount namespace, records tool hashes,
+and forwards only the known read-only nft invocation. This fixture is not
+part of the ordinary CLI or a production provisioning mechanism.

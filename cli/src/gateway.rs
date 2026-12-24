@@ -135,53 +135,6 @@ fn hash(bytes: &[u8]) -> Result<String, String> {
     // executable artifact, nft or kernel networking action.
     super::digest_bytes(bytes).map_err(|_| fail("SHA-256 unavailable"))
 }
-fn report(
-    policy: &GatewayPolicy,
-    raw: &[u8],
-    canonical: &str,
-    nft: &str,
-) -> Result<(String, String), String> {
-    let rule_rows = policy
-        .rules()
-        .iter()
-        .map(|r| {
-            format!(
-                "{{\"protocol\":\"{}\",\"destination\":\"{}\",\"ports\":\"{}\"}}",
-                r.protocol(),
-                r.destination(),
-                r.ports()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let base=format!(concat!(
-      "{{\n  \"format\": \"xeo-gateway-offline-plan-v1\",\n",
-      "  \"policy_version\": \"xeo-gateway-v1\",\n",
-      "  \"compiler_version\": \"{}\",\n",
-      "  \"source_sha256\": \"{}\",\n",
-      "  \"canonical_policy_sha256\": \"{}\",\n",
-      "  \"nft_rules_sha256\": \"{}\",\n",
-      "  \"ingress\": \"{}\",\n  \"egress\": \"{}\",\n  \"lan\": \"{}\",\n",
-      "  \"nat\": \"ipv4-masquerade-only\",\n  \"ipv6_forward\": \"deny\",\n",
-      "  \"forward_default\": \"drop\",\n  \"allow\": [{}],\n",
-      "  \"required_conntrack_max\": {},\n  \"conntrack_limit_enforced\": false,\n",
-      "  \"kernel_validated\": false,\n  \"kernel_applied\": false,\n  \"host_network_modified\": false,\n",
-      "  \"preconditions\": [\"dedicated isolated namespace, initially disabled forwarding and empty connection tracking\",",
-      "\"verify exact interface identities, addresses, routes and no competing hooks, tables, flowtables, helpers or NAT mappings\",",
-      "\"separately verified namespace conntrack bound, strict TCP tracking and reviewed timeout/resource limits\",",
-      "\"separately authorized privileged provisioner validates kernel syntax and atomic new-table transaction; verify effective state before enabling forwarding\"],\n",
-      "  \"limitations\": [\"offline artifact only; no actual kernel syntax, application, route, rollback, state or NAT data-plane proof\",",
-      "\"IPv4 TCP/UDP outbound masquerade only; no static SNAT, DNAT, IPv6 forwarding, related traffic, general routing, or global routability claim\",",
-      "\"new tables only; no update, delete or flush of existing rules; no ordinary application gateway authority\",",
-      "\"artifact publication requires caller-owned stable output parent; no hostile same-UID or crash durability guarantee\"]\n}}\n"),
-      env!("CARGO_PKG_VERSION"),hash(raw)?,hash(canonical.as_bytes())?,hash(nft.as_bytes())?,policy.ingress(),policy.egress(),policy.lan(),rule_rows,policy.conntrack_max());
-    let plan_hash = hash(base.as_bytes())?;
-    let report = format!(
-        "{},\n  \"plan_sha256\": \"{plan_hash}\"\n}}\n",
-        base.strip_suffix("\n}\n").expect("fixed report")
-    );
-    Ok((report, plan_hash))
-}
 struct Stage<'a> {
     parent: &'a File,
     dir: File,
@@ -290,7 +243,7 @@ pub(super) fn execute(args: &[OsString]) -> Result<i32, String> {
     }
     let canonical = policy.canonical();
     let nft = policy.nft_rules();
-    let (report, hash) = report(&policy, &raw, &canonical, &nft)?;
+    let (report, hash) = super::gateway_report::report(&policy, &raw, &canonical, &nft, hash)?;
     let (parent, name) = parent(&PathBuf::from(&args[3]))?;
     let m = parent
         .metadata()

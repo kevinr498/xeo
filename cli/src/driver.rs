@@ -23,6 +23,8 @@ mod broker;
 mod elf;
 #[path = "gateway.rs"]
 mod gateway;
+#[path = "gateway_report.rs"]
+mod gateway_report;
 #[path = "migration.rs"]
 mod migration;
 /// Canonical source-bound proof evidence used identically by offline review

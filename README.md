@@ -405,3 +405,14 @@ The [0.75 typed graph example](examples/typed_managed_graph/main.xeo) adds expli
 ### Experimental two-field JSON POST (0.87)
 
 A fixed ordered UInt64 pair can now enter the ordinary checked native leaf handler through the bounded loopback POST profile. See [the exact supported schema, limitations and native acceptance](specification/http-uint-json-pair-post.md). NAT gateway functionality is [planned separately](specification/gateway.md), and ordinary applications receive no packet-forwarding privileges.
+
+### Separate gateway preflight (0.89 experimental)
+
+The offline checked IPv4 NAT planner and actual disposable kernel fixture
+remain distinct from ordinary application authority. A separately built,
+read-only `xeo-gateway-provision preflight` now checks an explicitly
+authorized dedicated namespace, exact reviewed artifacts, static topology
+and observed global conntrack ceiling. It neither installs firewall rules nor
+enables forwarding. Global ceiling observation is not isolated resource
+enforcement; deployment remains unsupported. See [gateway specification and
+scoped kernel evidence](specification/gateway.md).
