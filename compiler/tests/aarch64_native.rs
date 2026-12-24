@@ -1532,7 +1532,11 @@ fn heap_access_probes()->Vec<(String,i32)>{
     }
     // Deliberately fill the 63 unused qwords, then exercise the real
     // replacement and peek helpers and check the complete header and padding.
-    let pad=format!("{HEAP_ACCESS_SETUP}\n{}",r#"
+    // The positive probe falls through into the real main prologue. Save
+    // startup's incoming LR and every callee-saved register used by this
+    // test-only body; its helper BLs must not replace main's return address.
+    let saved="  stp x19,x20,[sp,#-16]!\n  stp x21,x22,[sp,#-16]!\n  stp x29,x30,[sp,#-16]!";
+    let pad=format!("{saved}\n{HEAP_ACCESS_SETUP}\n{}",r#"
   add x21,x20,#24
   mov x22,#63
   mov x9,#-1
@@ -1579,6 +1583,9 @@ fn heap_access_probes()->Vec<(String,i32)>{
   mov x0,x19
   bl .Lheap_release
   add sp,sp,#16
+  ldp x29,x30,[sp],#16
+  ldp x21,x22,[sp],#16
+  ldp x19,x20,[sp],#16
 "#);
     out.push((heap_inject(&raw,&pad),0));
     for tag in [".Lheap_peek:\n",".Lheap_replace:\n"]{
@@ -1596,6 +1603,10 @@ fn heap_access_kernel_probe_preflight(){
     let probes=heap_access_probes();
     assert_eq!(probes.len(),33);
     assert!(probes.iter().all(|(asm,_)|asm!=&raw));
+    let (pad,expected)=&probes[30];
+    assert_eq!(*expected,0);
+    assert_eq!(pad.matches(".Lfn0:\n  stp x19,x20,[sp,#-16]!\n  stp x21,x22,[sp,#-16]!\n  stp x29,x30,[sp,#-16]!\n").count(),1);
+    assert_eq!(pad.matches("  bl .Lheap_release\n  add sp,sp,#16\n  ldp x29,x30,[sp],#16\n  ldp x21,x22,[sp],#16\n  ldp x19,x20,[sp],#16\n").count(),1);
 }
 #[test]
 #[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
@@ -1604,8 +1615,8 @@ fn real_kernel_heap_access_exact_copies_header_padding_and_filter(){
     assert_eq!(raw.status.code(),Some(0));assert_eq!(raw.stdout,b"43\n");
     for (i,(asm,expected)) in heap_access_probes().iter().enumerate(){
         let r=run_asm(asm);
-        if *expected<0{assert_eq!(r.status.signal(),Some(-expected),"probe{i}");}
-        else{assert_eq!(r.status.code(),Some(*expected),"probe{i}");}
+        if *expected<0{assert_eq!(r.status.signal(),Some(-expected),"probe{i}: {r:?}");}
+        else{assert_eq!(r.status.code(),Some(*expected),"probe{i}: signal={:?}, output={r:?}",r.status.signal());}
         if *expected==0{assert_eq!(r.stdout,b"43\n","probe{i}");}
         else{assert!(r.stdout.is_empty(),"probe{i}");}
     }
