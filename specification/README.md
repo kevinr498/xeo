@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.39
+# Xeo language specification — draft 0.40
 
 **Secure by design. Correct by construction.**
 
@@ -47,6 +47,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.37 tenant-approved runtime and actual catalog guard](postgresql-tenant-runtime.md)
 - [Implemented 0.38 native tenant-authorized transaction plan](postgresql-native-tenant-plan.md)
 - [Implemented 0.39 bounded synchronous reusable tenant pool](postgresql-tenant-pool.md)
+- [Implemented 0.40 offline safe migration planning](postgresql-migration-plan.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

@@ -29,10 +29,13 @@ fn uuid(which: &str) -> [u8; 16] {
     out
 }
 fn fixture(which: &str) -> (Schema, ApprovedTenantPlan, Password, [u8; 16]) {
-    let s = parse_schema(include_str!(
-        "../../../examples/postgresql_tenant_runtime/billing.xeo"
-    ))
-    .unwrap();
+    fixture_source(
+        which,
+        include_str!("../../../examples/postgresql_tenant_runtime/billing.xeo"),
+    )
+}
+fn fixture_source(which: &str, source: &str) -> (Schema, ApprovedTenantPlan, Password, [u8; 16]) {
+    let s = parse_schema(source).unwrap();
     let uuid = uuid(which);
     let tenant = AuthorizedTenant::new(uuid);
     assert_eq!(
@@ -316,4 +319,44 @@ fn tenant_drift_fk_trigger() {
 #[ignore = "isolated effective session_replication_role drift"]
 fn tenant_drift_replication_role() {
     drift(C::Privilege)
+}
+
+#[test]
+#[ignore = "isolated tenant fixture after applying exact additive migration"]
+fn migration_old_tenant_runtime_rejects_added_columns() {
+    let (_, a, p, _) = fixture_source(
+        "A",
+        include_str!("../../../examples/postgresql_tenant_migration/old.xeo"),
+    );
+    assert!(matches!(
+        begin_tenant_plan(&a, &p),
+        Err(E::TenantCatalog {
+            reason: C::Column,
+            rollback: R::Confirmed
+        })
+    ));
+}
+#[test]
+#[ignore = "isolated tenant fixture after applying exact additive migration"]
+fn migration_new_tenant_runtime_accepts() {
+    let (s, a, p, u) = fixture_source(
+        "A",
+        include_str!("../../../examples/postgresql_tenant_migration/new.xeo"),
+    );
+    let mut t = begin_tenant_plan(&a, &p).unwrap();
+    let seed = t.lookup_next(&lookup(&s, "find_customer", u, 7)).unwrap();
+    assert!(matches!(seed.value(),Value::Text(x) if x=="seed-a@example.invalid"));
+    t.insert_next(&customer(&s, u, 11)).unwrap();
+    assert!(
+        matches!(t.lookup_next(&lookup(&s,"find_customer",u,11)).unwrap().value(),Value::Text(x) if x=="new@example")
+    );
+    t.insert_next(&invoice(&s, u, 12, 11)).unwrap();
+    assert!(matches!(
+        t.lookup_next(&lookup(&s, "find_invoice", u, 12))
+            .unwrap()
+            .value(),
+        Value::U64(84)
+    ));
+    let r = t.commit().unwrap();
+    assert_eq!((r.completed(), r.lookups(), r.affected_rows()), (5, 3, 2));
 }

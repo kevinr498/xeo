@@ -11,6 +11,9 @@ use std::{
     fmt::Write,
 };
 
+#[path = "db_migration.rs"]
+pub mod migration;
+
 pub const MAX_TABLES: usize = 32;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_NOMINALS: usize = 128;
@@ -121,7 +124,7 @@ impl LogicalType {
             .unwrap_or_else(|| self.scalar.logical_name())
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: String,
     pub ty: LogicalType,
@@ -131,13 +134,13 @@ pub struct Field {
     pub index: bool,
     pub reference: Option<Reference>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     pub model: String,
     pub table: String,
     pub field: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     pub name: String,
     pub table: String,
@@ -145,7 +148,7 @@ pub struct Model {
     /// Present only in compiler-checked tenant-scoped schema units.
     pub tenant_key: Option<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     nominals: BTreeMap<String, Scalar>,
     models: Vec<Model>,
@@ -156,7 +159,7 @@ pub struct Schema {
 }
 /// Immutable, compiler-validated INSERT plan. No public constructor or
 /// mutation of approved names, fields, parameters or SQL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Insert {
     name: String,
     model: String,
@@ -211,12 +214,12 @@ struct RawInsert {
     values: Vec<String>,
     span: Span,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryParameter {
     pub name: String,
     pub ty: LogicalType,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     pub name: String,
     pub model: String,
@@ -252,7 +255,7 @@ impl Query {
     }
 }
 /// A sealed SELECT plan authorized only in a mixed read-write transaction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lookup(Query, Option<usize>);
 impl Lookup {
     /// Zero-based exact tenant-key predicate bind position.

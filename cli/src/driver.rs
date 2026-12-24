@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, migrations, production HTTP, TLS web or general filesystem capabilities.\n");
+const HELP:&str=concat!("Xeo ",env!("CARGO_PKG_VERSION")," (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo verify SOURCE.xeo\n  xeo db generate SCHEMA.xeo\n  xeo db diff OLD.xeo NEW.xeo\n  xeo db plan OLD.xeo NEW.xeo\n  xeo db run SOURCE.xeo --ca FILE --secret-file FILE  (optional libpq feature only)\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved loopback TCP and restricted HTTP/1.1 static serving.\nOffline typed PostgreSQL schema and queries; experimental optional brokered integer DB assertion, checked Optional handler, exact two-INSERT transaction with optional typed rollback handler, closed serializable native lookup/computation/INSERT scope, or bounded ordered native transaction plans with optional role-bound tenant scope only. No general database app runtime, arbitrary writes, automatic migration execution, production HTTP, TLS web or general filesystem capabilities.\n");
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -19,7 +19,15 @@ pub fn entry(compiler: bool) -> i32 {
 #[cfg(feature = "libpq")]
 #[path = "broker.rs"]
 mod broker;
+#[path = "migration.rs"]
+mod migration;
 fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
+    if !compiler
+        && args.first().is_some_and(|a| a == "db")
+        && args.get(1).is_some_and(|a| a == "diff" || a == "plan")
+    {
+        return migration::execute(args[1] == "plan", &args[2..]);
+    }
     if !compiler
         && args.first().is_some_and(|a| a == "db")
         && args.get(1).is_some_and(|a| a == "run")
@@ -46,7 +54,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     }
     let (cmd, tail) = if !compiler && args[0] == "db" {
         if args.get(1).and_then(|x| x.to_str()) != Some("generate") {
-            return Err("error[CLI-001]: supported database command is xeo db generate SCHEMA.xeo (offline artifacts only)".into());
+            return Err("error[CLI-001]: supported database commands are generate, diff, plan (offline) and optional run".into());
         }
         ("db-generate", &args[2..])
     } else if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run" | "verify")) {

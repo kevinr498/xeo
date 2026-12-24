@@ -1,0 +1,31 @@
+import std.db
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+
+@table("customers")
+model Customer {
+    @primary id: CustomerId
+    @unique email: String
+    note: Optional<String>
+}
+
+@table("invoices")
+model Invoice {
+    @primary id: InvoiceId
+    @references(Customer.id) @index customer_id: CustomerId
+    cents: UInt64
+    adjustment: Optional<UInt8>
+}
+
+lookup find_customer(id:CustomerId) {
+    SELECT email FROM Customer WHERE id=:id
+}
+lookup find_invoice(id:InvoiceId) {
+    SELECT cents FROM Invoice WHERE id=:id
+}
+insert add_customer(id:CustomerId,email:String) {
+    INSERT INTO Customer(id,email) VALUES(:id,:email)
+}
+insert add_invoice(id:InvoiceId,customer:CustomerId,cents:UInt64) {
+    INSERT INTO Invoice(id,customer_id,cents) VALUES(:id,:customer,:cents)
+}
