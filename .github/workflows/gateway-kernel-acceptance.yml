@@ -1,0 +1,72 @@
+name: Isolated gateway kernel acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'gateway-kernel-ci/**'
+permissions:
+  contents: read
+jobs:
+  isolated-nftables:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      XEO_GATEWAY_KERNEL_CI: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build reviewed offline planner
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --release -p xeo-cli
+          cargo +1.100.1 build --locked --release -p xeo-cli --features gateway-preflight --bin xeo-gateway-provision
+          target/release/xeo --version
+      - name: Retrieve userspace tools without installing or starting services
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo apt-get update
+          mkdir -m 700 "$RUNNER_TEMP/xeo-gateway-tools"
+          cd "$RUNNER_TEMP/xeo-gateway-tools"
+          mkdir -m 700 packages extracted
+          mkdir -m 700 "$RUNNER_TEMP/xeo-gateway-evidence"
+          cd packages
+          # Download Ubuntu archive packages and unpack them as files only.
+          # No apt install, dpkg installation, maintainer scripts or service
+          # starts on the runner. System iproute2/util-linux are preinstalled.
+          apt-get download nftables libnftables1 libnftnl11 libmnl0 libjansson4 libgmp10 libxtables12 libedit2 conntrack libnetfilter-conntrack3 libnfnetlink0 tcpdump libpcap0.8t64
+          for deb in ./*.deb; do
+            dpkg-deb -f "$deb" Package Version Architecture
+            sha256sum "$deb"
+            dpkg-deb -x "$deb" ../extracted
+          done > "$RUNNER_TEMP/xeo-gateway-evidence/package-versions-and-digests.txt"
+          command -v ip
+          command -v unshare
+          command -v nsenter
+      - name: Actual kernel test inside disposable namespaces
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/xeo-gateway-evidence"
+          python3 validation/gateway_kernel_fixture.py \
+            --compiler "$PWD/target/release/xeo" \
+            --tools "$RUNNER_TEMP/xeo-gateway-tools/extracted" \
+            --evidence "$RUNNER_TEMP/xeo-gateway-evidence"
+      - name: Actual read-only provisioner preflight in separate disposable namespace
+        run: |
+          set -euo pipefail
+          python3 validation/gateway_preflight_fixture.py \
+            --compiler "$PWD/target/release/xeo" \
+            --provision "$PWD/target/release/xeo-gateway-provision" \
+            --tools "$RUNNER_TEMP/xeo-gateway-tools/extracted" \
+            --evidence "$RUNNER_TEMP/xeo-gateway-evidence"
+      - name: Retain exact gateway plan and observed kernel evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gateway-kernel-${{ github.sha }}-${{ github.run_attempt }}
+          path: '${{ runner.temp }}/xeo-gateway-evidence'
+          if-no-files-found: warn
+          retention-days: 14

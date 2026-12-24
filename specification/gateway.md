@@ -1,9 +1,9 @@
 # Native systems networking: proposed NAT gateway scope
 
-**Planned, not implemented.** Ordinary Xeo HTTP listeners terminate a single
+**0.88 offline policy planner implemented experimentally; gateway provisioning and forwarding remain planned, not implemented.** Ordinary Xeo HTTP listeners terminate a single
 application-layer request on an approved loopback port. They are not packet
 forwarders, routers, firewalls or NAT gateways. The two-field JSON POST profile
-adds no gateway privileges, and no released manifest grants this functionality.
+adds no gateway privileges, and no released executable grants this functionality.
 
 A future Xeo systems/gateway profile must be separately named and explicitly
 authorized. It must fail closed before forwarding begins when the approved
@@ -14,6 +14,98 @@ be performed by a separately privileged and reviewed provisioner, with only
 the minimum required namespace-scoped kernel authority. Ordinary application
 executables must never inherit unrestricted raw sockets, netlink, administrative
 capabilities, arbitrary command execution, or rights to edit routes/firewalls.
+
+## 0.88: deterministic offline IPv4 outbound masquerade plan
+
+Use the separate host-side planner, not ordinary Xeo source or a runtime
+network capability:
+
+```sh
+xeo gateway check examples/gateway_ipv4/policy.xgw
+xeo gateway plan examples/gateway_ipv4/policy.xgw --output new-plan
+```
+
+The policy syntax is a deliberately closed ASCII data grammar with exactly
+one space separating tokens, LF ending each line including the last, at most
+4096 bytes, and the following required, ordered prefix:
+
+```text
+xeo-gateway-v1
+ingress lan0
+egress wan0
+lan 10.20.0.0/24
+nat masquerade
+conntrack-max 4096
+allow tcp 198.51.100.0/24 443-443
+allow udp 192.0.2.53/32 53-53
+```
+
+There must be 1–16 allow rows; they may appear in any order and are sorted
+canonically. Interface names are distinct non-loopback lowercase ASCII
+identifiers using 1–15 bytes (first letter, then lowercase letters, digits,
+hyphen or underscore). The LAN is a canonical /16–30 IPv4 CIDR fully contained
+within one RFC1918 private block. Peer CIDRs use canonical decimal octets,
+a /1–32 prefix, and zero host bits; they cannot overlap the LAN or
+0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, or 224.0.0.0/3.
+This is intentionally not a global-routability classification or authenticated per-host identity. CIDR/port authorization cannot distinguish two clients on the same admitted subnet. RFC5737
+documentation ranges are permitted for isolated fixtures, not represented
+as live public targets. TCP and UDP only; ports are inclusive canonical
+FIRST-LAST in 1–65535. Same-protocol overlapping address and port intervals
+are refused, including duplicates. Unknown, empty, duplicated or reordered
+required directives, comments, escape syntax, extra tokens, CR, TAB, and
+arbitrary nftables input are refused. The conntrack ceiling is 64–65536
+entries, a **requested deployment precondition**, not a limit enforced
+by the offline tool.
+
+The sealed policy generates an inert, deterministic new-table-only nft
+transaction artifact. No `nft` process, network, netlink, forwarding sysctl,
+socket, route, namespace or firewall operation is executed by this tool.
+The artifact uses an `inet` forward base chain with drop policy, explicit
+IPv6/invalid/untracked/DNAT rejection, LAN anti-spoof and LAN network/broadcast
+rejection, scoped outbound and exact inverse established reply rules. For
+each allow row both the actual packet tuple and original connection tracking
+tuple must match the authorized CIDR/port/protocol plus interface direction.
+TCP NEW requires SYN with ACK/FIN/RST unset. Established flows require SNAT
+status; related traffic is not admitted. IPv4 postrouting masquerade applies
+only to the corresponding authorized original NEW packet tuples. No
+unconditional masquerade, static SNAT, DNAT, INPUT/OUTPUT host filtering,
+arbitrary network protocol, control-plane authority or IPv6 forwarding.
+This narrow profile does not admit ICMP including related PMTU traffic;
+it is not a production networking solution.
+
+The files `canonical.policy`, `rules.nft`, and `plan.json` are written
+into a private staging directory and atomically published into a **new**
+output directory (Linux no-replace rename); a concurrent winner, existing
+symlink, file or directory is never overwritten. Use a caller-owned parent
+that is not group/other writable; symlink path components and parent
+traversal are refused. The policy input is a bounded regular singly-linked
+file, opened no-follow and checked for snapshot stability. These metadata checks are not an adversarial same-UID snapshot guarantee or a hard I/O deadline; a regular inode can also be a pseudo-file. The artifact
+writer assumes a trusted stable filesystem against hostile same-UID
+modification; it does not claim crash/power-loss durability. A report
+includes raw-source SHA-256, canonical-policy SHA-256 and nft-file SHA-256.
+The plan SHA-256 is over the exact deterministic report *before* adding the
+final plan_sha256 field (including the closing brace and final LF).
+These hashes are review evidence, not signatures or permission to deploy.
+
+A separately privileged provisioner must confirm a dedicated new isolated
+namespace, forwarding initially disabled, exact interface identities,
+addresses/routes, empty conntrack state and absence of competing rules,
+flowtables, NAT mappings and helpers; verify the requested conntrack bound,
+strict TCP tracking and bounded state timeout/resource policy. It must
+validate kernel syntax, apply the complete reviewed batch atomically,
+then check the effective state before enabling forwarding. The 0.88 output
+records **kernel_validated=false, kernel_applied=false,
+conntrack_limit_enforced=false, host_network_modified=false**. No state
+transition, actual NAT, rollback or protection on a host is certified by
+an offline plan. No tool currently implements live gateway application.
+
+Grammar and kernel model references: the Netfilter project's
+[nftables manual](https://www.netfilter.org/projects/nftables/manpage.html)
+(tables/chains, connection tracking expressions, NAT statements, bitmask
+syntax) and its [stateful NAT guide](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT)).
+These inform generated syntax; actual nft parser/kernel acceptance is a
+separate required disposable namespace CI gate. No live kernel validation
+was performed for this offline-only milestone.
 
 ## Required policy and enforcement
 
@@ -61,3 +153,200 @@ Production readiness, hardware offload, high availability, multi-tenant route
 management, scaling, performance and hostile-host guarantees remain separate
 future review and deployment decisions. This roadmap does not represent a
 working NAT gateway today.
+
+## Independent offline acceptance
+
+A fresh native Linux x86-64 release compiler executed an independent 737-case
+black-box CLI harness. The harness checks complete private artifacts and the
+exact expected rule rows, source/canonical/rules/report digests, distinct
+raw-order/canonical-order identity, 160 independently computed CIDR and port
+overlap decisions, every possible byte at a controlled interface and port
+position, malformed and prohibited inputs, input/output path denial and
+preservation, and an actual two-process atomic no-replace contention test.
+The observed host IPv4 forwarding setting was unchanged. This is validation
+of the offline generator and its local output contract, not an exhaustive
+system-call audit, nft parser validation, or proof of NAT or forwarding.
+
+```sh
+python3 validation/gateway_offline_acceptance.py --compiler /path/to/xeo --report gateway-report.json
+```
+
+## Separate CI kernel data-plane test (candidate, no deployment)
+
+The optional hosted CI workflow and its isolated fixture script test the
+**exact 0.88 rules artifact** in disconnected temporary network namespaces on
+an ephemeral GitHub-hosted Linux runner. It is deliberately neither part of
+the ordinary `xeo gateway` CLI nor a live privileged provisioner. No
+production deployment or actual kernel acceptance should be claimed until
+a recorded successful workflow result is available. The workflow uses
+read-only repository permission, no production credentials or PR-target
+trigger, and downloads/extracts archived userspace tools without installing
+or starting network services.
+
+The caller verifies the exact fixture policy and emitted nft hash and the
+complete offline receipt before creating a fresh private mount, PID and
+network namespace. The privileged inner fixture refuses host namespace
+identities, creates only virtual interfaces in a disconnected outer
+namespace, and pins each gateway/LAN/WAN child namespace by descriptor.
+Kernel rules, routes and per-network-namespace forwarding/strict TCP test
+settings are accessed only through the fixture namespace. The fixture
+validates a real new-table conflict leaves its sentinel and the other
+table absent, applies the reviewed artifact, checks the installed rule
+inventory/default-drop, and tests repeat refusal. Synthetic TCP/UDP nonce
+echoes must observe the exact masqueraded peer and inverse conntrack
+tuples. Denied peers, ports, unsolicited flows, wrong source and IPv6 are
+tested against live locally verified listeners and routes with bounded
+ingress/egress packet captures.
+
+There is a significant kernel resource-policy distinction: upstream Linux
+[`nf_conntrack_standalone.c`](https://github.com/torvalds/linux/blob/master/net/netfilter/nf_conntrack_standalone.c)
+backs `nf_conntrack_max` with a global value and makes it, the bucket
+limit and expectation maximum read-only in child network namespaces.
+**The CI fixture never writes any of these global values**, even when
+inside the gateway namespace. It records before/after host readback, and
+uses only a small bounded synthetic traffic set. The actual per-namespace
+TCP-loose setting is checked in siblings and only changed in the isolated
+gateway fixture. The requested offline conntrack limit is not enforced
+by this test; every receipt retains `conntrack_limit_enforced=false` and
+`deployment_ready=false`, even when the data-plane test succeeds. A
+separately authorized deployment gate or validated resource accounting
+remains required; limiting admitted flows alone does not bound all
+kernel conntrack allocations.
+
+No real NICs, host routes, host firewall rules, global conntrack sysctl
+writes or external traffic are part of the fixture. Package/toolchain
+retrieval is separate from isolated data-plane testing. Kernel/module
+availability and the runner privilege model can block the gate; it must
+fail rather than fall back to a host namespace or simulate a pass.
+
+The hosted fixture alone accepts inherited forwarding-enabled defaults only
+in its freshly created, fd-pinned, disconnected gateway namespace: it checks
+that only loopback exists and no nonlocal IPv4 or IPv6 route exists in any
+routing table, records inherited settings, disables both forwarding controls
+before attaching links, and verifies zero plus unchanged sibling, outer and
+host forwarding readbacks. This is test initialization, not permission to
+disable forwarding on an existing or attached gateway.
+
+Hosted CI run 51602023173 (job 159492870382) on the isolated fixture
+confirmed real kernel syntax, atomic refusal of conflicting and duplicate
+table transactions, initial disconnected forwarding disable, installed-rule
+verification, strict TCP tracking and reverse-path-filter controls. The host
+forwarding and global conntrack readbacks were unchanged. The fixture then
+stopped during its local listener controls because an IPv6 synthetic nonce
+contained a numeral disallowed by its closed nonce grammar. These are
+partial observed kernel checks, not a passing full traffic test, confirmed
+NAT forwarding, general deployment readiness or an enforced conntrack limit.
+The corrected fixture keeps its existing nonce grammar and uses shared
+fixed test inventories checked by its offline guard.
+
+### Observed kernel fixture baseline
+
+Hosted run **51603607978**, job **159498168500**, exact reviewed public
+commit `920ca790d34911a66518fd99176a7c6467433133`, passed all 11 named
+checks in this disposable topology. These include actual kernel syntax,
+atomic new-table conflict and duplicate refusal, disconnected forwarding
+disable, verified installed tables, strict per-namespace TCP tracking,
+reverse-path-filter controls, real TCP/UDP masqueraded peer and return
+nonce, denied-flow captures, and unchanged other namespace/global/host
+readbacks. This demonstrates the frozen sample's actual isolated kernel
+data plane, not a general deployment or every possible policy's correctness.
+The recorded receipt explicitly retains `conntrack_limit_enforced=false`
+and `deployment_ready=false`. The successful fixture does not grant or
+exercise an ordinary Xeo application NAT capability.
+
+## 0.89 separate administrator preflight (observation only)
+
+Build the optional separate executable on Linux x86-64:
+
+```sh
+cargo build --locked --release -p xeo-cli --features gateway-preflight --bin xeo-gateway-provision
+```
+
+This is **not** a gateway installer. Normal `xeo` and native application
+binaries retain their prior authority; the optional executable does not
+create or enter namespaces, change routes/addresses, apply or delete nft
+rules, enable/disable forwarding, or write any sysctl. A trusted administrator
+or separate supervisor explicitly starts it inside the already dedicated
+gateway network namespace, and inherits two live descriptors (not paths):
+one for that exact namespace and one for its outside reference namespace.
+It must hold exclusive/cooperative administrative control of the dedicated
+namespace and provide a stable trusted root filesystem, procfs and genuine
+standard `/usr/sbin/ip`, `/usr/sbin/nft`, `/usr/bin/sha256sum` and
+`/usr/bin/timeout`. No elevated executable bit, automatic sudo, ambient
+authority, or user-provided executable path is installed by Xeo. The trusted
+launcher must close unrelated descriptors and sanitize its environment
+before execution. The identity guard checks actual NS_GET_NSTYPE netns
+descriptors and device/inode equality with current netns, inequality with
+the supplied outside reference, and rechecks around each observation.
+It is not proof against a malicious root/supervisor that lies about the
+outside descriptor, changes the kernel/filesystem, or races the process.
+There is no supported dedicated-host mode.
+
+In addition to the exact original bounded policy source and the offline
+plan directory, the trusted administrator independently supplies the canonical
+policy SHA-256 they approve, exact intended LAN/WAN interface indices,
+static interface addresses and WAN next hop. Paths are absolute, opened
+through no-follow directory descriptors, regular bounded singly-linked
+artifact files are checked for stable metadata, and the compiler reparses
+the sealed source and regenerates the exact canonical policy, nft text,
+report and all digests in memory. An edited or internally self-consistent
+but unapproved policy is not authority. The v1 offline report continues
+to use its frozen 0.88.0 compiler-format label so its exact bytes do not
+change. Example syntax (descriptor values here are illustrative; do not
+run on an existing or attached gateway):
+
+```sh
+xeo-gateway-provision preflight \
+  --policy /approved/policy.xgw --plan /approved/plan \
+  --approve-sha256 3e4040069281b8f76848ae07cb2946674932f47c7ae5374c172968509e79b464 \
+  --namespace-fd 7 --outer-netns-fd 8 \
+  --lan-address 10.20.0.1/24 --wan-address 198.51.100.1/24 \
+  --wan-next-hop 198.51.100.10 --ingress-index 4 --egress-index 5
+```
+
+No mutation path exists in this first preflight. It requires IPv4 and IPv6
+forwarding already disabled. It checks exactly loopback and the two named
+approved, up Ethernet interfaces; exact approved static IPv4 addresses and
+prefixes, no nonloopback IPv6 addresses; a closed static route inventory
+with connected LAN/WAN routes, default via the approved on-link WAN next
+hop, kernel local/loopback routes and standard routing rules. The observed Ethernet name/index/type is not proof of its peer, link kind,
+physical identity or external authorization; absence of nft rules is not a
+full hook/helper/offload audit. Unexpected
+interfaces, addresses, routes, policy routing, nft table/chain/rule/flowtable
+inventory, or unknown JSON schema fields fail closed. nft JSON must contain
+only recognized schema-v1 metadata (no rule expressions admitted at all
+for this preflight); a future apply stage needs independent normalization
+and comparison of the complete effective installed rule AST, not just counts.
+The tool consumes bounded trusted JSON with duplicate keys, unknown values,
+unicode/escaped strings, arbitrary numbers and structural excess refused.
+Exact kernel/tool representation support is deliberately narrow; harmless
+unrecognized kernel/tool output may be refused rather than guessed. Two
+complete topology/nft snapshots and repeated kernel settings checks must agree,
+but this is not an atomic lock against privileged concurrent changes.
+
+The preflight requires empty connection tracking and strict TCP tracking.
+The actual observed global conntrack maximum must be no higher than the
+approved requested maximum; exceeding it is a distinct nonzero
+`refused-global-ceiling` result after all topology checks. Even if the
+global ceiling is small enough, it is **not** an isolated per-policy resource
+limit: the success status is `observed-prerequisites`, not deployment-ready.
+All results retain `conntrack_limit_enforced=false`,
+`deployment_ready=false`, and `kernel_applied=false`. Fixed read-only
+tools run with clean environment, bounded output and trusted timeout wrapper;
+this is not a hard wall-clock guarantee for kernel I/O or an untrusted rootfs.
+Kernel/module lazy initialization is outside the configuration-write claim.
+No global sysctl is written. No nft validation/apply, forwarding enable,
+rollback or replacement is implemented in this executable.
+
+A separate hosted-only preflight fixture constructs a new synthetic
+disconnected topology and verifies the actual same compiled binary reaches
+the global ceiling gate, with the expected refusal if the naturally
+configured global maximum exceeds the requested bound. The fixture itself
+sets only known per-network-namespace test controls and creates veth
+interfaces/routes in a new namespace. It never adjusts global conntrack
+limits. It observes before/after state and host read-only settings, and
+refuses any unexplained change. Genuine standard tools are preferred;
+the test-only fallback binds an exact root-private extracted nft wrapper
+and ip tool in its already-private mount namespace, records tool hashes,
+and forwards only the known read-only nft invocation. This fixture is not
+part of the ordinary CLI or a production provisioning mechanism.

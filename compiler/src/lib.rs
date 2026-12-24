@@ -8,6 +8,7 @@ pub mod db_rollback_child;
 pub mod db_staged_child;
 pub mod db_write_child;
 pub mod diag;
+pub mod gateway;
 mod gc;
 mod html_text;
 mod http_uint;
