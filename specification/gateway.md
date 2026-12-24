@@ -473,3 +473,70 @@ disposable VM with its own kernel and guest-only configured global
 ceiling is required. No positive apply, forwarding activation, production
 resource bound or deployment is asserted merely from the hosted rejection
 or from offline state-machine tests.
+
+### Hosted readback and strict resource refusal: observed result
+
+Hosted run **51609918073**, job **159519392814**, succeeded on the scoped
+0.90 candidate: the prior isolated data-plane checks plus the new independent
+native exact ruleset readback passed (12 named checks), and host observations
+were unchanged. In its separate static topology fixture, actual
+`apply-inactive` refused the independently observed global ceiling
+262144 > requested 4096 with `apply_attempted=false`,
+`kernel_applied=false`, `forwarding_enabled=false`, and
+`activation_attempted=false`. This is a real negative precondition gate,
+not a positive application result.
+
+### Separate positive inactive-apply guest gate (candidate)
+
+The optional hosted workflow `gateway-vm-inactive-acceptance.yml` is
+restricted to an explicit dispatch or `gateway-vm-ci/**` branch. It runs
+the separately compiled tool in an independently booted Linux x86-64 **TCG
+QEMU guest**, not on the hosted runner's kernel. It requires no KVM,
+privileged host command, paid cloud machine, attached host disk, NIC,
+9p/virtiofs/shared host mount or monitor. It uses a fixed 768 MiB, one
+virtual CPU, bounded QEMU execution and bounded serial capture.
+
+An ordinary runner process creates private APT configuration/state/cache
+with only the official Ubuntu noble, noble-updates and noble-security
+archive sources and the installed official archive keyring. Authenticated
+index metadata selects and locks each retrieved archive to one exact
+version and SHA-256 for that run; every downloaded package is independently
+matched to those signed-index values before private extraction. The matching
+official signed kernel image and module packages, QEMU tools, and required
+user-space tool packages are never installed onto the runner. This is
+per-run authenticated version/digest locking, not a promise that future
+Ubuntu package selections or whole initramfs builds are byte-identical.
+The guest dependency and kernel/initramfs hashes are recorded; already
+installed ordinary runner dependency libraries, if needed by trusted
+extracted tools, are copied as bytes into the guest and individually
+hashed. Direct Linux boot is not a Secure Boot chain attestation.
+
+The guest initramfs is assembled without host mknod: its console/null device
+entries exist only in the deterministic archive. The guest init requires
+actual PID1, the exact disposable boot marker, the expected kernel release,
+a boot ID different from the runner's, and a loopback-only initial NIC
+inventory before the synthetic guest-only global conntrack configuration.
+Only this independently booted guest kernel's test fixture sets its own
+global conntrack maximum to 4096. This is **not** a provisioner action and
+never changes the hosted runner's global settings. Guest and runner values
+are recorded distinctly. Host observations are read-only; absent runner
+sysctl files are reported as unavailable rather than loaded or written.
+
+Within that guest an entirely synthetic separate network namespace and two
+veth pairs are created, with IPv4 forwarding and IPv6 forwarding off. The
+actual separately compiled administrator executable must now return
+`installed-inactive` after the admitted atomic new-table transaction,
+the separate real native `verify-rules` must match, and an actual repeated
+apply must refuse the existing rules unchanged. Independent host-side
+validation parses the guest's actual before/after JSON, compares the
+complete normalized installed rule inventory against the independently
+captured successful synthetic kernel sample with exact row field sets,
+strict JSON types and duplicate-key rejection. The fixed guest setup and the
+native preflight verify topology eligibility; independent host validation
+verifies all other topology/settings remain unchanged, not a separate full
+topology eligibility proof. There is deliberately no guest packet
+forwarding activation or application deployment. This candidate workflow
+must actually pass before any positive allowed-ceiling inactive application
+claim. If the official package set, matching kernel module closure, tool
+representation or guest receipt is unavailable, the gate fails rather than
+using the runner's kernel or simulating success.
