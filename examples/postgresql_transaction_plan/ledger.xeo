@@ -1,0 +1,34 @@
+import std.db
+type RateId = distinct UUID
+type InvoiceId = distinct UUID
+type Cents = distinct UInt64
+@table("rates") model Rate {
+    @primary id: RateId
+    cents: Cents
+}
+@table("invoices") model Invoice {
+    @primary id: InvoiceId
+    @references(Rate.id) rate: RateId
+    cents: Cents
+}
+lookup obtain_rate(id: RateId) {
+    SELECT cents FROM Rate WHERE id = :id
+}
+insert add_invoice(id: InvoiceId, rate: RateId, cents: Cents) {
+    INSERT INTO Invoice (id, rate, cents) VALUES (:id, :rate, :cents)
+}
+type JournalId = distinct UUID
+@table("journals") model Journal {
+    @primary id: JournalId
+    @references(Invoice.id) invoice: InvoiceId
+    cents: Cents
+}
+lookup obtain_invoice(id: InvoiceId) {
+    SELECT cents FROM Invoice WHERE id = :id
+}
+insert add_journal(id: JournalId, invoice: InvoiceId, cents: Cents) {
+    INSERT INTO Journal (id, invoice, cents) VALUES (:id, :invoice, :cents)
+}
+lookup obtain_journal(id: JournalId) {
+    SELECT cents FROM Journal WHERE id = :id
+}

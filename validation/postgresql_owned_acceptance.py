@@ -54,7 +54,7 @@ try:
         env=dict(clean,XEO_PG_TEST_DB=db,XEO_PG_TEST_CA=str(ca),XEO_PG_TEST_WRITER_PASSWORD_FILE=str(password))
         target=stage/"cargo"
         docs=run(["cargo","test","-p","xeo-postgres","--offline","--locked","--features","libpq","--target-dir",target,"--doc"],env=clean)
-        record("owned-actual-compile-fail-ownership-tests",docs.returncode==0 and b"6 passed; 0 failed" in docs.stdout)
+        record("owned-actual-compile-fail-ownership-tests",docs.returncode==0 and b"9 passed; 0 failed" in docs.stdout)
         test_base=["cargo","test","-p","xeo-postgres","--offline","--locked","--features","libpq","--target-dir",target,"--test","owned_live","--"]
         def test(name):
             result=run(test_base+[name,"--ignored","--exact","--test-threads=1","--nocapture"],env=env)

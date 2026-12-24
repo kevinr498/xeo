@@ -301,6 +301,166 @@ impl MixedReceipt {
         1
     }
 }
+/// Explicit operation kind in one position of an approved ordered plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Lookup,
+    Insert,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepSpec<'a> {
+    Lookup(&'a str),
+    Insert(&'a str),
+}
+pub const MAX_TRANSACTION_STEPS: usize = 16;
+#[derive(Clone)]
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+enum PlanStep {
+    Lookup(xeo_compiler::db::Lookup),
+    Insert(xeo_compiler::db::Insert),
+}
+impl PlanStep {
+    fn kind(&self) -> StepKind {
+        match self {
+            Self::Lookup(_) => StepKind::Lookup,
+            Self::Insert(_) => StepKind::Insert,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanApprovalError {
+    Length,
+    RequiresMixedKinds,
+    UnknownStep { step: usize, kind: StepKind },
+    Configuration,
+}
+/// Immutable ordered authority for 2..=16 checked plans; repeated names
+/// are authorized only by their explicit positions. No arbitrary SQL or
+/// later plan selection; not a source-level capability.
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedTransactionPlan {
+    endpoint: ApprovedLoopback,
+    steps: Vec<PlanStep>,
+}
+impl ApprovedTransactionPlan {
+    pub fn new(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        specs: &[StepSpec<'_>],
+    ) -> std::result::Result<Self, PlanApprovalError> {
+        if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
+            return Err(PlanApprovalError::Length);
+        }
+        let mut steps = Vec::with_capacity(specs.len());
+        let mut lookup = false;
+        let mut insert = false;
+        for (i, s) in specs.iter().enumerate() {
+            let step = match *s {
+                StepSpec::Lookup(name) => {
+                    lookup = true;
+                    PlanStep::Lookup(
+                        schema
+                            .lookups()
+                            .iter()
+                            .find(|p| p.name() == name)
+                            .ok_or(PlanApprovalError::UnknownStep {
+                                step: i + 1,
+                                kind: StepKind::Lookup,
+                            })?
+                            .clone(),
+                    )
+                }
+                StepSpec::Insert(name) => {
+                    insert = true;
+                    PlanStep::Insert(
+                        schema
+                            .inserts()
+                            .iter()
+                            .find(|p| p.name() == name)
+                            .ok_or(PlanApprovalError::UnknownStep {
+                                step: i + 1,
+                                kind: StepKind::Insert,
+                            })?
+                            .clone(),
+                    )
+                }
+            };
+            steps.push(step);
+        }
+        if !lookup || !insert {
+            return Err(PlanApprovalError::RequiresMixedKinds);
+        }
+        let endpoint = ApprovedLoopback::new(port, database, role, ca)
+            .map_err(|_| PlanApprovalError::Configuration)?;
+        Ok(Self { endpoint, steps })
+    }
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+    /// 0-based review accessor; no mutation or arbitrary execution.
+    pub fn step_kind(&self, index: usize) -> Option<StepKind> {
+        self.steps.get(index).map(PlanStep::kind)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanFailure {
+    /// One-based failing operation position. An extra operation is len+1.
+    pub step: usize,
+    pub expected: Option<StepKind>,
+    /// None identifies a resolution-time integrity error.
+    pub attempted: Option<StepKind>,
+    pub reason: MixedFailure,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanError {
+    Connect(Error),
+    Begin {
+        cleanup_confirmed: bool,
+    },
+    Operation {
+        failure: PlanFailure,
+        rollback: RollbackCertainty,
+    },
+    RollbackOnly {
+        failure: PlanFailure,
+        rollback: RollbackCertainty,
+    },
+    Incomplete {
+        completed: usize,
+        expected: usize,
+        rollback: RollbackCertainty,
+    },
+    ExplicitRollbackFailed,
+    CommitUnknown,
+}
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL ordered transaction failed: {:?}", self)
+    }
+}
+impl std::error::Error for PlanError {}
+/// Receipt issued only after actual successful COMMIT acknowledgement.
+pub struct PlanReceipt {
+    lookups: usize,
+    inserts: usize,
+}
+impl PlanReceipt {
+    pub fn lookups(&self) -> usize {
+        self.lookups
+    }
+    pub fn affected_rows(&self) -> usize {
+        self.inserts
+    }
+    pub fn completed(&self) -> usize {
+        self.lookups + self.inserts
+    }
+}
 /// No Debug/Display or plaintext getter. Host must supply an approved secret.
 pub struct Password(Vec<u8>);
 impl Password {
@@ -503,7 +663,8 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 mod native;
 #[cfg(feature = "libpq")]
 pub use native::{
-    begin_read_insert, begin_write, read, write_pair, ReadInsertTransaction, WriteTransaction,
+    begin_read_insert, begin_transaction_plan, begin_write, read, write_pair, OwnedTransactionPlan,
+    ReadInsertTransaction, WriteTransaction,
 };
 
 #[cfg(test)]
@@ -529,6 +690,73 @@ mod tests {
         assert!(Password::new(b"abc\0").is_err());
         assert!(Password::new(&vec![b'x'; 4097]).is_err());
         assert!(Password::new(b"test").is_ok());
+    }
+    #[test]
+    fn ordered_approval_bounds_kind_identity_and_snapshot() {
+        use PlanApprovalError as A;
+        use StepSpec::*;
+        let source = include_str!("../../../examples/postgresql_transaction_plan/ledger.xeo");
+        let schema = parse_schema(source).unwrap();
+        // Only approval metadata inspected: no certificate parsing or network.
+        let folder = std::env::temp_dir().join(format!("xeo-plan-approval-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("ca");
+        std::fs::write(&path, b"not a real CA; approval-only test").unwrap();
+        let path = path.canonicalize().unwrap();
+        let approve = |steps: &[StepSpec<'_>]| {
+            ApprovedTransactionPlan::new(55433, "fixture", "writer", &path, &schema, steps)
+        };
+        assert!(matches!(approve(&[]), Err(A::Length)));
+        assert!(matches!(approve(&[Lookup("obtain_rate")]), Err(A::Length)));
+        assert!(matches!(
+            approve(&[Lookup("obtain_rate"); 17]),
+            Err(A::Length)
+        ));
+        assert!(matches!(
+            approve(&[Lookup("obtain_rate"), Lookup("obtain_rate")]),
+            Err(A::RequiresMixedKinds)
+        ));
+        assert!(matches!(
+            approve(&[Insert("add_invoice"), Insert("add_journal")]),
+            Err(A::RequiresMixedKinds)
+        ));
+        assert!(matches!(
+            approve(&[Lookup("add_invoice"), Insert("add_journal")]),
+            Err(A::UnknownStep {
+                step: 1,
+                kind: StepKind::Lookup
+            })
+        ));
+        assert!(matches!(
+            approve(&[Lookup("obtain_rate"), Insert("obtain_invoice")]),
+            Err(A::UnknownStep {
+                step: 2,
+                kind: StepKind::Insert
+            })
+        ));
+        let mut specs = vec![Lookup("obtain_rate"); 15];
+        specs.push(Insert("add_invoice"));
+        let p = approve(&specs).unwrap();
+        assert_eq!(p.len(), 16);
+        assert!(!p.is_empty());
+        assert_eq!(p.step_kind(0), Some(StepKind::Lookup));
+        assert_eq!(p.step_kind(15), Some(StepKind::Insert));
+        assert_eq!(p.step_kind(16), None);
+        // Names and plan positions are frozen irrespective of caller changes.
+        specs[0] = Insert("add_journal");
+        assert_eq!(p.step_kind(0), Some(StepKind::Lookup));
+        // Prove exact private plan snapshots, including repeated positions.
+        match (&p.steps[0], &p.steps[14], &p.steps[15]) {
+            (PlanStep::Lookup(a), PlanStep::Lookup(b), PlanStep::Insert(c)) => {
+                assert_eq!(a.name(), "obtain_rate");
+                assert_eq!(a.sql(), b.sql());
+                assert_eq!(c.name(), "add_invoice")
+            }
+            _ => panic!("wrong ordered snapshot"),
+        }
+        drop(schema);
+        assert_eq!(p.step_kind(15), Some(StepKind::Insert));
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[cfg(feature = "libpq")]
     #[test]

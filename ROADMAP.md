@@ -42,6 +42,7 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.31: Staged native inner rollback catch | **Complete (experimental)** | Exact ordered native phases, actual owned rollback-only host handle, caught second error cannot commit, healthy final request required, distinct IPC and DB outcomes |
 | 0.32: Owned serializable lookup/INSERT | **Complete (experimental)** | Distinct compiler-sealed typed lookup, exact mixed approval, actual PostgreSQL SERIALIZABLE READ WRITE, checked dynamic value binding, observed SSI rejection and rollback-only behavior |
 | 0.33: Native typed read-to-write calculation | **Complete (experimental)** | Real compiled nominal arithmetic from actual lookup, checked dynamic INSERT value in same owned transaction, rollback on trap, actual SSI and lost-receipt tests |
+| 0.34: General bounded ordered owned transaction plan | **Complete (experimental)** | Real 2–16 exact sealed operations and repeated lookup, read-your-own-write, per-step sticky failures and exact all-steps commit |
 | Native Xeo PostgreSQL | Next / planned | General typed reads/writes, query expressions and calls, application capabilities, mandatory owned transaction scopes and broader DML, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

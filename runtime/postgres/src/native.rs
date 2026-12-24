@@ -849,6 +849,35 @@ impl From<Error> for MixedFailure {
         Self::LookupResult(e)
     }
 }
+fn required_lookup(
+    connection: &Connection,
+    lookup: &xeo_compiler::db::Lookup,
+    params: &[TypedValue],
+) -> std::result::Result<TypedValue, MixedFailure> {
+    let want = lookup.parameters();
+    if params.len() != want.len() {
+        return Err(MixedFailure::LookupBinding(Error::ParameterCount));
+    }
+    for (p, w) in params.iter().zip(want) {
+        if p.ty != w.ty {
+            return Err(MixedFailure::LookupBinding(Error::ParameterType));
+        }
+        if !p.value.fits(&w.ty) {
+            return Err(MixedFailure::LookupBinding(Error::ParameterValue));
+        }
+    }
+    let mut rows =
+        connection.query_mixed(&lookup.sql(), want, lookup.projection(), true, params)?;
+    let row = rows.pop().ok_or(MixedFailure::RequiredRowMissing)?;
+    let cell = row
+        .into_iter()
+        .next()
+        .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+    let value = cell
+        .value
+        .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+    TypedValue::new(&cell.ty, value).map_err(MixedFailure::LookupResult)
+}
 type MixedResult<T> = std::result::Result<T, MixedError>;
 enum MixedState {
     Active {
@@ -876,11 +905,12 @@ pub struct ReadInsertTransaction {
     insert: Insert,
     state: MixedState,
 }
-pub fn begin_read_insert(
-    approved: &ApprovedReadInsert,
+fn begin_serializable(
+    endpoint: &ApprovedLoopback,
     password: &Password,
-) -> MixedResult<ReadInsertTransaction> {
-    let c = Connection::connect_mode(&approved.endpoint, password, "xeo-experimental-read-insert")
+    application_name: &str,
+) -> MixedResult<Connection> {
+    let c = Connection::connect_mode(endpoint, password, application_name)
         .map_err(MixedError::Connect)?;
     let mut begun = false;
     let result = (|| {
@@ -891,13 +921,21 @@ pub fn begin_read_insert(
         }
         c.transaction_mode(b"off")?;
         c.check_setting(b"SHOW transaction_isolation\0", b"serializable")?;
-        c.restricted_role(&approved.endpoint)
+        c.restricted_role(endpoint)
     })();
     if result.is_err() {
         return Err(MixedError::Begin {
             cleanup_confirmed: c.rollback(begun).is_ok(),
         });
     }
+
+    Ok(c)
+}
+pub fn begin_read_insert(
+    approved: &ApprovedReadInsert,
+    password: &Password,
+) -> MixedResult<ReadInsertTransaction> {
+    let c = begin_serializable(&approved.endpoint, password, "xeo-experimental-read-insert")?;
     Ok(ReadInsertTransaction {
         lookup: approved.lookup.clone(),
         insert: approved.insert.clone(),
@@ -971,34 +1009,7 @@ impl ReadInsertTransaction {
                 if connection.status() != PQTRANS_INTRANS {
                     return Err(MixedFailure::InvalidState);
                 }
-                let want = self.lookup.parameters();
-                if params.len() != want.len() {
-                    return Err(MixedFailure::LookupBinding(Error::ParameterCount));
-                }
-                for (p, w) in params.iter().zip(want) {
-                    if p.ty != w.ty {
-                        return Err(MixedFailure::LookupBinding(Error::ParameterType));
-                    }
-                    if !p.value.fits(&w.ty) {
-                        return Err(MixedFailure::LookupBinding(Error::ParameterValue));
-                    }
-                }
-                let mut rows = connection.query_mixed(
-                    &self.lookup.sql(),
-                    want,
-                    self.lookup.projection(),
-                    true,
-                    params,
-                )?;
-                let row = rows.pop().ok_or(MixedFailure::RequiredRowMissing)?;
-                let cell = row
-                    .into_iter()
-                    .next()
-                    .ok_or(MixedFailure::LookupResult(Error::Decode))?;
-                let value = cell
-                    .value
-                    .ok_or(MixedFailure::LookupResult(Error::Decode))?;
-                TypedValue::new(&cell.ty, value).map_err(MixedFailure::LookupResult)
+                required_lookup(connection, &self.lookup, params)
             })(),
         };
         match result {
@@ -1087,6 +1098,230 @@ impl ReadInsertTransaction {
                     Ok(RollbackReceipt { _confirmed: () })
                 } else {
                     Err(MixedError::ExplicitRollbackFailed)
+                }
+            }
+        }
+    }
+}
+type PlanResult<T> = std::result::Result<T, PlanError>;
+enum PlanState {
+    Active {
+        connection: Connection,
+        completed: usize,
+    },
+    Failed {
+        completed: usize,
+        failure: PlanFailure,
+        rollback: RollbackCertainty,
+    },
+}
+/// Move-only owner of a single actual serializable transaction. No cloning,
+/// arbitrary queries, skipped steps or revived failed connection.
+/// ```compile_fail
+/// use xeo_postgres::OwnedTransactionPlan;
+/// fn duplicate(t:&OwnedTransactionPlan)->OwnedTransactionPlan{t.clone()}
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::OwnedTransactionPlan;
+/// fn consumed(t:OwnedTransactionPlan){let _=t.commit();let _=t.completed();}
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::OwnedTransactionPlan;
+/// fn consumed(mut t:OwnedTransactionPlan){let _=t.rollback();let _=t.lookup_next(&[]);}
+/// ```
+pub struct OwnedTransactionPlan {
+    steps: Vec<PlanStep>,
+    state: PlanState,
+}
+pub fn begin_transaction_plan(
+    approved: &ApprovedTransactionPlan,
+    password: &Password,
+) -> PlanResult<OwnedTransactionPlan> {
+    let c = begin_serializable(
+        &approved.endpoint,
+        password,
+        "xeo-experimental-transaction-plan",
+    )
+    .map_err(|e| match e {
+        MixedError::Connect(e) => PlanError::Connect(e),
+        MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
+        _ => unreachable!("private begin returns only connection or begin errors"),
+    })?;
+    Ok(OwnedTransactionPlan {
+        steps: approved.steps.clone(),
+        state: PlanState::Active {
+            connection: c,
+            completed: 0,
+        },
+    })
+}
+impl OwnedTransactionPlan {
+    pub fn completed(&self) -> usize {
+        match &self.state {
+            PlanState::Active { completed, .. } | PlanState::Failed { completed, .. } => *completed,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+    pub fn rollback_status(&self) -> Option<RollbackCertainty> {
+        match &self.state {
+            PlanState::Active { .. } => None,
+            PlanState::Failed { rollback, .. } => Some(*rollback),
+        }
+    }
+    fn failure(&self, attempted: StepKind, reason: MixedFailure) -> PlanFailure {
+        let completed = self.completed();
+        PlanFailure {
+            step: completed + 1,
+            expected: self.steps.get(completed).map(PlanStep::kind),
+            attempted: Some(attempted),
+            reason,
+        }
+    }
+    fn poison(&mut self, failure: PlanFailure) -> PlanError {
+        let completed = self.completed();
+        let old = std::mem::replace(
+            &mut self.state,
+            PlanState::Failed {
+                completed,
+                failure,
+                rollback: RollbackCertainty::Unconfirmed,
+            },
+        );
+        let rollback = match old {
+            PlanState::Active { connection, .. } => confirmed_rollback(&connection),
+            PlanState::Failed {
+                failure, rollback, ..
+            } => {
+                self.state = PlanState::Failed {
+                    completed,
+                    failure,
+                    rollback,
+                };
+                return PlanError::RollbackOnly { failure, rollback };
+            }
+        };
+        self.state = PlanState::Failed {
+            completed,
+            failure,
+            rollback,
+        };
+        PlanError::Operation { failure, rollback }
+    }
+    fn checked_step<T>(
+        &mut self,
+        kind: StepKind,
+        work: impl FnOnce(&Connection, &PlanStep) -> std::result::Result<T, MixedFailure>,
+    ) -> PlanResult<T> {
+        let r = match &self.state {
+            PlanState::Failed {
+                failure, rollback, ..
+            } => {
+                return Err(PlanError::RollbackOnly {
+                    failure: *failure,
+                    rollback: *rollback,
+                })
+            }
+            PlanState::Active {
+                connection,
+                completed,
+            } => match self.steps.get(*completed) {
+                Some(step) if step.kind() == kind => {
+                    if connection.status() == PQTRANS_INTRANS {
+                        work(connection, step)
+                    } else {
+                        Err(MixedFailure::InvalidState)
+                    }
+                }
+                _ => Err(MixedFailure::OutOfOrder),
+            },
+        };
+        match r {
+            Ok(v) => {
+                if let PlanState::Active { completed, .. } = &mut self.state {
+                    *completed += 1
+                }
+                Ok(v)
+            }
+            Err(reason) => {
+                let failure = self.failure(kind, reason);
+                Err(self.poison(failure))
+            }
+        }
+    }
+    pub fn lookup_next(&mut self, params: &[TypedValue]) -> PlanResult<TypedValue> {
+        self.checked_step(StepKind::Lookup, |c, step| match step {
+            PlanStep::Lookup(p) => required_lookup(c, p, params),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    pub fn insert_next(&mut self, params: &[TypedValue]) -> PlanResult<()> {
+        self.checked_step(StepKind::Insert, |c, step| match step {
+            PlanStep::Insert(p) => bind_insert(p, params)
+                .map_err(MixedFailure::InsertBinding)
+                .and_then(|b| c.insert_mixed(&b)),
+            _ => Err(MixedFailure::OutOfOrder),
+        })
+    }
+    pub fn commit(self) -> PlanResult<PlanReceipt> {
+        match self.state {
+            PlanState::Failed {
+                failure, rollback, ..
+            } => Err(PlanError::RollbackOnly { failure, rollback }),
+            PlanState::Active {
+                connection,
+                completed,
+            } => {
+                if completed != self.steps.len() {
+                    return Err(PlanError::Incomplete {
+                        completed,
+                        expected: self.steps.len(),
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.status() != PQTRANS_INTRANS {
+                    return Err(PlanError::Operation {
+                        failure: PlanFailure {
+                            step: completed + 1,
+                            expected: None,
+                            attempted: None,
+                            reason: MixedFailure::InvalidState,
+                        },
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.command(b"COMMIT\0", b"COMMIT").is_err()
+                    || connection.status() != PQTRANS_IDLE
+                {
+                    let _ = connection.rollback(false);
+                    return Err(PlanError::CommitUnknown);
+                }
+                let lookups = self
+                    .steps
+                    .iter()
+                    .filter(|s| s.kind() == StepKind::Lookup)
+                    .count();
+                Ok(PlanReceipt {
+                    lookups,
+                    inserts: completed - lookups,
+                })
+            }
+        }
+    }
+    pub fn rollback(self) -> PlanResult<RollbackReceipt> {
+        match self.state {
+            PlanState::Failed {
+                failure, rollback, ..
+            } => Err(PlanError::RollbackOnly { failure, rollback }),
+            PlanState::Active { connection, .. } => {
+                if confirmed_rollback(&connection) == RollbackCertainty::Confirmed {
+                    Ok(RollbackReceipt { _confirmed: () })
+                } else {
+                    Err(PlanError::ExplicitRollbackFailed)
                 }
             }
         }
