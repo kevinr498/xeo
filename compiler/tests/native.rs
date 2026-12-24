@@ -1009,3 +1009,64 @@ fn private_arena_integrity_and_payload_clear_are_native() {
     assert!(out.status.success());
     assert_eq!(out.stdout, b"42\n");
 }
+
+#[test]
+fn native_typed_exceptions_propagate_and_restore_partial_expression_stack() {
+    let src = r#"import std.io
+        type First=distinct Int
+        type Second=distinct String
+        type Flag=distinct Bool
+        struct P{x:Int}
+        fn mark(n:Int)->Int{io.println(n) return n}
+        fn fail(n:Int)->Int throws First{io.println(n) throw First(n+10)}
+        fn sink(a:Int,b:Int,c:Int)->Int{io.println("sink") return a+b+c}
+        fn cascade(n:Int)->Int throws First{
+            if n==0{return fail(5)}
+            return 100 + cascade(n-1)
+        }
+        fn choose(flag:Bool)->Int throws First,Second{
+            if flag{throw Second("second")}
+            return 42
+        }
+        fn unit(flag:Bool) throws Flag{if flag{throw Flag(true)}}
+        fn generic<T>(e:T) throws T{throw e}
+        fn nested()->First throws Second{throw Second("payload")}
+        fn wrap() throws First,Second{throw nested()}
+        fn aggregate()->P{try{return P(x:fail(7))}catch First as e{return P(x:unwrap(e))}}
+        fn main(){
+            try{let x=sink(mark(1),10+fail(2),mark(3)) io.println(x)}
+            catch First as e{io.println(unwrap(e))}
+            io.println(sink(1,2,3))
+            try{let x=cascade(4)}catch First as e{io.println(unwrap(e))}
+            try{let x=choose(false) io.println(x)}catch First{}catch Second{}
+            try{try{let x=choose(true)}catch Second as e{io.println(unwrap(e)) throw e}}catch First{}catch Second as e{io.println(unwrap(e))}
+            try{unit(false) io.println("unit ok") unit(true)}catch Flag as e{io.println(unwrap(e))}
+            try{generic::<First>(First(99))}catch First as e{io.println(unwrap(e))}
+            try{wrap()}catch First{io.println("wrong")}catch Second as e{io.println(unwrap(e))}
+            let p=aggregate()
+            io.println(p.x)
+            try{let x=false && fail(99)>0 io.println(x)}catch First{io.println("wrong")}
+            io.println("done")
+        }"#;
+    let out = run(src);
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(out.stdout,b"1\n2\n12\nsink\n6\n5\n15\n42\nsecond\nsecond\nunit ok\ntrue\n99\npayload\n7\n17\nfalse\ndone\n");
+}
+#[test]
+fn fatal_traps_are_not_caught_as_recoverable_errors() {
+    let src="import std.io type E=distinct Int fn maybe() throws E{} fn main(){try{let n=1/0 maybe()}catch E{io.println(\"wrong\")}}";
+    let out = run(src);
+    assert_eq!(out.status.code(), Some(70));
+    assert!(out.stdout.is_empty());
+}
+#[test]
+fn exceptional_epilogue_rejects_invalid_native_tag() {
+    let src="import std.io type E=distinct Int fn fail() throws E{throw E(42)} fn main(){try{fail()}catch E as e{io.println(unwrap(e))}}";
+    let (_, asm) = assembly(src).unwrap();
+    assert_eq!(asm.matches("  mov rdx, 1").count(), 1);
+    let corrupted = asm.replacen("  mov rdx, 1", "  mov rdx, 99", 1);
+    let out = run_asm(&corrupted);
+    assert_eq!(out.status.signal(), Some(4));
+    assert!(out.stdout.is_empty());
+    assert_eq!(run(src).stdout, b"42\n");
+}

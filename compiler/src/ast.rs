@@ -108,6 +108,11 @@ pub struct Stmt {
 }
 #[derive(Debug, Clone)]
 pub enum StmtKind {
+    Throw(Expr),
+    Try {
+        body: Vec<Stmt>,
+        catches: Vec<CatchArm>,
+    },
     Bind {
         name: String,
         mutable: bool,
@@ -137,6 +142,13 @@ pub enum StmtKind {
     },
 }
 #[derive(Debug, Clone)]
+pub struct CatchArm {
+    pub error: TypeRef,
+    pub binding: Option<(String, Span)>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     // None is by-value; Some(false) is shared, Some(true) exclusive.
@@ -150,6 +162,7 @@ pub struct Function {
     pub type_params: Vec<(String, Span)>,
     pub args: Vec<Param>,
     pub result: TypeRef,
+    pub throws: Vec<TypeRef>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }

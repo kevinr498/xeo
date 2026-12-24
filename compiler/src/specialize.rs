@@ -388,8 +388,15 @@ impl Expander {
                     }
                     self.expression(init, subst, depth)?;
                 }
-                StmtKind::Assign { value, .. } | StmtKind::Expr(value) => {
+                StmtKind::Throw(value) | StmtKind::Assign { value, .. } | StmtKind::Expr(value) => {
                     self.expression(value, subst, depth)?
+                }
+                StmtKind::Try { body, catches } => {
+                    self.statements(body, subst, depth)?;
+                    for catch in catches {
+                        self.ty(&mut catch.error, subst, depth)?;
+                        self.statements(&mut catch.body, subst, depth)?;
+                    }
                 }
                 StmtKind::Return(value) => {
                     if let Some(v) = value {
@@ -423,6 +430,9 @@ impl Expander {
             self.ty(&mut arg.ty, subst, depth)?;
         }
         self.ty(&mut f.result, subst, depth)?;
+        for error in &mut f.throws {
+            self.ty(error, subst, depth)?;
+        }
         self.statements(&mut f.body, subst, depth)
     }
 }

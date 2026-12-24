@@ -24,6 +24,14 @@ pub fn generate(program: &ir::Program) -> String {
         scratch_end: 0,
         hidden_return: None,
         arena_used: false,
+        throwing: program
+            .functions
+            .iter()
+            .map(|f| !f.throws.is_empty())
+            .collect(),
+        exception_target: None,
+        exception_exit: None,
+        current_throws: false,
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
@@ -121,6 +129,10 @@ struct Generator {
     scratch_end: usize,
     hidden_return: Option<usize>,
     arena_used: bool,
+    throwing: Vec<bool>,
+    exception_target: Option<String>,
+    exception_exit: Option<String>,
+    current_throws: bool,
 }
 impl Generator {
     fn emit(&mut self, s: &str) {
@@ -185,6 +197,13 @@ impl Generator {
     fn function(&mut self, id: usize, f: &ir::Function) {
         self.depth = 0;
         self.exit = self.label();
+        self.current_throws = !f.throws.is_empty();
+        self.exception_exit = if self.current_throws {
+            Some(self.label())
+        } else {
+            None
+        };
+        self.exception_target = self.exception_exit.clone();
         self.hidden_return = if f.result.aggregate() {
             Some(f.locals)
         } else {
@@ -232,7 +251,10 @@ impl Generator {
         }
         self.stmts(&f.body);
         if f.result == Type::Unit {
-            self.emit("xor eax, eax")
+            self.emit("xor eax, eax");
+            if self.current_throws {
+                self.emit("xor edx, edx");
+            }
         } else {
             self.emit("ud2")
         }
@@ -247,6 +269,18 @@ impl Generator {
         }
         self.emit("leave");
         self.emit("ret");
+        if let Some(exception_exit) = self.exception_exit.clone() {
+            self.mark(&exception_exit);
+            let valid = self.label();
+            for tag in &f.throws {
+                self.emit(&format!("cmp rdx, {tag}"));
+                self.emit(&format!("je {valid}"));
+            }
+            self.emit("ud2");
+            self.mark(&valid);
+            self.emit("leave");
+            self.emit("ret");
+        }
         assert_eq!(self.depth, 0, "internal unbalanced expression stack");
         assert_eq!(
             self.scratch_next, self.scratch_end,
@@ -264,9 +298,55 @@ impl Generator {
         self.call(".Larena_extract");
         self.mark(&skip);
     }
+    // Exception jumps leave the ordinary typed expression evaluation path.
+    // All transient machine-stack operands are discarded. Catch blocks and
+    // exceptional function epilogues are always statement-level depth zero.
+    fn exception_jump(&mut self) {
+        if self.depth > 0 {
+            self.emit(&format!("add rsp, {}", self.depth * 8));
+        }
+        if let Some(target) = self.exception_target.clone() {
+            self.emit(&format!("jmp {target}"));
+        } else {
+            self.emit("ud2");
+        }
+    }
     fn stmts(&mut self, stmts: &[ir::Stmt]) {
         for s in stmts {
             match s {
+                ir::Stmt::Throw(tag, value) => {
+                    self.expr(value);
+                    self.emit(&format!("mov rdx, {tag}"));
+                    self.exception_jump();
+                }
+                ir::Stmt::Try(body, catches) => {
+                    assert_eq!(self.depth, 0);
+                    let handler = self.label();
+                    let end = self.label();
+                    let outer = self.exception_target.replace(handler.clone());
+                    self.stmts(body);
+                    self.emit(&format!("jmp {end}"));
+                    self.exception_target = outer;
+                    self.mark(&handler);
+                    let labels = catches.iter().map(|_| self.label()).collect::<Vec<_>>();
+                    for (c, label) in catches.iter().zip(&labels) {
+                        self.emit(&format!("cmp rdx, {}", c.tag));
+                        self.emit(&format!("je {label}"));
+                    }
+                    self.exception_jump();
+                    for (c, label) in catches.iter().zip(&labels) {
+                        self.mark(label);
+                        if let Some(slot) = c.binding {
+                            self.emit(&format!(
+                                "mov QWORD PTR {}, rax",
+                                Self::frame_mem(slot, 1, 0)
+                            ));
+                        }
+                        self.stmts(&c.body);
+                        self.emit(&format!("jmp {end}"));
+                    }
+                    self.mark(&end);
+                }
                 ir::Stmt::Store(slot, e) => {
                     self.expr(e);
                     if e.ty.arena() {
@@ -331,6 +411,9 @@ impl Generator {
                     } else {
                         self.emit("xor eax, eax")
                     };
+                    if self.current_throws {
+                        self.emit("xor edx, edx");
+                    }
                     self.emit(&format!("jmp {}", self.exit))
                 }
                 ir::Stmt::If(c, y, n) => {
@@ -615,6 +698,13 @@ impl Generator {
                     ))
                 }
                 self.call(&format!(".Lfn{id}"));
+                if self.throwing[*id] {
+                    let success = self.label();
+                    self.emit("test rdx, rdx");
+                    self.emit(&format!("jz {success}"));
+                    self.exception_jump();
+                    self.mark(&success);
+                }
                 if let Some(slot) = result {
                     self.emit(&format!(
                         "lea rax, {}",

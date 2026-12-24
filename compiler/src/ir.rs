@@ -16,6 +16,7 @@ pub struct Function {
     pub name: String,
     pub args: Vec<Type>,
     pub result: Type,
+    pub throws: Vec<usize>,
     // Total qword count, not variable count.
     pub locals: usize,
     pub scratch: usize,
@@ -62,6 +63,8 @@ pub enum ExprKind {
 }
 #[derive(Debug, Clone)]
 pub enum Stmt {
+    Throw(usize, Expr),
+    Try(Vec<Stmt>, Vec<CatchArm>),
     Store(usize, Expr),
     StoreRef(usize, Expr),
     DropArenaSlots(Vec<usize>),
@@ -72,6 +75,12 @@ pub enum Stmt {
     Match(Expr, Vec<MatchArm>),
 }
 
+#[derive(Debug, Clone)]
+pub struct CatchArm {
+    pub tag: usize,
+    pub binding: Option<usize>,
+    pub body: Vec<Stmt>,
+}
 #[derive(Debug, Clone)]
 pub struct PayloadBind {
     pub slot: usize,
@@ -131,6 +140,14 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
         .map(|s| match s {
             Stmt::Store(_, e) | Stmt::StoreRef(_, e) | Stmt::Expr(e) => expr(e),
             Stmt::DropArenaSlots(_) => 0,
+            Stmt::Throw(_, e) => expr(e),
+            Stmt::Try(body, catches) => {
+                scratch_words(body)
+                    + catches
+                        .iter()
+                        .map(|c| scratch_words(&c.body))
+                        .sum::<usize>()
+            }
             Stmt::Return(e) => e.as_ref().map(expr).unwrap_or(0),
             Stmt::If(c, a, b) => expr(c) + scratch_words(a) + scratch_words(b),
             Stmt::While(c, b) => expr(c) + scratch_words(b),

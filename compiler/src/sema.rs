@@ -47,6 +47,7 @@ struct Signature {
     index: usize,
     args: Vec<Type>,
     ret: Type,
+    throws: Vec<usize>,
 }
 #[derive(Clone)]
 struct Local {
@@ -303,6 +304,16 @@ fn resolve_fields(
     }
     Ok((words, layout_depth, fields))
 }
+fn uses_exceptions(stmts: &[ast::Stmt]) -> bool {
+    use ast::StmtKind as S;
+    stmts.iter().any(|s| match &s.kind {
+        S::Try { .. } | S::Throw(_) => true,
+        S::If { yes, no, .. } => uses_exceptions(yes) || uses_exceptions(no),
+        S::While { body, .. } => uses_exceptions(body),
+        S::Match { arms, .. } => arms.iter().any(|a| uses_exceptions(&a.body)),
+        _ => false,
+    })
+}
 pub fn lower(p: &ast::Program) -> Result<ir::Program> {
     let mut nominals = Nominals::new();
     for d in &p.distinct {
@@ -421,6 +432,15 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             1,
         )?;
     }
+    let exception_mode = p
+        .functions
+        .iter()
+        .any(|f| !f.throws.is_empty() || uses_exceptions(&f.body));
+    let error_tags: BTreeMap<String, usize> = nominals
+        .keys()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i + 1))
+        .collect();
     let mut signatures = BTreeMap::new();
     for (index, f) in p.functions.iter().enumerate() {
         if f.args.len() > 6 {
@@ -477,10 +497,58 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             ));
         }
         let ret = resolve_type(&f.result, &nominals, &layouts)?;
+        if exception_mode
+            && (ret.affine()
+                || args
+                    .iter()
+                    .any(|t| t.affine() || matches!(t, Type::Reference { .. })))
+        {
+            return Err(Diagnostic::new("EXC-004","exception-enabled source cannot use affine owners or reference parameters in this milestone",f.span.clone()));
+        }
+        let mut throws = Vec::new();
+        for error in &f.throws {
+            let tag = *error_tags.get(&error.name).ok_or_else(|| {
+                Diagnostic::new(
+                    "EXC-001",
+                    format!(
+                        "declared error '{}' must be a distinct scalar nominal type",
+                        error.name
+                    ),
+                    error.span.clone(),
+                )
+            })?;
+            if throws.contains(&tag) {
+                return Err(Diagnostic::new(
+                    "EXC-001",
+                    "duplicate declared error",
+                    error.span.clone(),
+                ));
+            }
+            throws.push(tag);
+        }
+        if !throws.is_empty() && ret.aggregate() {
+            return Err(Diagnostic::new(
+                "EXC-004",
+                "throwing functions currently require a scalar or Unit result",
+                f.span.clone(),
+            ));
+        }
+        if f.name == "main" && !throws.is_empty() {
+            return Err(Diagnostic::new(
+                "EXC-001",
+                "main must handle all recoverable exceptions",
+                f.span.clone(),
+            ));
+        }
         if ret.aggregate() && args.len() > 5 {
             return Err(Diagnostic::new("TYPE-003","aggregate-returning functions support at most five explicit parameters (hidden result register)",f.span.clone()));
         }
-        let signature = Signature { index, args, ret };
+        let signature = Signature {
+            index,
+            args,
+            ret,
+            throws,
+        };
         if signatures.insert(f.name.clone(), signature).is_some() {
             return Err(Diagnostic::new(
                 "NAME-002",
@@ -517,11 +585,36 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             arena_slots: Vec::new(),
             slots: 0,
             ret: sig.ret.clone(),
+            exception_mode,
+            error_tags: &error_tags,
+            effects: BTreeSet::new(),
         };
         for (param, ty) in f.args.iter().zip(&sig.args) {
             checker.declare(&param.name, ty.clone(), false, &param.span)?;
         }
         let (body, returns) = checker.block(&f.body, false)?;
+        let unhandled = checker
+            .effects
+            .iter()
+            .filter(|tag| !sig.throws.contains(tag))
+            .copied()
+            .collect::<Vec<_>>();
+        if !unhandled.is_empty() {
+            let names = error_tags
+                .iter()
+                .filter(|(_, tag)| unhandled.contains(tag))
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>();
+            return Err(Diagnostic::new(
+                "EXC-002",
+                format!(
+                    "function '{}' has undeclared recoverable error(s): {}",
+                    f.name,
+                    names.join(", ")
+                ),
+                f.span.clone(),
+            ));
+        }
         if sig.ret != Type::Unit && !returns {
             return Err(Diagnostic::new(
                 "TYPE-006",
@@ -540,6 +633,7 @@ pub fn lower(p: &ast::Program) -> Result<ir::Program> {
             name: f.name.clone(),
             args: sig.args.clone(),
             result: sig.ret.clone(),
+            throws: sig.throws.clone(),
             locals: checker.slots,
             scratch,
             arena_slots: checker.arena_slots,
@@ -562,9 +656,19 @@ struct Checker<'a> {
     arena_slots: Vec<usize>,
     slots: usize,
     ret: Type,
+    exception_mode: bool,
+    error_tags: &'a BTreeMap<String, usize>,
+    effects: BTreeSet<usize>,
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
+        if self.exception_mode && (ty.affine() || matches!(ty, Type::Reference { .. })) {
+            return Err(Diagnostic::new(
+                "EXC-004",
+                "affine owners/references are unsupported in exception-enabled source",
+                span.clone(),
+            ));
+        }
         if matches!(
             name,
             "Optional"
@@ -689,6 +793,71 @@ impl Checker<'_> {
         use ast::StmtKind as S;
         use ir::Stmt as I;
         Ok(match &s.kind {
+            S::Throw(value) => {
+                let v = self.expr(value)?;
+                let Type::Nominal { name, .. } = &v.ty else {
+                    return Err(Diagnostic::new(
+                        "EXC-001",
+                        "throw requires a distinct scalar nominal error value",
+                        value.span.clone(),
+                    ));
+                };
+                let tag = self.error_tags[name];
+                self.effects.insert(tag);
+                (I::Throw(tag, v), true)
+            }
+            S::Try { body, catches } => {
+                let outer = std::mem::take(&mut self.effects);
+                let (protected, body_terminal) = self.block(body, true)?;
+                let protected_effects = std::mem::replace(&mut self.effects, outer);
+                let mut caught = BTreeSet::new();
+                let mut handlers = Vec::new();
+                let mut terminal = body_terminal;
+                for catch in catches {
+                    let tag = *self.error_tags.get(&catch.error.name).ok_or_else(|| {
+                        Diagnostic::new(
+                            "EXC-001",
+                            "catch requires a distinct scalar nominal error type",
+                            catch.error.span.clone(),
+                        )
+                    })?;
+                    if !caught.insert(tag) {
+                        return Err(Diagnostic::new(
+                            "EXC-003",
+                            "duplicate typed catch",
+                            catch.span.clone(),
+                        ));
+                    }
+                    if !protected_effects.contains(&tag) {
+                        return Err(Diagnostic::new(
+                            "EXC-003",
+                            format!(
+                                "catch for '{}' cannot occur in protected block",
+                                catch.error.name
+                            ),
+                            catch.span.clone(),
+                        ));
+                    }
+                    self.scopes.push(HashMap::new());
+                    let binding = if let Some((name, span)) = &catch.binding {
+                        let ty = resolve_type(&catch.error, self.nominals, self.layouts)?;
+                        Some(self.declare(name, ty, false, span)?)
+                    } else {
+                        None
+                    };
+                    let (handler, returns) = self.block(&catch.body, false)?;
+                    self.pop_scope_arena();
+                    terminal &= returns;
+                    handlers.push(ir::CatchArm {
+                        tag,
+                        binding,
+                        body: handler,
+                    });
+                }
+                self.effects
+                    .extend(protected_effects.difference(&caught).copied());
+                (I::Try(protected, handlers), terminal)
+            }
             S::Bind {
                 name,
                 mutable,
@@ -1150,6 +1319,9 @@ impl Checker<'_> {
                 unreachable!("generic calls must be specialized before semantic analysis")
             }
             A::Call(name, args) => {
+                if self.exception_mode&&matches!(name.as_str(),"own"|"take"|"allocate"|"extract"|"drop"){
+                    return Err(Diagnostic::new("EXC-004","affine/arena operations are unsupported in exception-enabled source",expr.span.clone()));
+                }
                 if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)?.map(|(n,l,v)|(n.to_owned(),l.clone(),v.clone())) {
                     if !variant.fields.is_empty() || !args.is_empty() {
                         return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));
@@ -1318,6 +1490,7 @@ impl Checker<'_> {
                             }
                         }
                     }
+                    self.effects.extend(sig.throws.iter().copied());
                     (sig.ret.clone(), I::Call(sig.index, values))
                 }
             }

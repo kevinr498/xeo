@@ -1,0 +1,26 @@
+import std.io
+
+type NotFound = distinct UInt64
+type InvalidRequest = distinct String
+
+fn lookup(id: UInt64) -> String throws NotFound, InvalidRequest {
+    if id == 0 {
+        throw InvalidRequest("Invalid customer ID")
+    }
+    if id != 42 {
+        throw NotFound(id)
+    }
+    return "Ada"
+}
+
+fn main() {
+    try {
+        io.println(lookup(42))
+        io.println(lookup(99))
+    } catch NotFound as error {
+        io.println(unwrap(error))
+    } catch InvalidRequest as error {
+        io.println(unwrap(error))
+    }
+    io.println("Finished")
+}

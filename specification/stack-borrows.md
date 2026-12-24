@@ -39,3 +39,5 @@ Diagnostics: BORROW-001 forbidden reference value use, borrow shape, forwarding 
 The [0.9 affine scalar wrappers](affine-values.md) cannot be borrowed, stored in references or reborrowed.
 
 The [0.10 arena owners](native-arena.md) are deliberately excluded from reference parameters and borrowing.
+
+The [0.11 exception mode](typed-exceptions.md) conservatively excludes reference parameters across the whole source until combined effect/borrow safety is implemented.

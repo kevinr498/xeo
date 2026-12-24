@@ -67,3 +67,5 @@ The [0.8 stack borrowing reference](stack-borrows.md) adds generic pointee types
 The [0.9 affine extension](affine-values.md) allows concrete scalar Owned<T> in generic signatures, not Owned<T> as explicit generic type argument.
 
 The [0.10 arena](native-arena.md) allows ArenaBox<T> signatures with eligible scalar T; explicit affine type arguments remain denied.
+
+The [0.11 exception mode](typed-exceptions.md) supports concrete nominal throws/catch type substitution in generic functions; no universal effect inference or generic proof.

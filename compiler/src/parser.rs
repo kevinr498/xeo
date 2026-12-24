@@ -329,6 +329,18 @@ impl Parser {
                 span: start..start,
             }
         };
+        let mut throws = Vec::new();
+        if self.eat(&T::Throws) {
+            loop {
+                throws.push(self.ty()?);
+                if throws.len() > 16 {
+                    return Err(self.err("EXC-001", "at most 16 declared error types"));
+                }
+                if !self.eat(&T::Comma) {
+                    break;
+                }
+            }
+        }
         let body = self.block()?;
         let end = self.tokens[self.i - 1].span.end;
         Ok(Function {
@@ -336,6 +348,7 @@ impl Parser {
             type_params,
             args,
             result,
+            throws,
             body,
             span: start..end,
         })
@@ -389,6 +402,38 @@ impl Parser {
                 annotation,
                 init,
             }
+        } else if self.eat(&T::Throw) {
+            StmtKind::Throw(self.expression(0)?)
+        } else if self.eat(&T::Try) {
+            let body = self.block()?;
+            let mut catches = Vec::new();
+            while self.eat(&T::Catch) {
+                let error = self.ty()?;
+                let start = error.span.start;
+                let binding = if self.eat(&T::As) {
+                    Some(self.name()?)
+                } else {
+                    None
+                };
+                let body = self.block()?;
+                let end = self.tokens[self.i - 1].span.end;
+                catches.push(CatchArm {
+                    error,
+                    binding,
+                    body,
+                    span: start..end,
+                });
+                if catches.len() > 16 {
+                    return Err(self.err("EXC-001", "at most 16 catch arms"));
+                }
+            }
+            if catches.is_empty() {
+                return Err(self.err("EXC-001", "try requires at least one typed catch"));
+            }
+            if self.at(&T::Finally) {
+                return Err(self.err("EXC-001", "finally is not implemented in this milestone"));
+            }
+            StmtKind::Try { body, catches }
         } else if self.eat(&T::Return) {
             // Bare return must be followed by a closing brace or semicolon.
             let value = if self.at(&T::RBrace) || self.at(&T::Semi) {

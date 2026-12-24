@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.10.0 is an experimental console compiler**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.11.0 is an experimental console compiler**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -23,6 +23,7 @@ xeo run examples/generic_aggregates.xeo
 xeo run examples/borrowing.xeo
 xeo run examples/ownership.xeo
 xeo run examples/arena.xeo
+xeo run examples/exceptions.xeo
 ```
 
 The command line supports `xeo check file.xeo`, `xeo build file.xeo`, `xeo run file.xeo`, output `-o path`, and `xeoc file.xeo`. The CLI is a Rust program that invokes GNU assembler and linker at build time. Generated programs are standalone static native ELF executables; no Xeo interpreter, libc or external runtime is required when running them. macOS, Windows, ARM64 and Wasm targets are not implemented.
@@ -46,6 +47,7 @@ fn main() {
 - Shared and exclusive reference parameters permit direct whole-local call borrows, exact typed dereferences and checked exclusive updates. Overlapping argument loans and reference escape are rejected; general ownership, heap and regions remain planned.
 - Explicit affine Owned<T> scalar wrappers support consuming by-value moves, conservative branch/loop availability and reinitialization. Ordinary values remain copyable; no heap ownership or resource destructors yet.
 - ArenaBox<T> owns a real compiler-private scalar cell in a 128-slot native arena, with automatic scope/return release, explicit extraction/drop and runtime integrity/exhaustion checks. No general OS heap or new syscall permissions.
+- Typed recoverable throws, throw, try and catch compile to tagged native control flow with static handled/propagated effects. Finally and exception interaction with references/affine/arena owners remain unsupported; the compiler rejects those whole-source combinations.
 - Explicit std.io authorization for inherited stdout. No arbitrary FFI, general dynamic values or user pointers in this subset.
 - Linux no_new_privs + seccomp-BPF before user main; without std.io, only exit is allowed; with it, stdout fd1 write and exit. This is a very narrow profile, not the requested general port/path/destination/manifest enforcement. Host-selected stdout is trusted. Unsupported imports and detected xeo.toml manifests are rejected rather than ignored.
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
@@ -66,14 +68,15 @@ python3 validation/generic_aggregate_acceptance.py --compiler target/release/xeo
 python3 validation/stack_borrow_acceptance.py --compiler target/release/xeo --report validation/results/stack-borrow.json
 python3 validation/ownership_acceptance.py --compiler target/release/xeo --report validation/results/ownership.json
 python3 validation/arena_acceptance.py --compiler target/release/xeo --report validation/results/arena.json
+python3 validation/exception_acceptance.py --compiler target/release/xeo --report validation/results/exceptions.json
 ```
 
-See [the current verified milestone report](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 
 Follow the [public roadmap](ROADMAP.md) for milestone gates and current status.
 
-General aggregate ownership/regions and heap storage, generic constraints and inference, typed exceptions and effect inference, capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
+General aggregate ownership/regions and heap storage, generic constraints and inference, finally, exception-safe ownership and broader effect inference, capability manifests and enforcement, and real contract verification must be built and soundly tested. Native web static serving follows the minimum security foundation; PostgreSQL drivers, typed queries, migrations, and isolation follow staged actual-database tests. The specifications are commitments and designs, not claims that the broader language is implemented.
 
 Apache-2.0 source license. A public source repository does not imply a stable production release, published namespace registration, or trademark clearance.
