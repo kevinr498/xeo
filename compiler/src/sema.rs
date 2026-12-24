@@ -71,6 +71,7 @@ fn builtin(name: &str) -> bool {
                 | "take"
                 | "ArenaBox"
                 | "HeapBox"
+                | "HeapVec"
                 | "allocate"
                 | "extract"
                 | "drop"
@@ -83,6 +84,34 @@ fn heap_payload(ty: &Type) -> bool {
     ) && (1..=64).contains(&ty.words())
 }
 fn resolve_type(ty: &ast::TypeRef, nominals: &Nominals, layouts: &Layouts) -> Result<Type> {
+    if let Some(inner) = ty
+        .name
+        .strip_prefix("HeapVec<")
+        .and_then(|n| n.strip_suffix('>'))
+    {
+        let base = if let Some(p) = Primitive::from_name(inner) {
+            Type::Primitive(p)
+        } else if let Some(repr) = nominals.get(inner) {
+            Type::Nominal {
+                name: inner.into(),
+                repr: *repr,
+            }
+        } else {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "HeapVec requires exact primitive or distinct integer/Bool payload",
+                ty.span.clone(),
+            ));
+        };
+        if base.heap_vec_descriptor().is_none() {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "HeapVec requires exact primitive or distinct integer/Bool payload",
+                ty.span.clone(),
+            ));
+        }
+        return Ok(Type::HeapVec(Box::new(base)));
+    }
     if let Some(inner) = ty
         .name
         .strip_prefix("HeapBox<")
@@ -412,6 +441,9 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         ));
     }
     let mut heap_used = false;
+    let mut heap_access = false;
+    let mut heap_vec = false;
+    let mut heap_vec_alloc = false;
 
     let mut nominals = Nominals::new();
     for d in &p.distinct {
@@ -480,7 +512,12 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
     let generic_decls: Vec<_> = p
         .generic_instances
         .iter()
-        .filter(|instance| !matches!(instance.base.as_str(), "Owned" | "ArenaBox" | "HeapBox"))
+        .filter(|instance| {
+            !matches!(
+                instance.base.as_str(),
+                "Owned" | "ArenaBox" | "HeapBox" | "HeapVec"
+            )
+        })
         .map(|instance| {
             let variant = |name: &str, payload: Option<(&str, &ast::TypeRef)>| ast::VariantDecl {
                 name: name.into(),
@@ -531,11 +568,15 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         )?;
     }
     for instance in &p.generic_instances {
-        if instance.base == "HeapBox" {
+        if matches!(instance.base.as_str(), "HeapBox" | "HeapVec") {
             if !heap_capability {
                 return Err(Diagnostic::new(
                     "SEC-005",
-                    "HeapBox requires approved std.heap capability",
+                    if instance.base == "HeapVec" {
+                        "HeapVec requires approved std.heap capability"
+                    } else {
+                        "HeapBox requires approved std.heap capability"
+                    },
                     instance.span.clone(),
                 ));
             }
@@ -559,6 +600,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         .map(|(i, n)| (n.clone(), i + 1))
         .collect();
     let mut signatures = BTreeMap::new();
+    let mut heap_transfer = false;
     for (index, f) in p.functions.iter().enumerate() {
         if f.args.len() > 6 {
             return Err(Diagnostic::new(
@@ -582,10 +624,11 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             .iter()
             .map(|x| {
                 let ty = resolve_type(&x.ty, &nominals, &layouts)?;
-                if ty.heap() {
+                if matches!(ty,Type::HeapVec(_)){return Err(Diagnostic::new("HEAP-002","HeapVec is local-only; cannot be function parameters",x.span.clone()));}
+                if ty.heap() && (!heap_capability || x.borrow.is_some()) {
                     return Err(Diagnostic::new(
                         "HEAP-001",
-                        "heap owners are local-only; cannot be parameters or references",
+                        "HeapBox parameter requires approved std.heap and by-value affine transfer; references are forbidden",
                         x.span.clone(),
                     ));
                 }
@@ -628,12 +671,30 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             ));
         }
         let ret = resolve_type(&f.result, &nominals, &layouts)?;
-        if ret.heap() {
+        if matches!(ret, Type::HeapVec(_)) {
             return Err(Diagnostic::new(
-                "HEAP-001",
-                "heap owners cannot escape through return values",
+                "HEAP-002",
+                "HeapVec is local-only; cannot escape via return",
                 f.result.span.clone(),
             ));
+        }
+        let owns_heap = ret.heap() || args.iter().any(Type::heap);
+        if owns_heap {
+            if !heap_capability {
+                return Err(Diagnostic::new(
+                    "HEAP-001",
+                    "HeapBox function transfer requires approved std.heap",
+                    f.span.clone(),
+                ));
+            }
+            if f.name.contains("::<") || !f.type_params.is_empty() {
+                return Err(Diagnostic::new(
+                    "HEAP-001",
+                    "HeapBox function transfer requires concrete nongeneric function signatures",
+                    f.span.clone(),
+                ));
+            }
+            heap_transfer = true;
         }
         if exception_mode
             && (ret.affine()
@@ -731,6 +792,9 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             heap_slots: Vec::new(),
             heap_capability,
             heap_used: false,
+            heap_access: false,
+            heap_vec: false,
+            heap_vec_alloc: false,
             loans: Vec::new(),
             slots: 0,
             ret: sig.ret.clone(),
@@ -837,7 +901,24 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
         if native_slots + scratch + usize::from(sig.ret.aggregate()) > 4096 {
             return Err(Diagnostic::new("TYPE-007","function frame exceeds 4096 qwords including aggregate temporaries and hidden return pointer",f.span.clone()));
         }
+        if checker.heap_access && (f.name.contains("::<") || !f.type_params.is_empty()) {
+            return Err(Diagnostic::new(
+                "HEAP-001",
+                "heap.peek/replace currently require concrete nongeneric functions",
+                f.span.clone(),
+            ));
+        }
+        if checker.heap_vec && (f.name.contains("::<") || !f.type_params.is_empty()) {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "HeapVec requires concrete nongeneric functions",
+                f.span.clone(),
+            ));
+        }
         heap_used |= checker.heap_used;
+        heap_access |= checker.heap_access;
+        heap_vec |= checker.heap_vec;
+        heap_vec_alloc |= checker.heap_vec_alloc;
         functions.push(ir::Function {
             name: f.name.clone(),
             args: sig.args.clone(),
@@ -851,9 +932,40 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             body,
         });
     }
+    // Every emitted function is linked, including unused functions with owning
+    // parameter cleanup. Do not emit a release call without the actual checked
+    // allocation site that selects the bounded heap startup/runtime.
+    if (heap_transfer || heap_access) && !heap_used {
+        return Err(Diagnostic::new(
+            "HEAP-001",
+            if heap_access {
+                "HeapBox access requires a checked heap.box allocation expression in this source unit"
+            } else {
+                "HeapBox function transfer requires a checked heap.box allocation expression in this source unit"
+            },
+            0..0,
+        ));
+    }
+    if heap_vec && !heap_vec_alloc {
+        return Err(Diagnostic::new(
+            "HEAP-002",
+            "HeapVec requires checked vector allocation expression",
+            0..0,
+        ));
+    }
     Ok(ir::Program {
+        input_decimal: false,
         stdout: p.stdout,
-        heap_pages: if heap_used { approved_pages } else { None },
+        heap_transfer,
+        heap_access,
+        heap_vec,
+        heap_pages: if heap_used || heap_vec_alloc {
+            approved_pages
+        } else {
+            None
+        },
+        gc_pages: None,
+        gc_layout: None,
         listener: None,
         functions,
         main,
@@ -871,6 +983,9 @@ struct Checker<'a> {
     heap_slots: Vec<usize>,
     heap_capability: bool,
     heap_used: bool,
+    heap_access: bool,
+    heap_vec: bool,
+    heap_vec_alloc: bool,
     loans: Vec<crate::loans::Loan>,
     slots: usize,
     ret: Type,
@@ -909,6 +1024,7 @@ impl Checker<'_> {
                 | "take"
                 | "ArenaBox"
                 | "HeapBox"
+                | "HeapVec"
                 | "allocate"
                 | "extract"
                 | "drop"
@@ -1314,6 +1430,20 @@ impl Checker<'_> {
                 (I::Expr(v), false)
             }
             S::Return(value) => {
+                if value.as_ref().is_some_and(|v|matches!(&v.kind,ast::ExprKind::Call(name,_) if matches!(name.as_str(),"heap.push"|"heap.set"))){
+                    return Err(Diagnostic::new("HEAP-002","heap.push/set are standalone Unit statements",s.span.clone()));
+                }
+                // Unit-returning ordinary calls are generally allowed as a
+                // return expression. Keep this mutation a standalone action.
+                if value.as_ref().is_some_and(
+                    |v| matches!(&v.kind,ast::ExprKind::Call(name,_) if name=="heap.replace"),
+                ) {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.replace is a standalone Unit statement, not a return expression",
+                        s.span.clone(),
+                    ));
+                }
                 if self.in_finally > 0 {
                     return Err(Diagnostic::new(
                         "EXC-005",
@@ -1501,44 +1631,117 @@ impl Checker<'_> {
             kind: ir::ExprKind::Int(value as u64),
         })
     }
+    #[inline(never)]
+    fn heap_vec_construct(
+        &mut self,
+        expr: &ast::Expr,
+        args: &[ast::Expr],
+        expected: Option<&Type>,
+    ) -> Result<ir::Expr> {
+        if !self.heap_capability {
+            return Err(Diagnostic::new(
+                "SEC-005",
+                "heap.vec requires approved import std.heap",
+                expr.span.clone(),
+            ));
+        }
+        if self.exception_mode {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "HeapVec cannot mix with recoverable exception-enabled source",
+                expr.span.clone(),
+            ));
+        }
+        let Some(ty @ Type::HeapVec(element)) = expected else {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "heap.vec requires explicit/contextual HeapVec<T> owner type",
+                expr.span.clone(),
+            ));
+        };
+        let [ast::Expr {
+            kind: ast::ExprKind::Int(cap),
+            ..
+        }] = args
+        else {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "heap.vec capacity requires canonical literal 1..61",
+                expr.span.clone(),
+            ));
+        };
+        if !(1..=61).contains(cap) {
+            return Err(Diagnostic::new(
+                "HEAP-002",
+                "heap.vec capacity requires canonical literal 1..61",
+                expr.span.clone(),
+            ));
+        }
+        let descriptor = element
+            .heap_vec_descriptor()
+            .expect("sealed vector payload");
+        self.heap_vec = true;
+        self.heap_vec_alloc = true;
+        return Ok(ir::Expr {
+            ty: ty.clone(),
+            kind: ir::ExprKind::HeapVecAllocate {
+                capacity: *cap as u8,
+                descriptor,
+            },
+        });
+    }
+    #[inline(never)]
+    fn array_expr_expected(
+        &mut self,
+        expr: &ast::Expr,
+        values: &[ast::Expr],
+        expected: Option<&Type>,
+    ) -> Result<ir::Expr> {
+        let Some(ty @ Type::Array { element, len }) = expected else {
+            return Err(Diagnostic::new(
+                "TYPE-016",
+                "array literal requires exact contextual [T;N] type",
+                expr.span.clone(),
+            ));
+        };
+        if values.len() != *len {
+            return Err(Diagnostic::new(
+                "TYPE-016",
+                format!(
+                    "array literal requires exactly {len} initialized elements, received {}",
+                    values.len()
+                ),
+                expr.span.clone(),
+            ));
+        }
+        let mut fields = Vec::with_capacity(*len);
+        for (i, v) in values.iter().enumerate() {
+            let value = self.expr_expected(v, Some(element))?;
+            self.same(element, &value.ty, &v.span)?;
+            fields.push((i * element.words(), value));
+        }
+        let value = ir::Expr {
+            ty: ty.clone(),
+            kind: ir::ExprKind::Construct(fields),
+        };
+        if self.exception_mode {
+            let (affine, effect) = ir::expression_flags(&value, self.throwing_ids);
+            if affine && effect {
+                return Err(Diagnostic::new("EXC-006","one array expression cannot combine affine owner activity with a recoverable throwing call",expr.span.clone()));
+            }
+        }
+        return Ok(value);
+    }
     /// Only raw integer literals may adopt an expected primitive width.
     /// Existing typed values are not converted, nor are nominals inferred.
     fn expr_expected(&mut self, expr: &ast::Expr, expected: Option<&Type>) -> Result<ir::Expr> {
+        if let ast::ExprKind::Call(name, args) = &expr.kind {
+            if name == "heap.vec" {
+                return self.heap_vec_construct(expr, args, expected);
+            }
+        }
         if let ast::ExprKind::ArrayLiteral(values) = &expr.kind {
-            let Some(ty @ Type::Array { element, len }) = expected else {
-                return Err(Diagnostic::new(
-                    "TYPE-016",
-                    "array literal requires exact contextual [T;N] type",
-                    expr.span.clone(),
-                ));
-            };
-            if values.len() != *len {
-                return Err(Diagnostic::new(
-                    "TYPE-016",
-                    format!(
-                        "array literal requires exactly {len} initialized elements, received {}",
-                        values.len()
-                    ),
-                    expr.span.clone(),
-                ));
-            }
-            let mut fields = Vec::with_capacity(*len);
-            for (i, v) in values.iter().enumerate() {
-                let value = self.expr_expected(v, Some(element))?;
-                self.same(element, &value.ty, &v.span)?;
-                fields.push((i * element.words(), value));
-            }
-            let value = ir::Expr {
-                ty: ty.clone(),
-                kind: ir::ExprKind::Construct(fields),
-            };
-            if self.exception_mode {
-                let (affine, effect) = ir::expression_flags(&value, self.throwing_ids);
-                if affine && effect {
-                    return Err(Diagnostic::new("EXC-006","one array expression cannot combine affine owner activity with a recoverable throwing call",expr.span.clone()));
-                }
-            }
-            return Ok(value);
+            return self.array_expr_expected(expr, values, expected);
         }
         if let ast::ExprKind::Int(value) = &expr.kind {
             return self.int_literal(
@@ -1550,7 +1753,27 @@ impl Checker<'_> {
         self.expr(expr)
     }
     fn expr(&mut self, expr: &ast::Expr) -> Result<ir::Expr> {
-        let result = self.expr_inner(expr)?;
+        let result = match &expr.kind {
+            ast::ExprKind::Call(name, args)
+                if !self.layouts.contains_key("heap")
+                    && matches!(
+                        name.as_str(),
+                        "heap.len"
+                            | "heap.capacity"
+                            | "heap.at"
+                            | "heap.push"
+                            | "heap.set"
+                            | "heap.pop"
+                    ) =>
+            {
+                self.heap_vec_operation(expr, name, args)?
+            }
+            ast::ExprKind::Call(name, args) if self.signatures.contains_key(name) => {
+                self.user_call_expr(expr, name, args)?
+            }
+            ast::ExprKind::Call(name, args) => self.call_expr(expr, name, args)?,
+            _ => self.expr_inner(expr)?,
+        };
         if self.exception_mode {
             let (affine, effect) = ir::expression_flags(&result, self.throwing_ids);
             if affine && effect {
@@ -1741,190 +1964,495 @@ impl Checker<'_> {
             A::GenericCall(_, _, _) => {
                 unreachable!("generic calls must be specialized before semantic analysis")
             }
-            A::Call(name, args) => {
-                if let Some((enum_name, layout, variant)) = self.enum_variant(name, &expr.span)?.map(|(n,l,v)|(n.to_owned(),l.clone(),v.clone())) {
-                    if !variant.fields.is_empty() || !args.is_empty() {
-                        return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));
-                    }
-                    return Ok(ir::Expr {
-                        ty: Type::Enum {
-                            name: enum_name.into(),
-                            words: layout.words,
-                        },
-                        kind: I::EnumConstruct {
-                            tag: variant.tag,
-                            fields: vec![],
-                        },
-                    });
+            A::Call(_,_)=>unreachable!("calls dispatched at expression entry"),
+
+        };
+        Ok(ir::Expr { ty, kind })
+    }
+    // Keep call resolution out of recursive ordinary expression frames.
+    // This preserves parser/sema depth budgets on debug and release builds.
+    #[inline(never)]
+    fn call_expr(
+        &mut self,
+        expr: &ast::Expr,
+        name: &String,
+        args: &Vec<ast::Expr>,
+    ) -> Result<ir::Expr> {
+        use ast::ExprKind as A;
+        use ir::ExprKind as I;
+        let (ty, kind) = {
+            if let Some((enum_name, layout, variant)) = self
+                .enum_variant(name, &expr.span)?
+                .map(|(n, l, v)| (n.to_owned(), l.clone(), v.clone()))
+            {
+                if !variant.fields.is_empty() || !args.is_empty() {
+                    return Err(Diagnostic::new("TYPE-014",format!("variant '{name}' requires named payload initialization, or no arguments for a unit variant"),expr.span.clone()));
                 }
-                if let Some(layout) = self.layouts.get(name) {
-                    let (code, msg) = if layout.variants.is_some() {
-                        (
-                            "TYPE-014",
-                            format!("enum '{name}' requires qualified variant constructor"),
-                        )
-                    } else {
-                        (
-                            "TYPE-012",
-                            format!("struct '{name}' requires named field initialization"),
-                        )
-                    };
-                    return Err(Diagnostic::new(code, msg, expr.span.clone()));
-                }
-                if name == "io.println" {
-                    if !self.stdout {
-                        return Err(Diagnostic::new(
-                            "SEC-002",
-                            "io.println requires explicit 'import std.io'",
-                            expr.span.clone(),
-                        ));
-                    }
-                    let arg = self.one_arg(name, args, &expr.span)?;
-                    let arg = self.expr(arg)?;
-                    if !matches!(arg.ty, Type::Primitive(_)) {
-                        return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
-                    }
-                    (Type::Unit, I::Print(Box::new(arg)))
-                } else if name=="heap.box"{
-                    if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap.box requires approved import std.heap",expr.span.clone()));}
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    if !heap_payload(&value.ty){return Err(Diagnostic::new("HEAP-001","heap.box requires initialized copy-safe payload up to 64 qwords",expr.span.clone()));}
-                    self.heap_used=true;
-                    (Type::HeapBox(Box::new(value.ty.clone())),I::HeapAllocate(Box::new(value)))
-                }else if name=="heap.unbox"{
-                    if !self.heap_capability{return Err(Diagnostic::new("SEC-005","heap.unbox requires approved import std.heap",expr.span.clone()));}
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    let Type::HeapBox(inner)=&value.ty else{return Err(Diagnostic::new("HEAP-001","heap.unbox consumes an exact HeapBox owner",expr.span.clone()));};
-                    (inner.as_ref().clone(),I::HeapUnbox(Box::new(value)))
-                }else if name=="allocate" {
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","allocate requires a primitive or distinct scalar payload",expr.span.clone()));}
-                    (Type::ArenaBox(Box::new(value.ty.clone())),I::ArenaAllocate(Box::new(value)))
-                }else if name=="extract"||name=="drop"{
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    let Type::ArenaBox(inner)=&value.ty else{return Err(Diagnostic::new("MOVE-001","extract/drop requires an ArenaBox value",expr.span.clone()));};
-                    if name=="extract"{(inner.as_ref().clone(),I::ArenaExtract(Box::new(value)))}else{(Type::Unit,I::ArenaDrop(Box::new(value)))}
-                } else if name=="own" {
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    if !matches!(value.ty,Type::Primitive(_)|Type::Nominal{..}){return Err(Diagnostic::new("MOVE-001","own requires a primitive or distinct scalar payload",expr.span.clone()));}
-                    (Type::Owned(Box::new(value.ty.clone())),I::NominalWrap(Box::new(value)))
-                }else if name=="take"{
-                    let value=self.expr(self.one_arg(name,args,&expr.span)?)?;
-                    let Type::Owned(inner)=&value.ty else{return Err(Diagnostic::new("MOVE-001","take requires an Owned value",expr.span.clone()));};
-                    (inner.as_ref().clone(),I::NominalUnwrap(Box::new(value)))
-                } else if name == "unwrap" {
-                    let arg = self.expr(self.one_arg(name, args, &expr.span)?)?;
-                    let Type::Nominal { repr, .. } = &arg.ty else {
-                        return Err(Diagnostic::new(
-                            "TYPE-010",
-                            "unwrap requires a distinct value",
-                            expr.span.clone(),
-                        ));
-                    };
-                    (Type::Primitive(*repr), I::NominalUnwrap(Box::new(arg)))
-                } else if let Some(repr) = self.nominals.get(name).copied() {
-                    let arg = self.one_arg(name, args, &expr.span)?;
-                    let base = Type::Primitive(repr);
-                    let v = self.expr_expected(arg, Some(&base))?;
-                    self.same(&base, &v.ty, &arg.span)?;
+                return Ok(ir::Expr {
+                    ty: Type::Enum {
+                        name: enum_name.into(),
+                        words: layout.words,
+                    },
+                    kind: I::EnumConstruct {
+                        tag: variant.tag,
+                        fields: vec![],
+                    },
+                });
+            }
+            if let Some(layout) = self.layouts.get(name) {
+                let (code, msg) = if layout.variants.is_some() {
                     (
-                        Type::Nominal {
-                            name: name.clone(),
-                            repr,
-                        },
-                        I::NominalWrap(Box::new(v)),
+                        "TYPE-014",
+                        format!("enum '{name}' requires qualified variant constructor"),
                     )
-                } else if let Some(to) = Integer::from_name(name) {
-                    let arg = self.one_arg(name, args, &expr.span)?;
-                    let target = Type::Primitive(Primitive::Integer(to));
-                    if let A::Int(v) = &arg.kind {
-                        return self.int_literal(*v, to, &arg.span);
-                    }
-                    let value = self.expr(arg)?;
-                    let from = self.require_integer(&value.ty, &arg.span)?;
+                } else {
                     (
-                        target,
-                        I::Convert {
-                            from,
-                            to,
+                        "TYPE-012",
+                        format!("struct '{name}' requires named field initialization"),
+                    )
+                };
+                return Err(Diagnostic::new(code, msg, expr.span.clone()));
+            }
+            if name == "io.println" {
+                if !self.stdout {
+                    return Err(Diagnostic::new(
+                        "SEC-002",
+                        "io.println requires explicit 'import std.io'",
+                        expr.span.clone(),
+                    ));
+                }
+                let arg = self.one_arg(name, args, &expr.span)?;
+                let arg = self.expr(arg)?;
+                if !matches!(arg.ty, Type::Primitive(_)) {
+                    return Err(Diagnostic::new("TYPE-003","cannot print Unit, a whole aggregate, or a distinct value; select a scalar field, match an enum, or explicitly unwrap a distinct value",expr.span.clone()));
+                }
+                (Type::Unit, I::Print(Box::new(arg)))
+            } else if name == "heap.box" {
+                if !self.heap_capability {
+                    return Err(Diagnostic::new(
+                        "SEC-005",
+                        "heap.box requires approved import std.heap",
+                        expr.span.clone(),
+                    ));
+                }
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                if !heap_payload(&value.ty) {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.box requires initialized copy-safe payload up to 64 qwords",
+                        expr.span.clone(),
+                    ));
+                }
+                self.heap_used = true;
+                (
+                    Type::HeapBox(Box::new(value.ty.clone())),
+                    I::HeapAllocate(Box::new(value)),
+                )
+            } else if name == "heap.vec" {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "heap.vec requires explicit/contextual HeapVec<T> owner type",
+                    expr.span.clone(),
+                ));
+            } else if matches!(
+                name.as_str(),
+                "heap.len" | "heap.capacity" | "heap.at" | "heap.push" | "heap.set" | "heap.pop"
+            ) {
+                return self.heap_vec_operation(expr, name, args);
+            } else if name == "heap.peek" || name == "heap.replace" {
+                if !self.heap_capability {
+                    return Err(Diagnostic::new(
+                        "SEC-005",
+                        "heap access requires approved import std.heap",
+                        expr.span.clone(),
+                    ));
+                }
+                if self.exception_mode {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.peek/replace cannot mix with recoverable exception-enabled source",
+                        expr.span.clone(),
+                    ));
+                }
+                let replace = name == "heap.replace";
+                if args.len() != if replace { 2 } else { 1 } {
+                    return Err(Diagnostic::new("HEAP-001","heap.peek requires one bare owner; heap.replace requires bare mutable owner and exact payload",expr.span.clone()));
+                }
+                let A::Name(root) = &args[0].kind else {
+                    return Err(Diagnostic::new("HEAP-001","heap access requires bare lexical HeapBox owner, not a temporary/reference",args[0].span.clone()));
+                };
+                let local = self.lookup(root, &args[0].span)?;
+                let Type::HeapBox(inner) = &local.ty else {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap access requires an exact HeapBox owner",
+                        args[0].span.clone(),
+                    ));
+                };
+                if self.moved.contains(&local.slot) {
+                    return Err(Diagnostic::new(
+                        "MOVE-002",
+                        "heap access cannot use moved owner",
+                        args[0].span.clone(),
+                    ));
+                }
+                if replace && !local.mutable {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.replace requires mutable var owner",
+                        args[0].span.clone(),
+                    ));
+                }
+                self.heap_access = true;
+                if replace {
+                    let value = self.expr_expected(&args[1], Some(inner))?;
+                    self.same(inner, &value.ty, &args[1].span)?;
+                    if self.moved.contains(&local.slot) {
+                        return Err(Diagnostic::new(
+                            "MOVE-002",
+                            "heap.replace RHS consumed its target owner",
+                            args[1].span.clone(),
+                        ));
+                    }
+                    (
+                        Type::Unit,
+                        I::HeapReplace {
+                            slot: local.slot,
                             value: Box::new(value),
                         },
                     )
                 } else {
-                    if name.contains('.') {
+                    (inner.as_ref().clone(), I::HeapPeek(local.slot))
+                }
+            } else if name == "heap.unbox" {
+                if !self.heap_capability {
+                    return Err(Diagnostic::new(
+                        "SEC-005",
+                        "heap.unbox requires approved import std.heap",
+                        expr.span.clone(),
+                    ));
+                }
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                let Type::HeapBox(inner) = &value.ty else {
+                    return Err(Diagnostic::new(
+                        "HEAP-001",
+                        "heap.unbox consumes an exact HeapBox owner",
+                        expr.span.clone(),
+                    ));
+                };
+                (inner.as_ref().clone(), I::HeapUnbox(Box::new(value)))
+            } else if name == "allocate" {
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                if !matches!(value.ty, Type::Primitive(_) | Type::Nominal { .. }) {
+                    return Err(Diagnostic::new(
+                        "MOVE-001",
+                        "allocate requires a primitive or distinct scalar payload",
+                        expr.span.clone(),
+                    ));
+                }
+                (
+                    Type::ArenaBox(Box::new(value.ty.clone())),
+                    I::ArenaAllocate(Box::new(value)),
+                )
+            } else if name == "extract" || name == "drop" {
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                let Type::ArenaBox(inner) = &value.ty else {
+                    return Err(Diagnostic::new(
+                        "MOVE-001",
+                        "extract/drop requires an ArenaBox value",
+                        expr.span.clone(),
+                    ));
+                };
+                if name == "extract" {
+                    (inner.as_ref().clone(), I::ArenaExtract(Box::new(value)))
+                } else {
+                    (Type::Unit, I::ArenaDrop(Box::new(value)))
+                }
+            } else if name == "own" {
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                if !matches!(value.ty, Type::Primitive(_) | Type::Nominal { .. }) {
+                    return Err(Diagnostic::new(
+                        "MOVE-001",
+                        "own requires a primitive or distinct scalar payload",
+                        expr.span.clone(),
+                    ));
+                }
+                (
+                    Type::Owned(Box::new(value.ty.clone())),
+                    I::NominalWrap(Box::new(value)),
+                )
+            } else if name == "take" {
+                let value = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                let Type::Owned(inner) = &value.ty else {
+                    return Err(Diagnostic::new(
+                        "MOVE-001",
+                        "take requires an Owned value",
+                        expr.span.clone(),
+                    ));
+                };
+                (inner.as_ref().clone(), I::NominalUnwrap(Box::new(value)))
+            } else if name == "unwrap" {
+                let arg = self.expr(self.one_arg(name, args, &expr.span)?)?;
+                let Type::Nominal { repr, .. } = &arg.ty else {
+                    return Err(Diagnostic::new(
+                        "TYPE-010",
+                        "unwrap requires a distinct value",
+                        expr.span.clone(),
+                    ));
+                };
+                (Type::Primitive(*repr), I::NominalUnwrap(Box::new(arg)))
+            } else if let Some(repr) = self.nominals.get(name).copied() {
+                let arg = self.one_arg(name, args, &expr.span)?;
+                let base = Type::Primitive(repr);
+                let v = self.expr_expected(arg, Some(&base))?;
+                self.same(&base, &v.ty, &arg.span)?;
+                (
+                    Type::Nominal {
+                        name: name.clone(),
+                        repr,
+                    },
+                    I::NominalWrap(Box::new(v)),
+                )
+            } else if let Some(to) = Integer::from_name(name) {
+                let arg = self.one_arg(name, args, &expr.span)?;
+                let target = Type::Primitive(Primitive::Integer(to));
+                if let A::Int(v) = &arg.kind {
+                    return self.int_literal(*v, to, &arg.span);
+                }
+                let value = self.expr(arg)?;
+                let from = self.require_integer(&value.ty, &arg.span)?;
+                (
+                    target,
+                    I::Convert {
+                        from,
+                        to,
+                        value: Box::new(value),
+                    },
+                )
+            } else {
+                return self.user_call_expr(expr, name, args);
+            }
+        };
+        Ok(ir::Expr { ty, kind })
+    }
+    #[inline(never)]
+    fn user_call_expr(
+        &mut self,
+        expr: &ast::Expr,
+        name: &String,
+        args: &Vec<ast::Expr>,
+    ) -> Result<ir::Expr> {
+        use ast::ExprKind as A;
+        use ir::ExprKind as I;
+        let (ty, kind) = {
+            if name.contains('.') {
+                return Err(Diagnostic::new(
+                    "SEC-003",
+                    format!("unknown or unsupported external operation '{name}'"),
+                    expr.span.clone(),
+                ));
+            }
+            let sig = self.signatures.get(name).cloned().ok_or_else(|| {
+                Diagnostic::new(
+                    "NAME-005",
+                    format!("unknown function '{name}'"),
+                    expr.span.clone(),
+                )
+            })?;
+            if name == "main" {
+                return Err(Diagnostic::new(
+                    "TYPE-003",
+                    "cannot call entry-point main",
+                    expr.span.clone(),
+                ));
+            }
+            if args.len() != sig.args.len() {
+                return Err(Diagnostic::new(
+                    "TYPE-003",
+                    format!(
+                        "'{}' expects {} arguments, got {}",
+                        name,
+                        sig.args.len(),
+                        args.len()
+                    ),
+                    expr.span.clone(),
+                ));
+            }
+            let mut values = vec![];
+            for (arg, expected) in args.iter().zip(&sig.args) {
+                let v = if let Type::Reference { mutable, pointee } = expected {
+                    let A::Borrow {
+                        name,
+                        mutable: actual,
+                    } = &arg.kind
+                    else {
+                        return Err(Diagnostic::new("BORROW-001","reference parameter requires explicit &local or &mut local; reference forwarding and subobject borrows are unsupported",arg.span.clone()));
+                    };
+                    let local = self.lookup(name, &arg.span)?;
+                    if matches!(local.ty, Type::Reference { .. }) {
                         return Err(Diagnostic::new(
-                            "SEC-003",
-                            format!("unknown or unsupported external operation '{name}'"),
-                            expr.span.clone(),
+                            "BORROW-001",
+                            "references cannot be reborrowed or forwarded",
+                            arg.span.clone(),
                         ));
                     }
-                    let sig = self.signatures.get(name).cloned().ok_or_else(|| {
-                        Diagnostic::new(
-                            "NAME-005",
-                            format!("unknown function '{name}'"),
-                            expr.span.clone(),
-                        )
-                    })?;
-                    if name == "main" {
+                    if actual != mutable {
                         return Err(Diagnostic::new(
-                            "TYPE-003",
-                            "cannot call entry-point main",
-                            expr.span.clone(),
+                            "BORROW-002",
+                            format!("borrow mutability does not match expected {expected}"),
+                            arg.span.clone(),
                         ));
                     }
-                    if args.len() != sig.args.len() {
-                        return Err(Diagnostic::new(
-                            "TYPE-003",
-                            format!(
-                                "'{}' expects {} arguments, got {}",
-                                name,
-                                sig.args.len(),
-                                args.len()
-                            ),
-                            expr.span.clone(),
-                        ));
+                    if *mutable && !local.mutable {
+                        return Err(Diagnostic::new("BORROW-002",format!("cannot exclusively borrow immutable local '{name}'; declare it with var"),arg.span.clone()));
                     }
-                    let mut values = vec![];
-                    for (arg, expected) in args.iter().zip(&sig.args) {
-                        let v=if let Type::Reference{mutable,pointee}=expected {
-                            let A::Borrow{name,mutable:actual}= &arg.kind else {
-                                return Err(Diagnostic::new("BORROW-001","reference parameter requires explicit &local or &mut local; reference forwarding and subobject borrows are unsupported",arg.span.clone()));
-                            };
-                            let local=self.lookup(name,&arg.span)?;
-                            if matches!(local.ty,Type::Reference{..}){
-                                return Err(Diagnostic::new("BORROW-001","references cannot be reborrowed or forwarded",arg.span.clone()));
-                            }
-                            if actual!=mutable {
-                                return Err(Diagnostic::new("BORROW-002",format!("borrow mutability does not match expected {expected}"),arg.span.clone()));
-                            }
-                            if *mutable && !local.mutable {
-                                return Err(Diagnostic::new("BORROW-002",format!("cannot exclusively borrow immutable local '{name}'; declare it with var"),arg.span.clone()));
-                            }
-                            self.same(pointee,&local.ty,&arg.span)?;
-                            ir::Expr{ty:expected.clone(),kind:I::Borrow{slot:local.slot,mutable:*mutable}}
-                        }else{
-                            let v=self.expr_expected(arg,Some(expected))?;
-                            self.same(expected,&v.ty,&arg.span)?;
-                            v
-                        };
-                        values.push(v)
+                    self.same(pointee, &local.ty, &arg.span)?;
+                    ir::Expr {
+                        ty: expected.clone(),
+                        kind: I::Borrow {
+                            slot: local.slot,
+                            mutable: *mutable,
+                        },
                     }
-                    // Exclusivity is conservatively enforced across the entire
-                    // argument list (not just after its evaluation point).
-                    // Inspect nested calls and all expression paths as well.
-                    for(i,v) in values.iter().enumerate(){
-                        if let I::Borrow{slot,mutable}=v.kind {
-                            for(j,other) in values.iter().enumerate(){
-                                if i!=j && ir::conflicts_with_loan(other,slot,mutable){
-                                    return Err(Diagnostic::new("BORROW-003","overlapping argument access conflicts with a whole-call reference loan",args[j].span.clone()));
-                                }
-                            }
+                } else {
+                    let v = self.expr_expected(arg, Some(expected))?;
+                    self.same(expected, &v.ty, &arg.span)?;
+                    v
+                };
+                values.push(v)
+            }
+            // Exclusivity is conservatively enforced across the entire
+            // argument list (not just after its evaluation point).
+            // Inspect nested calls and all expression paths as well.
+            for (i, v) in values.iter().enumerate() {
+                if let I::Borrow { slot, mutable } = v.kind {
+                    for (j, other) in values.iter().enumerate() {
+                        if i != j && ir::conflicts_with_loan(other, slot, mutable) {
+                            return Err(Diagnostic::new("BORROW-003","overlapping argument access conflicts with a whole-call reference loan",args[j].span.clone()));
                         }
                     }
-                    self.effects.extend(sig.throws.iter().copied());
-                    (sig.ret.clone(), I::Call(sig.index, values))
                 }
             }
+            self.effects.extend(sig.throws.iter().copied());
+            (sig.ret.clone(), I::Call(sig.index, values))
+        };
+        Ok(ir::Expr { ty, kind })
+    }
+    #[inline(never)]
+    fn heap_vec_operation(
+        &mut self,
+        expr: &ast::Expr,
+        name: &str,
+        args: &[ast::Expr],
+    ) -> Result<ir::Expr> {
+        use ast::ExprKind as A;
+        use ir::ExprKind as I;
+        let (ty, kind) = {
+            if !self.heap_capability {
+                return Err(Diagnostic::new(
+                    "SEC-005",
+                    "heap vector access requires approved import std.heap",
+                    expr.span.clone(),
+                ));
+            }
+            if self.exception_mode {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "HeapVec cannot mix with recoverable exception-enabled source",
+                    expr.span.clone(),
+                ));
+            }
+            use ir::VecOp as V;
+            let op = match name {
+                "heap.len" => V::Len,
+                "heap.capacity" => V::Capacity,
+                "heap.at" => V::At,
+                "heap.push" => V::Push,
+                "heap.set" => V::Set,
+                _ => V::Pop,
+            };
+            let arity = match op {
+                V::Len | V::Capacity | V::Pop => 1,
+                V::At | V::Push => 2,
+                V::Set => 3,
+            };
+            if args.len() != arity {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "wrong heap vector operation arity",
+                    expr.span.clone(),
+                ));
+            }
+            let A::Name(root) = &args[0].kind else {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "heap vector operation requires bare lexical HeapVec owner",
+                    args[0].span.clone(),
+                ));
+            };
+            let local = self.lookup(root, &args[0].span)?;
+            let Type::HeapVec(element) = &local.ty else {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "heap vector operation requires exact HeapVec owner",
+                    args[0].span.clone(),
+                ));
+            };
+            if self.moved.contains(&local.slot) {
+                return Err(Diagnostic::new(
+                    "MOVE-002",
+                    "heap vector operation cannot use moved owner",
+                    args[0].span.clone(),
+                ));
+            }
+            if op.mutates() && !local.mutable {
+                return Err(Diagnostic::new(
+                    "HEAP-002",
+                    "heap.push/set/pop require mutable var vector",
+                    args[0].span.clone(),
+                ));
+            }
+            let index_type = Type::Primitive(Primitive::Integer(Integer {
+                signed: false,
+                bits: 64,
+            }));
+            let mut operands = Vec::new();
+            // Evaluate index then value exactly once. Preserve the
+            // target's affine availability after each operand.
+            for (i, arg) in args.iter().skip(1).enumerate() {
+                let expected = if i == 0 && matches!(op, V::At | V::Set) {
+                    &index_type
+                } else {
+                    element.as_ref()
+                };
+                let v = self.expr_expected(arg, Some(expected))?;
+                self.same(expected, &v.ty, &arg.span)?;
+                if self.moved.contains(&local.slot) {
+                    return Err(Diagnostic::new(
+                        "MOVE-002",
+                        "heap vector operand consumed target owner",
+                        arg.span.clone(),
+                    ));
+                }
+                operands.push(v);
+            }
+            self.heap_vec = true;
+            let ty = match op {
+                V::Len | V::Capacity => index_type,
+                V::At | V::Pop => element.as_ref().clone(),
+                V::Push | V::Set => Type::Unit,
+            };
+            (
+                ty,
+                I::HeapVecOp {
+                    slot: local.slot,
+                    descriptor: element
+                        .heap_vec_descriptor()
+                        .expect("sealed vector element"),
+                    op,
+                    operands,
+                },
+            )
         };
         Ok(ir::Expr { ty, kind })
     }

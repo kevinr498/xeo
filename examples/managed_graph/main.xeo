@@ -1,0 +1,15 @@
+import std.io
+import std.gc
+fn main() {
+    let anchor = gc.node(UInt64(42))
+    if true {
+        let other = gc.node(UInt64(68))
+        gc.setLeft(anchor, other)
+        gc.setRight(other, anchor)
+    }
+    gc.collect()
+    let alias = anchor
+    let child = gc.left(alias)
+    io.println(gc.value(child))
+    io.println(gc.value(anchor))
+}

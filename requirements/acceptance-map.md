@@ -1,6 +1,6 @@
 # User requirements traceability
 
-Source: Xeo project requirements, sections 1–60 (December 2026). This map is a concise checklist, not a replacement for the original brief. The detailed specifications define the long-term semantics; the implementation-status matrix records actual evidence. No item is marked complete solely because its specification exists.
+Source: Xeo project requirements, sections 1–60 (December 2026). This map is a concise checklist, not a replacement for the original brief. The detailed specifications define the long-term semantics; the implementation-status matrix records actual evidence. No item is marked complete solely because its specification exists. The [security charter](../specification/security-charter.md) adds stable cross-cutting XE-* requirement IDs and concrete positive, compile-failure and native adversarial gates to sections 2, 4–17, 19–23, 27–28 and 29–60. New security-sensitive milestones map their exact source, target, proof mode and independently tested scope to these IDs; a roadmap entry alone is not evidence.
 
 | Section | Required area | Acceptance predicate before production claim |
 |---:|---|---|
@@ -184,3 +184,7 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.72 partial evidence for ownership, cleanup, OS capability and runtime memory: real bounded anonymous non-executable native mapping, generation/occupancy/size checked affine local handles, fully initialized copied payload and deterministic scope/exception reclamation, no post-sandbox memory syscall authority. Optional GC and broader inferred lifetimes remain planned. See [owned heap](../specification/owned-heap.md).
 
 0.73 partial evidence for lifetime inference and ownership integration: bounded nonescaping local shared/exclusive last-use loans, structured backward liveness through branches, loops and conservative exceptional successors; 43 independent actual tests. General lifetimes, heap/reference borrowing and optional GC remain planned. See [inferred local loans](../specification/inferred-local-loans.md).
+
+0.74 partial evidence for optional managed memory: explicitly approved fixed RW non-executable mapping, exact compiler-registered lexical roots, checked generation handles, precise reachability, unreachable cycle reclamation and separate exhaustion/invalid status. 38 independent real native/negative graph tests. No general GC, heap/resource mixing, arbitrary managed type or formal memory-safety proof. See [managed GC](../specification/managed-gc.md).
+
+0.75 partial evidence for typed managed graph memory: exact nominal identity, deterministic read-only type descriptors and root tags, homogeneous checked edges, canonical payloads, bounded precise tracing and legacy byte parity. 49 independent native/negative cases. No general managed object model, call-stack maps, concurrency or resource finalizers. See [typed managed GC](../specification/typed-managed-gc.md).

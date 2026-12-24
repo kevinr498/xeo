@@ -8,12 +8,44 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Program {
     pub stdout: bool,
+    pub input_decimal: bool,
     /// Exact approved pages if the checked program actually allocates heap storage.
     pub heap_pages: Option<u8>,
+    /// At least one checked concrete function has an affine HeapBox parameter/result.
+    pub heap_transfer: bool,
+    /// Checked whole-owner copy/read or in-place replacement is used.
+    pub heap_access: bool,
+    pub heap_vec: bool,
+    pub gc_pages: Option<u8>,
+    pub gc_layout: Option<GcLayout>,
     pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,
     pub proofs: Vec<crate::verifier::Proof>,
+}
+#[derive(Debug, Clone)]
+pub struct GcLayout {
+    /// Sorted canonical logical types; tag 1 through len, zero is never a node.
+    pub types: Vec<(String, crate::types::Primitive)>,
+    /// Compiler-owned exact expected tag of each lexical root; zero unused.
+    pub roots: [u8; 64],
+}
+impl GcLayout {
+    pub fn canonical_policy(&self) -> String {
+        let types = self
+            .types
+            .iter()
+            .map(|(n, p)| format!("{n}:{p}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let roots = self
+            .roots
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("memory.gc.profile=typed-homogeneous-v1\nmemory.gc.types={types}\nmemory.gc.root_types={roots}\n")
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Listener {
@@ -63,6 +95,21 @@ pub enum ExprKind {
     ArenaDrop(Box<Expr>),
     HeapAllocate(Box<Expr>),
     HeapUnbox(Box<Expr>),
+    HeapPeek(usize),
+    HeapVecAllocate {
+        capacity: u8,
+        descriptor: u8,
+    },
+    HeapVecOp {
+        slot: usize,
+        descriptor: u8,
+        op: VecOp,
+        operands: Vec<Expr>,
+    },
+    HeapReplace {
+        slot: usize,
+        value: Box<Expr>,
+    },
     Borrow {
         slot: usize,
         mutable: bool,
@@ -90,6 +137,20 @@ pub enum ExprKind {
     NominalUnwrap(Box<Expr>),
     Binary(Bin, Box<Expr>, Box<Expr>),
     Unary(Unary, Box<Expr>),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecOp {
+    Len,
+    Capacity,
+    At,
+    Push,
+    Set,
+    Pop,
+}
+impl VecOp {
+    pub fn mutates(self) -> bool {
+        matches!(self, Self::Push | Self::Set | Self::Pop)
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Stmt {
@@ -167,6 +228,10 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
             }
             ExprKind::HeapAllocate(v) => expr(v) + usize::from(!v.ty.aggregate()),
             ExprKind::HeapUnbox(v) => expr(v) + e.ty.words(),
+            ExprKind::HeapPeek(_) => e.ty.words(),
+            ExprKind::HeapVecAllocate { capacity, .. } => usize::from(*capacity) + 3,
+            ExprKind::HeapVecOp { operands, .. } => operands.iter().map(expr).sum(),
+            ExprKind::HeapReplace { value, .. } => expr(value) + usize::from(!value.ty.aggregate()),
             ExprKind::Index { base, index } => base.ty.words() + expr(base) + expr(index),
             ExprKind::ArrayLength(v) => expr(v),
             ExprKind::ArenaAllocate(v)
@@ -213,7 +278,20 @@ pub fn scratch_words(body: &[Stmt]) -> usize {
 /// reborrowed and therefore cannot alias any borrowable local slot.
 pub fn conflicts_with_loan(e: &Expr, root: usize, exclusive: bool) -> bool {
     match &e.kind {
-        ExprKind::Local(slot) | ExprKind::MoveLocal(slot) => *slot == root && exclusive,
+        ExprKind::Local(slot) | ExprKind::MoveLocal(slot) | ExprKind::HeapPeek(slot) => {
+            *slot == root && exclusive
+        }
+        ExprKind::HeapVecOp {
+            slot, op, operands, ..
+        } => {
+            (*slot == root && (exclusive || op.mutates()))
+                || operands
+                    .iter()
+                    .any(|v| conflicts_with_loan(v, root, exclusive))
+        }
+        ExprKind::HeapReplace { slot, value } => {
+            *slot == root || conflicts_with_loan(value, root, exclusive)
+        }
         ExprKind::Borrow { slot, mutable } => *slot == root && (exclusive || *mutable),
         ExprKind::Call(_, args) => args.iter().any(|v| conflicts_with_loan(v, root, exclusive)),
         ExprKind::Construct(fields) | ExprKind::EnumConstruct { fields, .. } => fields
@@ -259,7 +337,19 @@ pub fn expression_flags(e: &Expr, throwing: &std::collections::BTreeSet<usize>) 
             }
             effect |= throwing.contains(id);
         }
-        ExprKind::MoveLocal(_) => affine = true,
+        ExprKind::MoveLocal(_) | ExprKind::HeapPeek(_) | ExprKind::HeapVecAllocate { .. } => {
+            affine = true
+        }
+        ExprKind::HeapVecOp { operands, .. } => {
+            for v in operands {
+                visit(v);
+            }
+            affine = true;
+        }
+        ExprKind::HeapReplace { value, .. } => {
+            visit(value);
+            affine = true;
+        }
         ExprKind::HeapAllocate(v)
         | ExprKind::HeapUnbox(v)
         | ExprKind::ArenaAllocate(v)

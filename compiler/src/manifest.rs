@@ -6,6 +6,8 @@ pub struct Manifest {
     stdout: bool,
     tcp_port: Option<u16>,
     heap_pages: Option<u8>,
+    gc_pages: Option<u8>,
+    input_decimal: bool,
 }
 impl Manifest {
     pub fn parse(source: &str) -> std::result::Result<Self, String> {
@@ -24,11 +26,15 @@ impl Manifest {
             Console,
             Inbound,
             Heap,
+            Gc,
+            Input,
         }
         let mut table = None;
         let (mut security, mut console, mut default, mut stdout) = (false, false, false, None);
         let (mut inbound, mut tcp_port) = (false, None);
         let (mut heap, mut heap_pages) = (false, None);
+        let (mut gc, mut gc_pages) = (false, None);
+        let (mut input, mut input_decimal) = (false, false);
         for (index, raw) in source.lines().enumerate() {
             let error = |s: &str| format!("manifest line {}: {s}", index + 1);
             let line = raw
@@ -68,6 +74,20 @@ impl Manifest {
                         }
                         heap = true;
                         Table::Heap
+                    }
+                    "[memory.gc]" => {
+                        if gc {
+                            return Err(error("duplicate [memory.gc] table"));
+                        }
+                        gc = true;
+                        Table::Gc
+                    }
+                    "[input.stdin]" => {
+                        if input {
+                            return Err(error("duplicate [input.stdin] table"));
+                        }
+                        input = true;
+                        Table::Input
                     }
                     _ => return Err(error("unknown or unsupported manifest table")),
                 });
@@ -135,6 +155,28 @@ impl Manifest {
                             })?,
                     );
                 }
+                (Some(Table::Gc), "pages") => {
+                    if gc_pages.is_some() {
+                        return Err(error("duplicate memory.gc.pages"));
+                    }
+                    gc_pages = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|n| (1..=16).contains(n) && n.to_string() == value)
+                            .ok_or_else(|| {
+                                error("memory.gc.pages requires canonical literal 1..16")
+                            })?,
+                    );
+                }
+                (Some(Table::Input), "format") => {
+                    if input_decimal || value != "\"uint64-decimal-line-v1\"" {
+                        return Err(error(
+                            "input.stdin.format requires exact uint64-decimal-line-v1 once",
+                        ));
+                    }
+                    input_decimal = true;
+                }
                 _ => return Err(error("unknown or out-of-scope manifest key")),
             }
         }
@@ -150,11 +192,39 @@ impl Manifest {
         if heap && inbound {
             return Err("owned heap and inbound network cannot share this profile".into());
         }
+        if gc && gc_pages.is_none() {
+            return Err("[memory.gc] requires pages=1..16".into());
+        }
+        if gc && (heap || inbound) {
+            return Err("managed GC cannot share heap or inbound profile".into());
+        }
+        if input && !input_decimal {
+            return Err("[input.stdin] requires format".into());
+        }
+        if input && (heap || gc || inbound) {
+            return Err("stdin decimal input is an isolated console profile".into());
+        }
         Ok(Self {
+            input_decimal,
+            gc_pages,
             heap_pages,
             stdout: stdout.unwrap_or(false),
             tcp_port,
         })
+    }
+    pub fn input_decimal_approved(&self) -> bool {
+        self.input_decimal
+    }
+    pub fn gc_pages_approved(&self) -> Option<u8> {
+        self.gc_pages
+    }
+    pub fn canonical_policy_with_gc(&self, stdout: bool, effective: Option<u8>) -> String {
+        assert!(effective.is_none() || effective == self.gc_pages);
+        let mut s = self.canonical_policy(stdout);
+        if let Some(p) = self.gc_pages {
+            s.push_str(&format!("memory.gc.pages.approved={p}\nmemory.gc.pages.effective={}\nmemory.gc.mapping_bytes={}\nmemory.gc.blocks={}\nmemory.gc.mapping=anonymous-private-rw-nonexec\n",effective.map(|p|p.to_string()).unwrap_or("none".into()),effective.map(|p|usize::from(p)*4096).unwrap_or(0),effective.map(|p|usize::from(p)*64).unwrap_or(0)));
+        }
+        s
     }
     pub fn heap_pages_approved(&self) -> Option<u8> {
         self.heap_pages
@@ -167,6 +237,14 @@ impl Manifest {
     }
     /// Stable semantic encoding, not source formatting. Effective permission
     /// must be reduced by the actual statically checked source import.
+    pub fn canonical_policy_with_input(&self, stdout: bool, effective: bool) -> String {
+        assert!(!effective || self.input_decimal);
+        let mut s = self.canonical_policy(stdout);
+        if self.input_decimal {
+            s.push_str(&format!("input.stdin.format.approved=uint64-decimal-line-v1\ninput.stdin.effective={effective}\n"));
+        }
+        s
+    }
     pub fn canonical_policy(&self, effective_stdout: bool) -> String {
         self.canonical_policy_with_listener(effective_stdout, None)
     }

@@ -71,6 +71,10 @@ with tempfile.TemporaryDirectory(prefix="xeo-owned-heap-") as td:
   read="\n".join(f"io.println(heap.unbox(h{i}))" for i in reversed(range(cap)))
   case(root,f"exact-budget-{pages}-pages",bind+"\n"+read,want="".join(f"{i+1}\n" for i in reversed(range(cap))),manifest=policy(pages),expected_pages=pages)
   case(root,f"exhaust-capacity-{pages}-pages",bind+"\nio.println(\"before\")\nlet last=heap.box(UInt64(999))\nio.println(\"unreachable\")",want="before\n",status=98,manifest=policy(pages))
+ # 0.76 intentionally changes the two old local-only rejection cases:
+ # concrete checked HeapBox parameters and results now transfer ownership.
+ case(root,"owner-parameter-transfer","var i:UInt64=0\nwhile i<1000 {use(heap.box(i)) i+=1}\nio.println(i)",defs="fn use(x:HeapBox<UInt64>){}",want="1000\n")
+ case(root,"owner-return-transfer","let h=make()\nio.println(heap.unbox(h))",defs="fn make()->HeapBox<UInt64>{return heap.box(UInt64(42))}",want="42\n",repro=True)
  case(root,"full-rebind-RHS-allocates-before-drop","var a=heap.box(UInt64(1))\nlet b=heap.box(UInt64(2))\nlet c=heap.box(UInt64(3))\nlet d=heap.box(UInt64(4))\na=heap.box(UInt64(5))\nio.println(heap.unbox(a))",want="",status=98)
  for label,manifest,imports,body,defs in [
   ("heap-without-manifest",None,"import std.io\nimport std.heap\n","let h=heap.box(UInt64(1))",""),
@@ -86,8 +90,10 @@ with tempfile.TemporaryDirectory(prefix="xeo-owned-heap-") as td:
   ("nested-heap-owner",policy(),"import std.io\nimport std.heap\n","let a=heap.box(UInt64(1))\nlet b=heap.box(a)",""),
   ("unbox-nonowner",policy(),"import std.io\nimport std.heap\n","io.println(heap.unbox(UInt64(1)))",""),
   ("affine-payload-denied",policy(),"import std.io\nimport std.heap\n","let a=own(UInt64(1))\nlet h=heap.box(a)",""),
-  ("owner-parameter-denied",policy(),"import std.io\nimport std.heap\n","let h=heap.box(UInt64(1))\nuse(h)","fn use(x:HeapBox<UInt64>){}"),
-  ("owner-return-denied",policy(),"import std.io\nimport std.heap\n","let h=make()","fn make()->HeapBox<UInt64>{return heap.box(UInt64(1))}"),
+  ("owner-parameter-without-allocation",policy(),"import std.io\nimport std.heap\n","","fn use(x:HeapBox<UInt64>){}"),
+  ("owner-transfer-without-grant",base,"import std.io\nimport std.heap\n","let h=make()","fn make()->HeapBox<UInt64>{return heap.box(UInt64(1))}"),
+  ("owner-transfer-without-import",policy(),"import std.io\n","let h=make()","fn make()->HeapBox<UInt64>{return heap.box(UInt64(1))}"),
+  ("owner-return-ignored-nonunit",policy(),"import std.io\nimport std.heap\n","make()","fn make()->HeapBox<UInt64>{return heap.box(UInt64(1))}"),
   ("owner-reference-denied",policy(),"import std.io\nimport std.heap\n","let h=heap.box(UInt64(1))\nuse(h)","fn use(x:&HeapBox<UInt64>){}"),
   ("manual-free-denied",policy(),"import std.io\nimport std.heap\n","let h=heap.box(UInt64(1))\nheap.free(h)",""),
   ("nested-owner-struct-field-denied",policy(),"import std.io\nimport std.heap\n","let h=heap.box(UInt64(1))\nlet p=Bad(h:h)","struct Bad{h:HeapBox<UInt64>}"),

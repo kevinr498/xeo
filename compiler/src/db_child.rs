@@ -68,7 +68,11 @@ _start:
   syscall
   test rax,rax
   jne .Lstartup_fail
-  mov eax,157
+"#,
+    );
+    s.push_str(crate::x86_startup::PERSONALITY_GUARD);
+    s.push_str(
+        r#"  mov eax,157
   mov edi,22
   mov esi,2
   lea rdx,[rip+.Lfilter_program]

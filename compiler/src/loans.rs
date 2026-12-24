@@ -108,7 +108,28 @@ impl Analysis<'_> {
         self.tick()?;
         match &e.kind {
             E::Int(_) | E::Bool(_) | E::String(_) => {}
-            E::Local(slot) => self.access(*slot, Access::Read(*slot), f)?,
+            E::Local(slot) | E::HeapPeek(slot) => self.access(*slot, Access::Read(*slot), f)?,
+            E::HeapVecAllocate { .. } => {}
+            E::HeapVecOp {
+                slot, op, operands, ..
+            } => {
+                for v in operands {
+                    self.expression(v, f)?;
+                }
+                self.access(
+                    *slot,
+                    if op.mutates() {
+                        Access::Write(*slot)
+                    } else {
+                        Access::Read(*slot)
+                    },
+                    f,
+                )?;
+            }
+            E::HeapReplace { slot, value } => {
+                self.expression(value, f)?;
+                self.access(*slot, Access::Write(*slot), f)?;
+            }
             E::MoveLocal(slot) => self.access(*slot, Access::Write(*slot), f)?,
             E::Borrow { slot, mutable } => {
                 self.access(*slot, Access::Borrow(*slot, *mutable), f)?

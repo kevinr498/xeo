@@ -152,7 +152,7 @@ impl Parser {
     }
     fn type_after_name(&mut self, name: String, span: Span) -> Result<TypeRef> {
         let builtin_arity = match name.as_str() {
-            "Optional" | "Owned" | "ArenaBox" | "HeapBox" => Some(1),
+            "Optional" | "Owned" | "ArenaBox" | "HeapBox" | "HeapVec" => Some(1),
             "Result" => Some(2),
             _ => None,
         };
@@ -246,6 +246,8 @@ impl Parser {
         let mut network = false;
         let mut web = false;
         let mut heap = false;
+        let mut gc = false;
+        let mut input = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
@@ -255,6 +257,8 @@ impl Parser {
                 ("std", "net") => &mut network,
                 ("std", "web") => &mut web,
                 ("std", "heap") => &mut heap,
+                ("std", "gc") => &mut gc,
+                ("std", "input") => &mut input,
                 _ => {
                     return Err(Diagnostic::new(
                         "SEC-001",
@@ -351,6 +355,8 @@ impl Parser {
             network,
             web,
             heap,
+            gc,
+            input,
             distinct,
             structs,
             enums,
@@ -772,6 +778,41 @@ impl Parser {
         })
     }
     #[inline(never)]
+    fn heap_vec_capacity_literal(&mut self, n: String, start: usize) -> Result<Expr> {
+        let tok = self.expect(
+            &T::Number(String::new()),
+            "canonical literal heap vector capacity 1..61",
+        )?;
+        let T::Number(raw) = tok.kind else {
+            unreachable!()
+        };
+        let capacity = raw
+            .parse::<u8>()
+            .ok()
+            .filter(|c| (1..=61).contains(c) && c.to_string() == raw)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    "HEAP-002",
+                    "heap.vec capacity requires canonical literal 1..61",
+                    tok.span.clone(),
+                )
+            })?;
+        let end = self
+            .expect(&T::RParen, "')' after exact heap vector capacity")?
+            .span
+            .end;
+        return Ok(Expr {
+            kind: ExprKind::Call(
+                n,
+                vec![Expr {
+                    kind: ExprKind::Int(i128::from(capacity)),
+                    span: tok.span,
+                }],
+            ),
+            span: start..end,
+        });
+    }
+    #[inline(never)]
     fn identifier_primary(&mut self, mut n: String, span: Span) -> Result<Expr> {
         let start = span.start;
         let end = span.end;
@@ -860,6 +901,9 @@ impl Parser {
             n.push_str(&part);
         }
         if self.eat(&T::LParen) {
+            if n == "heap.vec" {
+                return self.heap_vec_capacity_literal(n, start);
+            }
             let named = matches!(self.tokens.get(self.i).map(|t| &t.kind), Some(T::Ident(_)))
                 && matches!(self.tokens.get(self.i + 1).map(|t| &t.kind), Some(T::Colon))
                 && !matches!(self.tokens.get(self.i + 2).map(|t| &t.kind), Some(T::Colon));

@@ -19,6 +19,8 @@ pub fn entry(compiler: bool) -> i32 {
 #[cfg(feature = "libpq")]
 #[path = "broker.rs"]
 mod broker;
+#[path = "elf.rs"]
+mod elf;
 #[path = "migration.rs"]
 mod migration;
 /// Canonical source-bound proof evidence used identically by offline review
@@ -436,7 +438,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             let raw_path = stage.0.join("manifest.input");
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
-            let canonical = match &ir.listener {
+            let mut canonical = match &ir.listener {
+                None if input.manifest.input_decimal_approved() => input
+                    .manifest
+                    .canonical_policy_with_input(ir.stdout, ir.input_decimal),
+                None if input.manifest.gc_pages_approved().is_some() => input
+                    .manifest
+                    .canonical_policy_with_gc(ir.stdout, ir.gc_pages),
                 None if input.manifest.heap_pages_approved().is_some() => input
                     .manifest
                     .canonical_policy_with_heap(ir.stdout, ir.heap_pages),
@@ -455,6 +463,18 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                     ir.listener.as_ref().map(|l| l.port),
                 ),
             };
+            if ir.heap_vec {
+                canonical.push_str("memory.heap.vector=bounded-scalar-v1\n");
+            }
+            if ir.heap_access {
+                canonical.push_str("memory.heap.access=copy-peek-whole-replace-v1\n");
+            }
+            if ir.heap_transfer {
+                canonical.push_str("memory.heap.ownership=affine-by-value-functions-v1\n");
+            }
+            if let Some(layout) = &ir.gc_layout {
+                canonical.push_str(&layout.canonical_policy());
+            }
             let canonical_path = stage.0.join("manifest.effective");
             fs::write(&canonical_path, canonical.as_bytes()).map_err(|e| e.to_string())?;
             let canonical_hash = digest(&canonical_path)?;
@@ -770,45 +790,35 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .arg(&o),
         "GNU linker",
     )?;
-    validate_elf(&exe)?;
+    let validated = validate_elf(&exe)?;
     if let Some(evidence) = evidence {
-        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
-        if !binary.windows(evidence.len()).any(|w| w == evidence) {
-            return Err(
-                "error[BUILD-004]: canonical capability evidence missing from executable".into(),
-            );
+        if !validated.contains_readonly(&evidence) {
+            return Err("error[BUILD-004]: canonical capability evidence missing from immutable file-backed LOAD".into());
         }
     }
     if let Some(evidence) = asset_evidence {
-        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
         let payload = ir.listener.as_ref().unwrap().payload.as_bytes();
-        if !binary.windows(evidence.len()).any(|w| w == evidence)
-            || !binary.windows(payload.len()).any(|w| w == payload)
-        {
-            return Err(
-                "error[BUILD-004]: embedded HTML payload or evidence missing from executable"
-                    .into(),
-            );
+        if !validated.contains_readonly(&evidence) || !validated.contains_readonly(payload) {
+            return Err("error[BUILD-004]: embedded HTML payload or evidence missing from immutable file-backed LOAD".into());
         }
     }
     if site {
-        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
         if site_evidence
             .iter()
-            .any(|e| !binary.windows(e.len()).any(|w| w == e))
-            || site_assets.iter().any(|a| {
-                !binary
-                    .windows(a.payload.len())
-                    .any(|w| w == a.payload.as_bytes())
-            })
+            .any(|e| !validated.contains_readonly(e))
+            || site_assets
+                .iter()
+                .any(|a| !validated.contains_readonly(a.payload.as_bytes()))
         {
-            return Err("error[BUILD-004]: embedded site payload or manifest evidence missing from executable".into());
+            return Err("error[BUILD-004]: embedded site payload or manifest evidence missing from immutable file-backed LOAD".into());
         }
     }
     if let Some(evidence) = proof_evidence {
-        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
-        if !binary.windows(evidence.len()).any(|w| w == evidence) {
-            return Err("error[BUILD-004]: finite proof evidence missing from executable".into());
+        if !validated.contains_readonly(&evidence) {
+            return Err(
+                "error[BUILD-004]: finite proof evidence missing from immutable file-backed LOAD"
+                    .into(),
+            );
         }
     }
     let sha = digest(&exe)?;
@@ -837,6 +847,18 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "loopback-http-one-shot"
     } else if listener_port.is_some() {
         "loopback-one-shot"
+    } else if ir.input_decimal {
+        "console-untrusted-decimal-input-v1"
+    } else if ir.gc_layout.is_some() {
+        "console-typed-managed-graph-v1"
+    } else if ir.gc_pages.is_some() {
+        "console-managed-graph-v1"
+    } else if ir.heap_vec {
+        "console-owned-heap-vector-v1"
+    } else if ir.heap_access {
+        "console-owned-heap-access-v1"
+    } else if ir.heap_transfer {
+        "console-owned-heap-transfer-v1"
     } else if ir.heap_pages.is_some() {
         "console-owned-heap-v1"
     } else {
@@ -848,6 +870,10 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         r#"["poll(fixed record, count=1, timeout=500 or 5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "recvfrom(fd=4, fixed 512-byte buffer, flags=0, NULL addresses)", "sendto(fd=4, fixed 2048-byte buffer, length=1..2048, MSG_NOSIGNAL, NULL destination)", "exit"]"#
     } else if listener_port.is_some() {
         r#"["poll(fixed fd3 record, count=1, timeout=5000ms)", "accept4(fd=3, NULL addresses, NONBLOCK|CLOEXEC)", "sendto(fd=4, exact literal pointer/length, MSG_NOSIGNAL, NULL destination)", "exit"]"#
+    } else if ir.input_decimal && auth {
+        r#"["read(fd=0, fixed byte pointer, count=1)", "write(fd=1)", "exit"]"#
+    } else if ir.input_decimal {
+        r#"["read(fd=0, fixed byte pointer, count=1)", "exit"]"#
     } else if auth {
         r#"["write(fd=1)", "exit"]"#
     } else {
@@ -857,14 +883,58 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .map(|n| format!("  \"connection_budget\": {n},\n"))
         .unwrap_or_default();
     let heap_field=manifest.and_then(|m|m.heap_pages_approved()).map(|approved|{let effective=ir.heap_pages.map(|p|p.to_string()).unwrap_or("null".into());let bytes=ir.heap_pages.map(|p|usize::from(p)*4096).unwrap_or(0);let blocks=ir.heap_pages.map(|p|usize::from(p)*4).unwrap_or(0);format!("  \"manifest_heap_pages_approved\": {approved},\n  \"heap_pages_effective\": {effective},\n  \"heap_mapping_bytes\": {bytes},\n  \"heap_live_block_capacity\": {blocks},\n  \"heap_block_bytes\": 1024,\n  \"heap_payload_max_qwords\": 64,\n  \"heap_mapping_executable\": false,\n  \"heap_invalid_handle_exit\": 97,\n  \"heap_exhausted_exit\": 98,\n")}).unwrap_or_default();
-    let network_limit = if ir.heap_pages.is_some() {
+    let gc_field=manifest.and_then(|m|m.gc_pages_approved()).map(|approved|{let effective=ir.gc_pages.map(|p|p.to_string()).unwrap_or("null".into());let bytes=ir.gc_pages.map(|p|usize::from(p)*4096).unwrap_or(0);let blocks=ir.gc_pages.map(|p|usize::from(p)*64).unwrap_or(0);format!("  \"manifest_gc_pages_approved\": {approved},\n  \"gc_pages_effective\": {effective},\n  \"gc_mapping_bytes\": {bytes},\n  \"gc_node_capacity\": {blocks},\n  \"gc_block_bytes\": 64,\n  \"gc_root_slots\": 64,\n  \"gc_mapping_executable\": false,\n  \"gc_invalid_handle_exit\": 99,\n  \"gc_exhausted_exit\": 100,\n")}).unwrap_or_default();
+    let gc_typed_field = ir
+        .gc_layout
+        .as_ref()
+        .map(|l| {
+            let types = l
+                .types
+                .iter()
+                .map(|(name, repr)| {
+                    format!("{{\"name\":\"{name}\",\"representation\":\"{repr}\"}}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let roots = l
+                .roots
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("  \"gc_type_table\": [{types}],\n  \"gc_root_type_ids\": [{roots}],\n")
+        })
+        .unwrap_or_default();
+    let heap_vec_field = if ir.heap_vec {
+        "  \"heap_vector_max_capacity\": 61,\n  \"heap_vector_bounds_exit\": 101,\n  \"heap_vector_reallocates\": false,\n"
+    } else {
+        ""
+    };
+    let heap_access_field = if ir.heap_access {
+        "  \"heap_copy_peek_whole_replace\": true,\n"
+    } else {
+        ""
+    };
+    let heap_transfer_field = if ir.heap_transfer {
+        "  \"heap_affine_function_transfer\": true,\n"
+    } else {
+        ""
+    };
+    let input_field=manifest.filter(|m|m.input_decimal_approved()).map(|_|format!("  \"input_stdin_format_approved\": \"uint64-decimal-line-v1\",\n  \"input_stdin_effective\": {},\n  \"input_stdin_max_read_bytes\": {},\n  \"input_stdin_regular_readonly_current_offset\": {},\n  \"input_internal_integrity_exit\": 102,\n",ir.input_decimal,if ir.input_decimal {22}else{0},ir.input_decimal)).unwrap_or_default();
+    let network_limit = if ir.input_decimal {
+        "One inherited read-only regular fd0 at current offset, bounded decimal validation, no raw input exposure, no immutable file or hard IO time guarantee"
+    } else if ir.gc_layout.is_some() {
+        "Single fixed RW non-executable managed graph mapping, exact typed lexical roots and homogeneous edges, canonical scalar payload checks, synchronous tracing, no general heap or total memory/time bound"
+    } else if ir.gc_pages.is_some() {
+        "Single fixed anonymous-private read-write non-executable managed graph mapping before seccomp; exact lexical roots, synchronous tracing, no post-startup mapping calls, no general heap or total memory/time bound"
+    } else if ir.heap_pages.is_some() {
         "One fixed anonymous-private read-write non-executable heap mapping before seccomp; no post-startup mapping calls, no general network/filesystem capabilities, no GC, no total process memory or wall-clock bound"
     } else if connection_budget.is_some() {
         "Fixed loopback port, bounded sequential connections, no concurrency or keepalive; no general network/filesystem capabilities or wall-clock scheduling guarantee"
     } else {
         "No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload"
     };
-    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
+    let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n{budget_field}{heap_field}{heap_transfer_field}{heap_access_field}{heap_vec_field}{gc_field}{gc_typed_field}{input_field}  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"startup_memory_policy\": \"linux-x86_64-query-reject-read-implies-exec-v1\",\n  \"elf_validation\": \"elf64-static-wx-v2\",\n  \"canonical_policy_loaded_read_only\": {embedded},\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"{network_limit}\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
@@ -924,6 +994,11 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         } else {
             format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"proof_evidence_sha256\": \"{proof_sha}\",\n  \"formal_verification\": \"finite_exhaustive_typed_ir\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"ownership_availability_check\", \"effect_analysis\", \"capability_manifest_check\", \"finite_model_structure_and_domain_check\", \"exhaustive_finite_postconditions\"],\n  \"obligation_count\": {},\n  \"total_valuations\": {valuations},\n  \"total_evaluated_nodes\": {visits},\n  \"proven_properties\": [{}],\n  \"assumptions\": [\"closed typed IR semantics, primitive checked integer and Boolean operations\", \"all finite parameter values enumerated, including endpoints; no preconditions\", \"compiler lowering and native backend remain trusted, not independently proven\"],\n  \"runtime_checks\": [\"fixed-width checked arithmetic and conversions\", \"division by zero\", \"seccomp startup success\"],\n  \"unsupported\": [\"SMT and proof certificates\", \"general contracts, loops, effects, memory and concurrency proofs\", \"proof of generated machine code or compiler correctness\"]\n}}\n",ir.proofs.len(),proof_rows.join(", "))
         }
+    } else if ir.input_decimal {
+        format!(
+            r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","static_checks_performed":["lexer","parser","exact explicit input capability","immutable lexical raw token with one unconditional consuming validation","raw token erased before ordinary typed IR","closed native input intrinsic and exhaustive Result match","ordinary concrete type checking"],"runtime_checks":["regular read-only inherited fd0 and forbidden flag checks","no_new_privs and personality guard","seccomp full-width fd0 pointer and count equality","at most 22 one-byte read attempts with actual EOF for accepted line","canonical ASCII decimal and checked UInt64 arithmetic","exact initialized Result and InputError tags","private one-use input state and best-effort clearing"],"formal_verification":"unsupported","proven_properties":[],"unsupported":["arbitrary information-flow or native machine-code proof","immutable host input file/current offset or hard IO wallclock bound"]}}
+"#
+        )
     } else if site {
         let budget = connection_budget.unwrap();
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_literal_site_entry_check\", \"exact_approved_port_and_all_three_asset_name_checks\", \"bounded_regular_UTF8_asset_snapshots\", \"asset_payloads_and_site_manifest_evidence_embedded\", \"literal_connection_budget_1_to_16\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4 each connection\", \"4096-byte request ceiling\", \"three exact static GET request-line matches\", \"strict header allowlist and exact local Host\", \"observed trailing bytes rejected\", \"16 read and 32 send attempts per connection\", \"2048-byte response chunks and complete bounded response send\", \"close fd4 before reuse\", \"clear scratch, selected response and reset poll record\", \"accepted connection budget {budget}\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
@@ -938,7 +1013,12 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.22.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let inventory_version = if ir.input_decimal {
+        env!("CARGO_PKG_VERSION")
+    } else {
+        "0.22.0"
+    };
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"{inventory_version}\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
     let asset_provenance = if let Some(site_sha) = site_manifest_sha.as_ref() {
         format!(
             "  \"embedded_site_manifest_sha256\": \"{site_sha}\",\n  \"embedded_assets\": [{}],\n",
@@ -961,7 +1041,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             }
         })
         .unwrap_or_default();
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"0.22.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}{proof_provenance}  \"compiler_version\":\"{inventory_version}\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let mut sidecars = vec![
         (".security.json", security),
         (".verification.json", verification),
@@ -994,7 +1074,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             .map_err(|e| format!("error[RUN-001]: {e}"))?;
         return Ok(exit_code(status));
     }
-    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
+    println!("Built {} ({} bytes)\n  native static ELF, Linux x86_64\n  SHA-256: {}\n  sandbox: fail-closed startup, {}\n  formal verification: {}",output.display(),bytes,sha,if connection_budget.is_some(){"loopback HTTP fd3/fd4, bounded sequential connections and close"}else if http{"loopback HTTP fd3/fd4, bounded request and response, exit"}else if listener_port.is_some(){"loopback listener fd3, accepted fd4, fixed literal send and exit"}else if ir.input_decimal && auth{"bounded inherited regular fd 0 read, stdout fd 1 and exit"}else if ir.input_decimal{"bounded inherited regular fd 0 read and exit"}else if auth{"stdout fd 1 and exit only"}else{"exit only"},if ir.proofs.is_empty(){"no finite postconditions declared; general proof unsupported".to_owned()}else if affine_proofs {format!("{} checked contract(s) verified over typed IR",ir.proofs.len())}else{format!("{} finite postcondition(s) verified over typed IR",ir.proofs.len())});
     Ok(0)
 }
 // Offline schema artifact publication: validate complete model before staging,
@@ -1219,45 +1299,10 @@ fn digest(path: &Path) -> Result<String, String> {
     }
     Ok(sha)
 }
-fn validate_elf(p: &Path) -> Result<(), String> {
-    let b = fs::read(p).map_err(|e| e.to_string())?;
-    let bad = || {
-        "error[BUILD-004]: generated image is not a valid static little-endian x86_64 ELF"
-            .to_string()
-    };
-    if b.len() < 64
-        || &b[..7] != b"\x7fELF\x02\x01\x01"
-        || u16::from_le_bytes(b[16..18].try_into().unwrap()) != 2
-        || u16::from_le_bytes(b[18..20].try_into().unwrap()) != 62
-    {
-        return Err(bad());
-    }
-    let offset = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
-    let entsize = u16::from_le_bytes(b[54..56].try_into().unwrap()) as usize;
-    let count = u16::from_le_bytes(b[56..58].try_into().unwrap()) as usize;
-    if entsize != 56
-        || count == 0
-        || offset
-            .checked_add(count.checked_mul(entsize).ok_or_else(bad)?)
-            .ok_or_else(bad)?
-            > b.len()
-    {
-        return Err(bad());
-    }
-    for i in 0..count {
-        let n = offset + i * entsize;
-        let kind = u32::from_le_bytes(b[n..n + 4].try_into().unwrap());
-        let flags = u32::from_le_bytes(b[n + 4..n + 8].try_into().unwrap());
-        if kind == 3
-            || kind == 2
-            || (kind == 0x6474e551 && flags & 1 != 0)
-            || (kind == 1 && flags & 3 == 3)
-        {
-            return Err(bad());
-        }
-    }
-    Ok(())
+fn validate_elf(p: &Path) -> Result<elf::ValidatedImage, String> {
+    elf::read_and_validate(p)
 }
+
 struct Stage(PathBuf);
 impl Stage {
     fn new(parent: &Path) -> io::Result<Self> {

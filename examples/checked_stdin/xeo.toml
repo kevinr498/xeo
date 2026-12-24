@@ -1,0 +1,8 @@
+[security]
+default = "deny"
+
+[console]
+stdout = true
+
+[input.stdin]
+format = "uint64-decimal-line-v1"

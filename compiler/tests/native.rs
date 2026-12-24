@@ -1526,7 +1526,7 @@ fn diagnostic_listener_startup(text: &str) -> String {
         }
         instrumented.push('\n');
     }
-    assert_eq!(n, 9, "unexpected native startup branch count");
+    assert_eq!(n, 11, "unexpected native startup branch count");
     instrumented.push_str(marker);
     instrumented.push_str(post);
     let old = ".Lstartup_fail:\n";
@@ -1550,7 +1550,7 @@ fn atomic_listener_port(text: &str) -> String {
 fn run_probe_asm(text: &str) -> Output {
     let instrumented = instrument_listener_startup(text);
     let result = run_asm(&instrumented);
-    assert!(!matches!(result.status.code(),Some(101..=109)),"native probe startup failed at stage {:?} (1=no_new_privs,2..4=stdio,5=close_range,6=socket,7=bind,8=listen,9=seccomp)",result.status.code());
+    assert!(!matches!(result.status.code(),Some(101..=111)),"native probe startup failed at stage {:?} (1=no_new_privs,2..3=personality,4..6=stdio,7=close_range,8=socket,9=bind,10=listen,11=seccomp)",result.status.code());
     result
 }
 fn listener_probe(instructions: &str) -> Output {
@@ -1649,13 +1649,29 @@ fn listener_startup_conflict_and_timeout_fail_closed() {
         1,
     );
     assert_ne!(invalid, asm);
-    // Distinguish the ninth startup branch (seccomp installation) from
+    // Force the exact personality query's negative and unsafe-bit results.
+    // The diagnostic labels distinguish both newly guarded reasons from a
+    // failure in the actual no_new_privs/socket/filter installation.
+    let personality = "  mov eax, 135\n  mov edi, -1\n  syscall\n";
+    assert_eq!(asm.matches(personality).count(), 1);
+    for (word, stage) in [("  mov rax, -1\n", 102), ("  mov eax, 0x0400000\n", 103)] {
+        let forced = asm.replacen(personality, &format!("{personality}{word}"), 1);
+        assert_eq!(
+            run_asm(&instrument_listener_startup(&forced)).status.code(),
+            Some(stage)
+        );
+        assert_eq!(
+            run_asm(&atomic_listener_port(&forced)).status.code(),
+            Some(125)
+        );
+    }
+    // Distinguish the eleventh startup branch (seccomp installation) from
     // earlier socket/bind failures, then retain the real fatal125 check.
     assert_eq!(
         run_asm(&instrument_listener_startup(&invalid))
             .status
             .code(),
-        Some(109)
+        Some(111)
     );
     assert_eq!(
         run_asm(&atomic_listener_port(&invalid)).status.code(),

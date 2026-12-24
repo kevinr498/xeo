@@ -1,6 +1,6 @@
 # Xeo Roadmap
 
-Xeo aims to combine approachable syntax, native execution, rigorous static typing, capability-based security and verifiable correctness. This is a roadmap, not a promise of production support. Every completed item requires tests and evidence.
+Xeo aims to combine approachable syntax, native execution, rigorous static typing, capability-based security and verifiable correctness. This is a roadmap, not a promise of production support. Every completed item requires tests and evidence. The defining principle is **security is enforced by the language, not entrusted to the developer.** See the normative [security charter and acceptance gates](specification/security-charter.md), including separate planned/implemented/independently tested/formally proven statuses.
 
 | Milestone | Status | Release gate |
 |---|---|---|
@@ -82,6 +82,14 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.71: Native fixed-length typed value arrays | **Complete (experimental bounded)** | Exact context and initialization, bounded layout, checked native index, left-to-right evaluation and aggregate ABI |
 | 0.72: Bounded native owned heap | **Complete (experimental bounded)** | Explicit approved anonymous non-executable mapping, affine local owner, validated generation handle, deterministic supported scope/exception cleanup |
 | 0.73: Inferred local loans | **Complete (experimental bounded)** | Last-use shared/exclusive local loans with conservative control-flow and exceptional successors, no escaping or heap references |
+| 0.74: Optional managed graph tracing | **Complete (experimental bounded)** | Explicit isolated native graph mapping, checked generation handles, precise lexical roots, cycle tracing and sweep; no general typed GC or resource finalizers |
+| 0.75: Typed managed graph payloads | **Complete (experimental bounded)** | Explicit Gc<T> integer/Bool/distinct nominal payloads, homogeneous edges, runtime logical type tags, canonical value checks |
+| 0.76: Native affine heap function transfer | **Complete (experimental bounded)** | Exact concrete by-value function parameters and returns, source move clearing, deterministic callee cleanup and preserved returned owner |
+| 0.77: Owned heap payload access | **Complete (experimental bounded)** | Non-consuming exact typed copy and complete mutable replacement with same handle, checked runtime generation and width, no added allocation |
+| 0.78: Bounded scalar owned vectors | **Complete (experimental bounded)** | Exact type and fixed capacity 1–61, checked variable length/indices, affine cleanup, explicit GC separation and native negative tests |
+| 0.79: Effective native x86 executable hardening (XE-BIN-01/XE-CAP-01) | **Complete (experimental bounded)** | All admitted x86 emitters guard inherited personality; strict generated ELF and immutable evidence ranges, actual NX/syscall/failure probes; no PIE/CFI claim |
+| 0.80: Checked inherited decimal input (XE-IN-01/02) | **Complete (experimental bounded)** | Explicit regular-file fd0 grant, closed single-use untrusted token, native checked canonical UInt64 Result and exact compile/kernel negative cases |
+| General untrusted and context-safe values | Planned | Additional real trust boundaries and named context validators, source-to-sink information-flow/secret checks; no universal sanitizer |
 | Inferred lifetime regions and generalized ownership | Planned | Non-escaping local borrow regions and checked last-use, CFG joins, loops and exception edges; broader heap ownership only as sound |
 | Optional garbage-collected managed values | Planned | Selectively linked opt-in managed heap, pure data/shareable graph types; critical resources remain deterministically owned; no mandatory collector |
 | Native Xeo PostgreSQL | Next / planned | General typed reads/writes, query expressions and calls, application capabilities, mandatory owned transaction scopes and broader DML, migrations, bounded pooling, actual RLS and transactional outbox tests |

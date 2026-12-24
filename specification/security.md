@@ -2,6 +2,8 @@
 
 ## Security statement
 
+**Security is enforced by the language, not entrusted to the developer.** The [security charter and acceptance gates](security-charter.md) establish cross-cutting normative targets and stable requirement IDs. This threat model and the versioned feature entries below describe scoped assumptions and actual evidence rather than claiming all targets are implemented.
+
 Xeo's design is security-first, not yet security-certified. Its guarantee boundary must be documented per feature and platform. Source-level rejection of arbitrary system calls is necessary but not sufficient for native executable sandboxing. No production readiness implied by bootstrap binaries.
 
 ## Assets and adversaries
@@ -61,3 +63,7 @@ The [0.14 manifest](capability-manifest.md) adds strict build-time association a
 **0.29 status:** [Typed native rollback-before-catch](postgresql-rollback-handler.md) is a closed transaction catch bridge. A pure ordinary native typed handler receives confirmed rolled-back stage and reason only; no user retry or write, unknown/unconfirmed outcomes bypass. General catches inside a transaction and rollback-only language handles remain planned.
 
 **0.30 status:** [Owned rollback-only trusted-host write transaction](postgresql-owned-transaction.md) is a separate move-only Rust handle that irreversibly rolls back and discards on any failed operation; caught errors cannot allow a later commit. The prior native source profile is fixed-scope, not yet a general ownership-managed source transaction or in-scope catch interface.
+
+**0.79 x86 security update:** [effective native executable hardening](x86-executable-hardening.md) applies a fail-closed personality query to all existing compiler-generated x86 console, listener and DB child emitters. Restricted generated ELF range/layout and immutable evidence checks and actual kernel NX/denial validation expand the bounded XE-BIN-01/CAP-01 scope. This does not certify the host broker or claim general exploit mitigations/production readiness.
+
+**0.80 input update:** [checked decimal stdin](checked-stdin.md) admits only a sealed single-use Untrusted<DecimalLine> source token, a named native bounded validator returning typed Result, explicit grant and exact fd0 byte-read seccomp guard. It establishes a narrow actual XE-IN-01/02 boundary, not general taint tracking, arbitrary file input or a formal information-flow proof.

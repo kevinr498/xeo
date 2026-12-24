@@ -8,6 +8,8 @@ pub mod db_rollback_child;
 pub mod db_staged_child;
 pub mod db_write_child;
 pub mod diag;
+mod gc;
+mod input;
 pub mod ir;
 mod lexer;
 mod listener;
@@ -19,6 +21,7 @@ mod sema;
 mod specialize;
 pub mod types;
 pub mod verifier;
+mod x86_startup;
 
 use diag::{Diagnostic, Result};
 
@@ -85,6 +88,26 @@ pub fn check_with_asset_loader(
                 f.span.clone(),
             ));
         }
+    }
+    if ast.input {
+        if ast.stdout && !manifest.is_some_and(|m| m.stdout_approved()) {
+            return Err(Diagnostic::new(
+                "SEC-005",
+                "import std.io requires explicit console.stdout = true",
+                0..0,
+            ));
+        }
+        return input::check(ast, manifest.is_some_and(|m| m.input_decimal_approved()));
+    }
+    if ast.gc {
+        if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {
+            return Err(Diagnostic::new(
+                "SEC-005",
+                "import std.io requires console.stdout = true in xeo.toml",
+                0..0,
+            ));
+        }
+        return gc::check(ast, manifest.and_then(|m| m.gc_pages_approved()));
     }
     if ast.heap && (ast.network || ast.web) {
         return Err(Diagnostic::new(

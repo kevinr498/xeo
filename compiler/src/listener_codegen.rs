@@ -23,6 +23,7 @@ _start:
   jne .Lstartup_fail
 "#,
     );
+    out.push_str(crate::x86_startup::PERSONALITY_GUARD);
     for fd in 0..3 {
         writeln!(out,"  mov eax, 72\n  mov edi, {fd}\n  mov esi, 1\n  xor edx, edx\n  syscall\n  test rax, rax\n  js .Lstartup_fail").unwrap();
     }

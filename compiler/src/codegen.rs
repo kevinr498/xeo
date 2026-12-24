@@ -41,12 +41,19 @@ pub fn generate(program: &ir::Program) -> String {
     };
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    g.out.push_str(crate::x86_startup::PERSONALITY_GUARD);
+    if program.input_decimal {
+        // fstat on inherited fd0 only; exact regular-file type, no path.
+        // F_GETFL: O_RDONLY (access bits zero), not O_PATH or O_DIRECT.
+        g.out.push_str("  mov eax, 5\n  xor edi, edi\n  lea rsi, [rip + .Linput_stat]\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n  mov eax, DWORD PTR [rip + .Linput_stat + 24]\n  and eax, 0xf000\n  cmp eax, 0x8000\n  jne .Lstartup_fail\n  mov eax, 72\n  xor edi, edi\n  mov esi, 3\n  xor edx, edx\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x204003\n  jnz .Lstartup_fail\n  mov eax, 436\n  mov edi, 3\n  mov esi, -1\n  xor edx, edx\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    }
     if let Some(pages) = program.heap_pages {
         assert!((1..=16).contains(&pages));
-        // Reject inherited Linux READ_IMPLIES_EXEC before creating RW memory.
-        // personality(0xffffffff) queries only; it cannot change personality.
-        g.out.push_str("  mov eax, 135\n  mov edi, -1\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x0400000\n  jnz .Lstartup_fail\n");
         writeln!(g.out,"  mov eax, 9\n  xor edi, edi\n  mov esi, {}\n  mov edx, 3\n  mov r10d, 34\n  mov r8, -1\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jle .Lstartup_fail\n  test rax, 4095\n  jnz .Lstartup_fail\n  mov QWORD PTR [rip + .Lheap_base], rax",usize::from(pages)*4096).unwrap();
+    }
+    if let Some(pages) = program.gc_pages {
+        assert!((1..=16).contains(&pages));
+        writeln!(g.out,"  mov eax, 9\n  xor edi, edi\n  mov esi, {}\n  mov edx, 3\n  mov r10d, 34\n  mov r8, -1\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jle .Lstartup_fail\n  test rax, 4095\n  jnz .Lstartup_fail\n  mov QWORD PTR [rip + .Lgc_base], rax",usize::from(pages)*4096).unwrap();
     }
     g.out.push_str("  mov eax, 157\n  mov edi, 22\n  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
     writeln!(
@@ -61,7 +68,43 @@ pub fn generate(program: &ir::Program) -> String {
             .push_str(".Lcontract_fail:\n  mov edi, 78\n  jmp .Lexit\n");
     }
     for (i, f) in program.functions.iter().enumerate() {
-        g.function(i, f)
+        if let Some((create, tag)) = program.gc_layout.as_ref().and_then(|layout| {
+            let (create, tail) = if let Some(t) = f.name.strip_prefix("$gc_create_") {
+                (true, t)
+            } else {
+                (false, f.name.strip_prefix("$gc_value_")?)
+            };
+            let tag = tail.parse::<u8>().ok()?;
+            (tag > 0 && usize::from(tag) <= layout.types.len() && tag.to_string() == tail)
+                .then_some((create, tag))
+        }) {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  mov {}, {tag}\n  jmp {}",
+                if create { "edx" } else { "esi" },
+                if create { ".Lgc_create" } else { ".Lgc_value" }
+            )
+            .unwrap();
+        } else if program.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  jmp {}",
+                crate::gc::intrinsic(&f.name).unwrap()
+            )
+            .unwrap();
+        } else if program.input_decimal && crate::input::intrinsic(&f.name).is_some() {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  jmp {}",
+                crate::input::intrinsic(&f.name).unwrap()
+            )
+            .unwrap();
+        } else {
+            g.function(i, f)
+        }
+    }
+    if program.input_decimal {
+        g.out.push_str(include_str!("input_runtime.S"));
     }
     if program.stdout {
         g.out.push_str(IO_RUNTIME);
@@ -72,6 +115,22 @@ pub fn generate(program: &ir::Program) -> String {
     if let Some(pages) = program.heap_pages {
         writeln!(g.out, ".set .Lheap_block_count, {}", usize::from(pages) * 4).unwrap();
         g.out.push_str(HEAP_RUNTIME);
+        if program.heap_access {
+            g.out.push_str(include_str!("heap_access_runtime.S"));
+        }
+        if program.heap_vec {
+            g.out.push_str(include_str!("heap_vec_runtime.S"));
+        }
+    }
+    if let Some(pages) = program.gc_pages {
+        writeln!(g.out, ".set .Lgc_count, {}", usize::from(pages) * 64).unwrap();
+        if let Some(layout) = &program.gc_layout {
+            assert!((1..=16).contains(&layout.types.len()));
+            writeln!(g.out, ".set .Lgc_type_count, {}", layout.types.len()).unwrap();
+            g.out.push_str(include_str!("gc_typed_runtime.S"));
+        } else {
+            g.out.push_str(include_str!("gc_runtime.S"));
+        }
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -84,6 +143,19 @@ pub fn generate(program: &ir::Program) -> String {
         (0x06, 0, 0, 0x80000000),
         (0x20, 0, 0, 0),
     ];
+    if program.input_decimal {
+        // Nonmatching read dispatch preserves syscall number in accumulator.
+        // Six exact dword checks for fd, pointer and count; any mismatch kills.
+        bpf.push((0x15, 0, 19, 0));
+        for (offset, value) in [(20, 0), (16, 0), (28, 0), (24, u32::MAX), (36, 0), (32, 1)] {
+            bpf.extend([
+                (0x20, 0, 0, offset),
+                (0x15, 1, 0, value),
+                (0x06, 0, 0, 0x80000000),
+            ]);
+        }
+        bpf.push((0x06, 0, 0, 0x7fff0000));
+    }
     if program.stdout {
         bpf.extend([
             (0x15, 8, 0, 60),
@@ -106,7 +178,18 @@ pub fn generate(program: &ir::Program) -> String {
         ])
     }
     for (code, jt, jf, k) in &bpf {
-        writeln!(g.out, "  .short {code}\n  .byte {jt}, {jf}\n  .long {k}").unwrap();
+        if program.input_decimal && *code == 0x15 && *k == u32::MAX {
+            // Trusted static GNU linker places the fixed symbol below 4GiB;
+            // an unrepresentable address fails relocation, and high dword 0
+            // is separately enforced in the filter.
+            writeln!(
+                g.out,
+                "  .short {code}\n  .byte {jt}, {jf}\n  .long .Linput_byte"
+            )
+            .unwrap();
+        } else {
+            writeln!(g.out, "  .short {code}\n  .byte {jt}, {jf}\n  .long {k}").unwrap();
+        }
     }
     writeln!(
         g.out,
@@ -114,6 +197,37 @@ pub fn generate(program: &ir::Program) -> String {
         bpf.len()
     )
     .unwrap();
+    if let Some(layout) = &program.gc_layout {
+        g.out.push_str(".Lgc_root_types:\n  .byte ");
+        writeln!(
+            g.out,
+            "{}",
+            layout
+                .roots
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+        g.out.push_str(".Lgc_descriptors:\n  .byte 0, ");
+        writeln!(
+            g.out,
+            "{}",
+            layout
+                .types
+                .iter()
+                .map(|(_, p)| match p {
+                    Primitive::Bool => 1,
+                    Primitive::Integer(i) => i.bits + if i.signed { 128 } else { 0 },
+                    Primitive::String => unreachable!("sealed GC type"),
+                })
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .unwrap();
+    }
     if program.stdout {
         g.out.push_str(".Lnewline:\n  .byte 10\n.Ltrue:\n  .byte 116, 114, 117, 101, 10\n.Lfalse:\n  .byte 102, 97, 108, 115, 101, 10\n");
     }
@@ -139,6 +253,11 @@ pub fn generate(program: &ir::Program) -> String {
     if program.heap_pages.is_some() {
         g.out
             .push_str("\n.section .bss\n.balign 8\n.Lheap_base:\n  .quad 0\n");
+    }
+    if program.gc_pages.is_some() {
+        g.out.push_str(
+            "\n.section .bss\n.balign 8\n.Lgc_base:\n  .quad 0\n.Lgc_roots:\n  .zero 512\n",
+        );
     }
     g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     g.out
@@ -831,6 +950,116 @@ impl Generator {
                         Self::frame_mem(temp, words, 0)
                     ));
                 }
+            }
+            E::HeapVecAllocate {
+                capacity,
+                descriptor,
+            } => {
+                assert!((1..=61).contains(capacity));
+                let words = usize::from(*capacity) + 3;
+                let temp = self.scratch(words);
+                // Initialize every occupied word, including spare elements.
+                for i in 0..words {
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, 0",
+                        Self::frame_mem(temp, words, i)
+                    ));
+                }
+                self.emit(&format!(
+                    "mov rax, {:#x}",
+                    0x58454f5645430000u64 | u64::from(*descriptor)
+                ));
+                self.emit(&format!(
+                    "mov QWORD PTR {}, rax",
+                    Self::frame_mem(temp, words, 0)
+                ));
+                self.emit(&format!(
+                    "mov QWORD PTR {}, {capacity}",
+                    Self::frame_mem(temp, words, 2)
+                ));
+                self.emit(&format!("lea rdi, {}", Self::frame_mem(temp, words, 0)));
+                self.emit(&format!("mov esi, {words}"));
+                self.call(".Lheap_allocate");
+            }
+            E::HeapVecOp {
+                slot,
+                descriptor,
+                op,
+                operands,
+            } => {
+                use ir::VecOp as V;
+                // Evaluate all scalar operands left-to-right before loading
+                // target. A nested pop may change length; final helper sees
+                // current layout/length and checks the full index against it.
+                let expected = match op {
+                    V::Len | V::Capacity | V::Pop => 0,
+                    V::At | V::Push => 1,
+                    V::Set => 2,
+                };
+                assert_eq!(operands.len(), expected);
+                for value in operands {
+                    self.expr(value);
+                    self.push("rax");
+                }
+                if operands.len() == 2 {
+                    self.pop("rdx");
+                }
+                if !operands.is_empty() {
+                    self.pop("rsi");
+                }
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("mov ecx, {descriptor}"));
+                self.call(match op {
+                    V::Len => ".Lheap_vec_len",
+                    V::Capacity => ".Lheap_vec_capacity",
+                    V::At => ".Lheap_vec_at",
+                    V::Push => ".Lheap_vec_push",
+                    V::Set => ".Lheap_vec_set",
+                    V::Pop => ".Lheap_vec_pop",
+                });
+            }
+            E::HeapPeek(slot) => {
+                let words = e.ty.words();
+                let temp = self.scratch(words);
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("lea rsi, {}", Self::frame_mem(temp, words, 0)));
+                self.emit(&format!("mov edx, {words}"));
+                self.call(".Lheap_peek");
+                if e.ty.aggregate() {
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, words, 0)));
+                } else {
+                    self.emit(&format!(
+                        "mov rax, QWORD PTR {}",
+                        Self::frame_mem(temp, words, 0)
+                    ));
+                }
+            }
+            E::HeapReplace { slot, value } => {
+                // RHS runs once, before loading target. Aggregate results are
+                // already initialized frame values; scalar gets a private word.
+                self.expr(value);
+                if !value.ty.aggregate() {
+                    let temp = self.scratch(1);
+                    self.emit(&format!(
+                        "mov QWORD PTR {}, rax",
+                        Self::frame_mem(temp, 1, 0)
+                    ));
+                    self.emit(&format!("lea rax, {}", Self::frame_mem(temp, 1, 0)));
+                }
+                self.emit("mov rsi, rax");
+                self.emit(&format!(
+                    "mov rdi, QWORD PTR {}",
+                    Self::frame_mem(*slot, 1, 0)
+                ));
+                self.emit(&format!("mov edx, {}", value.ty.words()));
+                self.call(".Lheap_replace");
+                self.emit("xor eax, eax");
             }
             E::ArenaAllocate(value) => {
                 self.arena_used = true;

@@ -1,0 +1,21 @@
+import std.input
+import std.io
+
+fn main() {
+    let raw: Untrusted<DecimalLine> = input.readDecimal()
+    let parsed = input.validateUInt64(raw)
+    match parsed {
+        Ok(n) => { io.println(n) }
+        Err(error) => {
+            match error {
+                Io => { io.println("Io") }
+                Empty => { io.println("Empty") }
+                Malformed => { io.println("Malformed") }
+                Overflow => { io.println("Overflow") }
+                TooLong => { io.println("TooLong") }
+                Trailing => { io.println("Trailing") }
+                MissingTerminator => { io.println("MissingTerminator") }
+            }
+        }
+    }
+}

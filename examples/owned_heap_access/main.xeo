@@ -1,0 +1,19 @@
+import std.io
+import std.heap
+fn read(b:HeapBox<UInt64>)->UInt64 {
+    return heap.peek(b)
+}
+fn main() {
+    var balance=heap.box(UInt64(42))
+    let before=heap.peek(balance)
+    heap.replace(balance,heap.peek(balance)+UInt64(26))
+    io.println(before)
+    io.println(heap.peek(balance))
+    io.println(read(balance))
+    let initial:[UInt64;2]=[10,20]
+    var numbers=heap.box(initial)
+    let saved=heap.peek(numbers)
+    heap.replace(numbers,[30,40])
+    io.println(saved[UInt64(1)])
+    io.println(heap.unbox(numbers)[UInt64(1)])
+}

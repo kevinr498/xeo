@@ -152,8 +152,14 @@ pub fn check(
         }
     };
     Ok(ir::Program {
+        input_decimal: false,
         stdout: false,
         heap_pages: None,
+        heap_transfer: false,
+        heap_access: false,
+        heap_vec: false,
+        gc_pages: None,
+        gc_layout: None,
         listener: Some(ir::Listener {
             port: approved,
             payload,
