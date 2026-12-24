@@ -977,3 +977,200 @@ fn real_kernel_finite_profile_guard_and_syscall_authority() {
         assert_eq!(run_asm(&altered).status.signal(),Some(31),"syscall {nr}");
     }
 }
+
+fn heap_fixture(src:&str,pages:u8)->String{
+    let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[console]\nstdout=true\n[memory.heap]\npages={pages}\n")).unwrap();
+    let p=xeo_compiler::check_with_manifest(src,Some(&m)).unwrap();
+    aarch64::generate(&p).unwrap()
+}
+fn heap_inject(asm:&str,body:&str)->String{
+    let marker=".Lfn0:\n";
+    assert_eq!(asm.matches(marker).count(),1);
+    asm.replace(marker,&format!("{marker}{body}\n"))
+}
+#[test]
+fn heap_native_probe_instrumentation_preflight(){
+    let asm=heap_fixture("import std.heap fn main(){let h=heap.box(1)}",1);
+    for marker in ["  mov x1,#.Lheap_bytes","  mov x8,#222\n  svc #0","  tbnz x0, #22, .Lstartup_fail",".Lfn0:\n",".Lheap_allocate:",".Lheap_release:",".Lheap_consume:"]{
+        assert_eq!(asm.matches(marker).count(),1,"marker {marker}");
+    }
+    assert!(heap_inject(&asm,"  brk #0").contains(".Lfn0:\n  brk #0"));
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_owned_heap_generation_capacity_and_zeroized_blocks(){
+    let asm=heap_fixture("import std.heap fn main(){let h=heap.box(1)}",1);
+    let probe=|body:&str|run_asm(&heap_inject(&asm,body));
+    for h in ["0","1","128","133","-1"]{
+        assert_eq!(probe(&format!("  mov x0,#{h}\n  bl .Lheap_release\n  brk #0")).status.code(),Some(97),"handle {h}");
+    }
+    let stale=r#"  sub sp,sp,#16
+  mov x19,#42
+  str x19,[sp]
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x19,x0
+  bl .Lheap_release
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x0,x19
+  bl .Lheap_release
+  brk #0"#;
+    assert_eq!(probe(stale).status.code(),Some(97));
+    let wrong=r#"  sub sp,sp,#16
+  mov x9,#42
+  str x9,[sp]
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x1,sp
+  mov x2,#2
+  bl .Lheap_consume
+  brk #0"#;
+    assert_eq!(probe(wrong).status.code(),Some(97));
+    for (ptr,width) in [("xzr",1),("sp",0),("sp",65)]{
+        assert_eq!(probe(&format!("  mov x0,{ptr}\n  mov x1,#{width}\n  bl .Lheap_allocate\n  brk #0")).status.code(),Some(97));
+    }
+    let dirty=r#"  adrp x19,.Lheap_base
+  add x19,x19,:lo12:.Lheap_base
+  ldr x19,[x19]
+  add x9,x19,#16
+  mov x10,#64
+  mov x11,#-1
+.Ltest_dirty:
+  str x11,[x9],#8
+  subs x10,x10,#1
+  b.ne .Ltest_dirty
+  sub sp,sp,#16
+  mov x9,#42
+  str x9,[sp]
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x20,x0
+  ldr x9,[x19,#16]
+  cmp x9,#42
+  b.ne .Lheap_invalid
+  add x9,x19,#24
+  mov x10,#63
+.Ltest_clear_before:
+  ldr x11,[x9],#8
+  cbnz x11,.Lheap_invalid
+  subs x10,x10,#1
+  b.ne .Ltest_clear_before
+  mov x0,x20
+  bl .Lheap_release
+  ldr x9,[x19,#8]
+  cbnz x9,.Lheap_invalid
+  add x9,x19,#16
+  mov x10,#64
+.Ltest_clear_after:
+  ldr x11,[x9],#8
+  cbnz x11,.Lheap_invalid
+  subs x10,x10,#1
+  b.ne .Ltest_clear_after
+  mov x0,xzr
+  b .Lexit"#;
+    assert_eq!(probe(dirty).status.code(),Some(0));
+    let full_copy=r#"  sub sp,sp,#1024
+  mov x9,sp
+  mov x10,#64
+.Ltest_full_fill:
+  str x10,[x9],#8
+  subs x10,x10,#1
+  b.ne .Ltest_full_fill
+  mov x0,sp
+  mov x1,#64
+  bl .Lheap_allocate
+  add x1,sp,#512
+  mov x2,#64
+  bl .Lheap_consume
+  add x9,sp,#512
+  mov x10,#64
+.Ltest_full_copy:
+  ldr x11,[x9],#8
+  cmp x11,x10
+  b.ne .Lheap_invalid
+  subs x10,x10,#1
+  b.ne .Ltest_full_copy
+  adrp x9,.Lheap_base
+  add x9,x9,:lo12:.Lheap_base
+  ldr x9,[x9]
+  ldr x10,[x9,#8]
+  cbnz x10,.Lheap_invalid
+  add x9,x9,#16
+  mov x10,#64
+.Ltest_full_zero:
+  ldr x11,[x9],#8
+  cbnz x11,.Lheap_invalid
+  subs x10,x10,#1
+  b.ne .Ltest_full_zero
+  mov x0,xzr
+  b .Lexit"#;
+    assert_eq!(probe(full_copy).status.code(),Some(0));
+    let generation=r#"  adrp x19,.Lheap_base
+  add x19,x19,:lo12:.Lheap_base
+  ldr x19,[x19]
+  mov x9,#0x1ffffffffffffff
+  sub x9,x9,#1
+  str x9,[x19]
+  sub sp,sp,#16
+  mov x9,#7
+  str x9,[sp]
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  mov x9,#0xffffffffffffff81
+  cmp x0,x9
+  b.ne .Lheap_invalid
+  bl .Lheap_release
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  cmp x0,#130
+  b.ne .Lheap_invalid
+  mov x0,xzr
+  b .Lexit"#;
+    assert_eq!(probe(generation).status.code(),Some(0));
+    let retired=r#"  adrp x9,.Lheap_base
+  add x9,x9,:lo12:.Lheap_base
+  ldr x9,[x9]
+  mov x10,#0x1ffffffffffffff
+  str x10,[x9]
+  str x10,[x9,#1024]
+  str x10,[x9,#2048]
+  str x10,[x9,#3072]
+  sub sp,sp,#16
+  mov x0,sp
+  mov x1,#1
+  bl .Lheap_allocate
+  brk #0"#;
+    assert_eq!(probe(retired).status.code(),Some(98));
+    for (offset,value) in [(0,"-1"),(8,"65"),(8,"1")]{
+        let corrupt=format!("  adrp x9,.Lheap_base\n  add x9,x9,:lo12:.Lheap_base\n  ldr x9,[x9]\n  mov x10,#{value}\n  str x10,[x9,#{offset}]\n  sub sp,sp,#16\n  mov x0,sp\n  mov x1,#1\n  bl .Lheap_allocate\n  brk #0");
+        assert_eq!(probe(&corrupt).status.code(),Some(97));
+    }
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_owned_heap_startup_and_postfilter_memory_denials(){
+    let asm=heap_fixture("import std.heap fn main(){let h=heap.box(1)}",1);
+    for nr in [56,63,64,92,198,203,214,215,216,221,222,226,233,283]{
+        let injected=heap_inject(&asm,&format!("  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  brk #0"));
+        assert_eq!(run_asm(&injected).status.signal(),Some(31),"syscall {nr}");
+    }
+    let mmap="  mov x1,#.Lheap_bytes";
+    assert_eq!(asm.matches(mmap).count(),1);
+    assert_eq!(run_asm(&asm.replace(mmap,"  mov x1,xzr")).status.code(),Some(125));
+    let personality="  mov x8, #92\n  svc #0";
+    assert_eq!(asm.matches(personality).count(),1);
+    assert_eq!(run_asm(&asm.replace(personality,"  mov x8, #4095\n  svc #0")).status.code(),Some(125));
+    let nx="  tbnz x0, #22, .Lstartup_fail";
+    assert_eq!(asm.matches(nx).count(),1);
+    assert_eq!(run_asm(&asm.replace(nx,&format!("  orr x0,x0,#0x400000\n{nx}"))).status.code(),Some(125));
+    let aligned="  tst x0,#4095";
+    assert_eq!(asm.matches(aligned).count(),1);
+    assert_eq!(run_asm(&asm.replace(aligned,&format!("  orr x0,x0,#1\n{aligned}"))).status.code(),Some(125));
+}

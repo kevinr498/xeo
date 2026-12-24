@@ -27,7 +27,7 @@ KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
-STATS.update(dict(finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
+STATS.update(dict(heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -45,7 +45,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -66,12 +66,12 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         if kind != 1: continue
         assert filesz<=memsz and off+filesz<=len(b)
         if fl&2:
-            assert arena and arena_region is None and (fl,filesz,memsz,align)==(6,0,1152,65536)
+            assert (arena or heap) and arena_region is None and (fl,filesz,memsz,align)==(6,0,8 if heap else 1152,65536)
             assert va%65536==0 and off%65536==0
             arena_region=(va,memsz)
-        if arena:
+        if arena or heap:
             assert fl&4 and fl<=7 and align==65536 and off%65536==va%65536
-        start,end=(va&~65535, (va+memsz+65535)&~65535) if arena else (va,va+memsz)
+        start,end=(va&~65535, (va+memsz+65535)&~65535) if arena or heap else (va,va+memsz)
         assert all(not(start<z and a<end) for a,z in loads)
         loads.append((start,end))
         if fl&1 and va<=entry and entry+4<=va+filesz: valid_entry=True
@@ -87,8 +87,8 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
                     found+=1
             pos=d.find(fb,pos+1)
     assert stack and valid_entry and found==1
-    assert (arena_region is not None)==arena
-    if arena:
+    assert (arena_region is not None)==bool(arena or heap)
+    if arena or heap:
         shoff=struct.unpack_from("<Q",b,40)[0]
         entsize,shnum=struct.unpack_from("<HH",b,58)
         assert entsize==64 and shnum and shoff+entsize*shnum<=len(b)
@@ -99,7 +99,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
                 assert (kind,flags,align)==(8,3,65536)
                 writable.append((va,size))
         assert writable==[arena_region]
-        STATS["arena_elf_regions_verified"]+=1
+        STATS["heap_elf_regions_verified" if heap else "arena_elf_regions_verified"]+=1
     digest=sha(b)
     reports={}
     for suffix in ("security","verification","sbom","provenance"):
@@ -108,7 +108,7 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
@@ -138,6 +138,18 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
     else:
         assert not any(k.startswith("arena_") for k in r)
 
+    if heap:
+        assert r["manifest_heap_pages_approved"]==r["heap_pages_effective"]==heap
+        assert r["heap_mapping_bytes"]==heap*4096 and r["heap_live_block_capacity"]==heap*4
+        assert r["heap_block_bytes"]==1024 and r["heap_payload_max_qwords"]==64
+        assert r["heap_base_bss_bytes"]==8 and r["heap_mapping_executable"] is False
+        assert r["heap_invalid_handle_exit"]==97 and r["heap_exhausted_exit"]==98
+        marker=bytes([255,0,88,69,79,45,65,54,52,45,72,69,65,80,254,1])
+        record=marker+struct.pack("<QQ",arena_region[0],heap)
+        assert sum(seg.count(marker) for seg in immutable)==sum(seg.count(record) for seg in immutable)==1
+        assert reports["provenance"]["heap_pages_effective"]==heap
+        assert any(b"memory.heap.pages.effective="+str(heap).encode()+b"\n" in seg and b"memory.heap.mapping=anonymous-private-rw-nonexec" in seg for seg in immutable)
+        assert "bounded owned heap" in reports["sbom"]["components"][0]["name"]
     assert r["post_startup_syscalls"]==(["write(fd=1)","exit"] if stdout else ["exit"])
     assert r["policy"]=="deny_by_default" and r["startup_failure_exit"]==125
     assert r["inbound_tcp_ports"]==[] and r["outbound"]==[]
@@ -190,7 +202,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -199,7 +211,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -2114,6 +2126,112 @@ fn main(){var a:UInt16=0 while a<256{var b:UInt16=1 while b<256{io.println(div(U
     assert r.returncode!=0 and b"VERIFY-001" in r.stderr
     STATS["finite_rejections"]+=1;STATS["rejections"]+=1
 
+def heap_manifest(pages):
+    return f'[security]\ndefault="deny"\n[console]\nstdout=true\n[memory.heap]\npages={pages}\n'
+def heap_corpus(f):
+    oracle=getattr(f,"http_x86_oracle",None)
+    def run(src,expected=b"",code=0,pages=1,repeat=False):
+        exe=f.program(src,expected,code,manifest=heap_manifest(pages),heap=pages,repeat=repeat)
+        source=exe.parent.parent.parent/"main.xeo"
+        ok([f.xeo,"check","--target","linux-aarch64",source])
+        if oracle:
+            old=source.parent/"baseline";ok([oracle,"build",source,"-o",old])
+            r=proc([old]);assert (r.returncode,r.stdout)==(code,expected)
+            STATS["heap_x86_program_oracles"]+=1
+        STATS["heap_exhaustion_programs" if code else "heap_value_programs"]+=1
+    run((ROOT/"examples/owned_heap/main.xeo").read_text(),b"30\n45\n1000\n",repeat=True)
+    run("""import std.heap import std.io
+type Amount=distinct UInt64
+fn early(n:UInt64)->UInt64{let a=heap.box(n) return n}
+fn main(){
+let a=heap.box(Amount(18446744073709551615)) io.println(unwrap(heap.unbox(a)))
+let b=heap.box("café") io.println(heap.unbox(b))
+let c=heap.box(true) io.println(heap.unbox(c))
+let d=heap.box(Int8(-128)) io.println(heap.unbox(d))
+var h=heap.box(UInt64(9)) h=heap.box(UInt64(10)) io.println(heap.unbox(h))
+var i:UInt64=0 while i<1000{let a=early(i) i+=1} io.println(i)
+}""","18446744073709551615\ncafé\ntrue\n-128\n10\n1000\n".encode())
+    run("""import std.heap import std.io
+fn recursion(n:UInt64)->UInt64{let h=heap.box(n) if n==0{return heap.unbox(h)} return recursion(n-1)+heap.unbox(h)}
+fn main(){io.println(recursion(3))}
+""",b"6\n",pages=1)
+    run("""import std.heap import std.io
+fn main(){
+var a=heap.box(UInt64(1))
+if true {let b=heap.unbox(a) a=heap.box(b+1)} else {let c=heap.unbox(a) a=heap.box(c+2)}
+io.println(heap.unbox(a))
+var x:UInt64=0 while x<2000{if x%2==0{let h=heap.box(x)}else{let h=heap.box(x+1)} x+=1}
+io.println(x)
+}""",b"2\n2000\n")
+    rows=",".join(f"Four(a:{i},b:{i+1},c:{i+2},d:{i+3})" for i in range(16))
+    run(f"""import std.heap import std.io
+struct Four{{a:UInt64 b:UInt64 c:UInt64 d:UInt64}}
+fn copy(v:[Four;16])->[Four;16]{{let h=heap.box(v) let spare=heap.box(UInt64(7)) return heap.unbox(h)}}
+fn main(){{let v:[Four;16]=[{rows}] let result=copy(v) let h=heap.box(v) let other=heap.unbox(h) var i:UInt64=0 while i<16{{let a=result[i] let b=other[i] io.println(a.a) io.println(a.b) io.println(a.c) io.println(a.d) io.println(b.a) io.println(b.b) io.println(b.c) io.println(b.d) i+=1}}}}
+""",("".join(f"{i+j}\n" for i in range(16) for _ in range(2) for j in range(4))).encode())
+    # Snapshot before later reuse and exact checked nominal/ordinary aggregate fields.
+    run("""import std.heap import std.io
+struct Rate{a:UInt64 b:UInt16}
+fn main(){let h=heap.box(Rate(a:12,b:3)) let first=heap.unbox(h)
+let h2=heap.box(Rate(a:9,b:8)) let second=heap.unbox(h2)
+io.println(first.a) io.println(first.b) io.println(second.a) io.println(second.b)}
+""",b"12\n3\n9\n8\n")
+    for pages in [1,2,16]:
+        count=pages*4
+        body=" ".join(f"let h{i}=heap.box(UInt64({i}))" for i in range(count))
+        run(f"import std.heap import std.io fn main(){{{body} io.println(heap.unbox(h{count-1}))}}",f"{count-1}\n".encode(),pages=pages)
+        run(f"import std.heap fn main(){{{body} let tooMany=heap.box(UInt64(99))}}",code=98,pages=pages)
+    run("import std.heap fn main(){var a=heap.box(1) let b=heap.box(2) let c=heap.box(3) let d=heap.box(4) a=heap.box(5)}",code=98)
+    for src,mf,reason in [
+        ("import std.heap fn main(){let h=heap.box(1)}",None,"SEC-005"),
+        ("import std.heap fn main(){}",heap_manifest(1),"TARGET-002"),
+        ("fn main(){}",heap_manifest(1),"TARGET-002"),
+        ("import std.heap fn main(){let h=heap.box(1)}",heap_manifest(0),"SEC-004"),
+        ("import std.heap fn main(){let h=heap.box(1)}",heap_manifest(17),"SEC-004"),
+        ("import std.heap fn main(){let h=heap.box(1) let a=heap.unbox(h) let b=heap.unbox(h)}",heap_manifest(1),"MOVE-002"),
+        ("import std.heap fn f(x:HeapBox<Int>){} fn main(){let h=heap.box(1)}",heap_manifest(1),"HEAP-001"),
+        ("import std.heap fn f()->HeapBox<Int>{return heap.box(1)} fn main(){}",heap_manifest(1),"HEAP-001"),
+        ("import std.heap fn main(){let h=heap.box(own(1))}",heap_manifest(1),"HEAP-001"),
+        ("import std.heap fn main(){let h=heap.box(allocate(1))}",heap_manifest(1),"HEAP-001"),
+        ("import std.heap fn main(){let h=heap.box(1) let a=allocate(1)}",heap_manifest(1),"TARGET-002"),
+        ("import std.heap fn main(){let h=heap.box(1) let a=own(1)}",heap_manifest(1),"TARGET-002"),
+        ("import std.heap fn f(x:&Int){} fn main(){let h=heap.box(1) let x=1 f(&x)}",heap_manifest(1),"TARGET-002"),
+        ("import std.heap fn main(){let h=heap.box(1) try{}finally{}}",heap_manifest(1),"TARGET-002"),
+        ("import std.heap fn f(x:Bool)->Bool ensures result==x{return x} fn main(){let h=heap.box(1)}",heap_manifest(1),"TARGET-002"),
+    ]:
+        f.reject(src,manifest=mf,reason=reason);STATS["heap_source_rejections"]+=1
+    # Actual post-startup base identity read by the parent, not user-visible.
+    d=f.folder();src=d/"map.xeo";mf=d/"xeo.toml"
+    src.write_text('import std.heap import std.io fn main(){let x=heap.box(UInt64(42)) io.println("ready") while true{}}')
+    mf.write_text(heap_manifest(2))
+    ok([f.xeo,"build","--target","linux-aarch64",src])
+    exe=d/"build/linux-aarch64/map";inspect(exe,src,True,mf,heap=2)
+    if f.native:
+        b=exe.read_bytes();phoff=struct.unpack_from("<Q",b,32)[0];n=struct.unpack_from("<H",b,56)[0]
+        bases=[va for kind,flags,off,va,pa,fs,ms,align in (struct.unpack_from("<IIQQQQQQ",b,phoff+56*i) for i in range(n)) if kind==1 and flags&2]
+        assert len(bases)==1
+        child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(child.stdout,selectors.EVENT_READ);assert sel.select(10);assert child.stdout.readline()==b"ready\n"
+            with open(f"/proc/{child.pid}/mem","rb",buffering=0) as mem:
+                base=struct.unpack("<Q",os.pread(mem.fileno(),8,bases[0]))[0]
+                # Allocation 1 is live, with generation1, exact width1 and copied42.
+                assert struct.unpack("<QQQ",os.pread(mem.fileno(),24,base))==(1,1,42)
+            pg=os.sysconf("SC_PAGE_SIZE");assert pg in (4096,16384,65536) and base%pg==0
+            rounded=((8192+pg-1)//pg)*pg
+            maps=Path(f"/proc/{child.pid}/maps").read_text()
+            covering=[]
+            for line in maps.splitlines():
+                fields=line.split();lo,hi=(int(x,16) for x in fields[0].split("-"))
+                if lo<=base and hi>=base+rounded:covering.append(fields)
+            assert len(covering)==1 and covering[0][1]=="rw-p" and len(covering[0])==5,maps
+            assert "NoNewPrivs:\t1" in Path(f"/proc/{child.pid}/status").read_text()
+            assert "Seccomp:\t2" in Path(f"/proc/{child.pid}/status").read_text()
+            STATS["heap_live_mapping_checks"]+=1;STATS["native_programs_executed"]+=1
+        finally:
+            child.kill();child.communicate()
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -2166,11 +2284,10 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     many_corpus(f)
     site_corpus(f)
     finite_corpus(f)
+    heap_corpus(f)
     for name in ("postgresql_schema/billing.xeo",):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
-    f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
-    f.reject("fn main(){}",manifest='[security]\ndefault="deny"\n[memory.heap]\npages=1\n',reason="TARGET-002")
     # Frontend identity and bounds checks must not be bypassed by the ARM target.
     f.reject("type A=distinct UInt64 type B=distinct UInt64 fn main(){let x:A=B(1)}")
     f.reject("struct A{a:Int b:Int} fn main(){let x=A(a:1)}")
@@ -2239,7 +2356,7 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2253,7 +2370,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json")+((".assets.json",) if name=="static_site/serve.xeo" else ()):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

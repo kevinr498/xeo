@@ -15,6 +15,8 @@ const ABI_ARGS: usize = 6; // preserve the existing language's scalar limit
 const MAX_SLOTS: usize = 4096;
 pub const ARENA_CELLS: usize = 128;
 pub const ARENA_BYTES: usize = ARENA_CELLS * 9;
+pub const HEAP_BASE_BYTES:u64=8;
+pub const HEAP_METADATA_MAGIC:[u8;16]=[255,0,88,69,79,45,65,54,52,45,72,69,65,80,254,1];
 const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7;
 const SYS_WRITE: u32 = 64;
 const SYS_EXIT: u32 = 93;
@@ -81,8 +83,15 @@ fn arena_value(t: &Type) -> bool {
     matches!(t, Type::ArenaBox(inner)
         if matches!(inner.as_ref(), Type::Primitive(p) | Type::Nominal {repr:p,..} if primitive(p)))
 }
+fn heap_payload(t:&Type)->bool {
+    copy_value(t) && !matches!(t,Type::Enum{..}) && (1..=64).contains(&t.words())
+}
+fn heap_value(t:&Type)->bool {
+    matches!(t,Type::HeapBox(inner) if heap_payload(inner))
+}
+fn resource_value(t:&Type)->bool {arena_value(t)||heap_value(t)}
 fn owner_value(t: &Type) -> bool {
-    owned_value(t) || arena_value(t)
+    owned_value(t) || resource_value(t)
 }
 fn value(t: &Type) -> bool {
     copy_value(t) || owner_value(t)
@@ -194,59 +203,43 @@ fn frame_value(f: &ir::Function, slot: usize, ty: &Type, catches: &BTreeSet<usiz
         !catches.range(range.clone()).next().is_some(),
         "ordinary frame storage overlaps reserved catch/finalizer slot",
     )?;
-    if arena_value(ty) {
-        require(
-            f.arena_slots.binary_search(&slot).is_ok(),
-            "arena owner slot missing cleanup metadata",
-        )
-    } else {
-        require(
-            !f.arena_slots.iter().any(|a| range.contains(a)),
-            "non-arena value overlaps arena cleanup slot",
-        )
+    for (is_owner,slots) in [(arena_value(ty),&f.arena_slots),(heap_value(ty),&f.heap_slots)] {
+        if is_owner{require(slots.binary_search(&slot).is_ok(),"resource owner missing cleanup metadata")?;}
+        else {require(!slots.iter().any(|a|range.contains(a)),"nonowner value overlaps resource cleanup slot")?;}
     }
+    Ok(())
 }
-fn declared_arena_slots(f: &ir::Function) -> Vec<usize> {
-    fn visit(body: &[S], out: &mut Vec<usize>) {
+fn declared_resource_slots(f:&ir::Function, is_owner:fn(&Type)->bool)->Vec<usize> {
+    fn visit(body:&[S],out:&mut Vec<usize>,is_owner:fn(&Type)->bool){
         for stmt in body {
             match stmt {
-                S::Store(slot, e) if arena_value(&e.ty) => out.push(*slot),
-                S::If(_, a, b) => {
-                    visit(a, out);
-                    visit(b, out);
+                S::Store(slot,e) if is_owner(&e.ty)=>out.push(*slot),
+                S::If(_,a,b)=>{visit(a,out,is_owner);visit(b,out,is_owner);}
+                S::While(_,b)=>visit(b,out,is_owner),
+                S::Match(_,arms)=>{for a in arms{visit(&a.body,out,is_owner);}}
+                S::Try(b,catches,finally,_)=>{
+                    visit(b,out,is_owner);
+                    for c in catches{visit(&c.body,out,is_owner);}
+                    if let Some(f)=finally{visit(&f.body,out,is_owner);}
                 }
-                S::While(_, b) => visit(b, out),
-                S::Match(_, arms) => {
-                    for a in arms { visit(&a.body, out); }
-                }
-                S::Try(body, catches, finally, _) => {
-                    visit(body, out);
-                    for c in catches { visit(&c.body, out); }
-                    if let Some(f) = finally { visit(&f.body, out); }
-                }
-                _ => {}
+                _=>{}
             }
         }
     }
-    let mut slots = Vec::new();
-    let mut arg_slot = 0;
+    let mut slots=Vec::new();let mut arg_slot=0;
     for ty in &f.args {
-        if arena_value(ty) {
-            slots.push(arg_slot);
-        }
-        arg_slot += ty.words();
+        if is_owner(ty){slots.push(arg_slot);}
+        arg_slot+=ty.words();
     }
-    visit(&f.body, &mut slots);
-    slots.sort_unstable();
-    slots.dedup();
-    slots
+    visit(&f.body,&mut slots,is_owner);
+    slots.sort_unstable();slots.dedup();slots
 }
 fn new_arenas_cleaned(before: &Slots, after: &Slots) -> bool {
     before.iter().zip(after).all(|(b, a)| {
         b.is_some()
             || !a
                 .as_ref()
-                .is_some_and(|(_, ty, live)| *live && arena_value(ty))
+                .is_some_and(|(_, ty, live)| *live && resource_value(ty))
     })
 }
 fn aggregate_range(
@@ -540,16 +533,18 @@ fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
 /// functions are not exempt. No unsupported type or effect is admitted.
 pub fn validate(p: &ir::Program) -> Result<()> {
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
-    require(
-        p.heap_pages.is_none(),
-        "owned heap allocation is unsupported",
-    )?;
+    let heap=p.heap_pages.is_some();
+    require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
+        "exact bounded heap grant must match actual heap allocation")?;
     require(
         p.listener.is_none(),
         "network and web profiles are unsupported",
     )?;
     let finite=!p.proofs.is_empty();
     let exception = uses_exceptions(p);
+    if heap {
+        require(!finite && !exception && !uses_arena(p),"owned heap cannot mix with finite proofs, arena or exceptions")?;
+    }
     if finite {
         require(!exception && !uses_arena(p),"finite verification requires copy-only ordinary console")?;
         require(p.proofs.len()<=crate::verifier::MAX_OBLIGATIONS && p.proofs.iter().all(|proof|proof.affine.is_none()),"only bounded exhaustive finite proofs are admitted; affine proofs unsupported")?;
@@ -588,7 +583,10 @@ pub fn validate(p: &ir::Program) -> Result<()> {
                 "finite verification profile forbids owner and reference signatures")?;
         }
         require(f.requires.is_none() || finite,"native precondition requires finite proof metadata")?;
-        require(f.heap_slots.is_empty(), "owned heap storage is unsupported")?;
+        if heap {
+            require(f.args.iter().all(copy_value) && (f.result==Type::Unit||copy_value(&f.result)),
+                "owned heap profile requires local-only owners, no reference or owner signatures")?;
+        }else{require(f.heap_slots.is_empty() && !f.args.iter().any(heap_value) && !heap_value(&f.result),"heap owner without actual approved allocation")?;}
         require(
             f.args.len() <= ABI_ARGS && f.args.iter().all(parameter),
             "only up to six supported value or reference arguments are admitted",
@@ -613,9 +611,11 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         )?;
         require(
             f.arena_slots.iter().all(|slot| *slot < f.locals)
-                && f.arena_slots == declared_arena_slots(f),
+                && f.arena_slots == declared_resource_slots(f,arena_value),
             "invalid arena cleanup slot metadata",
         )?;
+        require(f.heap_slots.iter().all(|slot|*slot<f.locals) && f.heap_slots==declared_resource_slots(f,heap_value),
+            "invalid heap cleanup slot metadata")?;
     }
     for f in &p.functions {
         if exception {
@@ -739,6 +739,8 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
         "unsupported expression representation",
     )?;
     if !p.proofs.is_empty(){require(copy_value(&e.ty)||e.ty==Type::Unit,"finite verification profile forbids owner and reference expressions")?;}
+    if p.heap_pages.is_some(){require(copy_value(&e.ty)||heap_value(&e.ty)||e.ty==Type::Unit,"heap profile forbids other owner and reference expressions")?;}
+    else{require(!heap_value(&e.ty),"heap expression without exact approved allocation")?;}
     match &e.kind {
         E::Int(n) => {
             let i =
@@ -814,6 +816,14 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        E::HeapAllocate(v)=>{
+            validate_expr(p,slots,v)?;
+            require(p.heap_pages.is_some() && heap_payload(&v.ty) && matches!(&e.ty,Type::HeapBox(inner) if inner.as_ref()==&v.ty),"invalid exact heap allocation payload")
+        }
+        E::HeapUnbox(v)=>{
+            validate_expr(p,slots,v)?;
+            require(p.heap_pages.is_some() && heap_payload(&e.ty) && matches!(&v.ty,Type::HeapBox(inner) if inner.as_ref()==&e.ty),"invalid exact heap consume payload")
         }
         E::ArenaAllocate(v) => {
             validate_expr(p, slots, v)?;
@@ -967,7 +977,8 @@ fn validate_stmts(
     catch_bindings: &BTreeSet<usize>,
 ) -> Result<bool> {
     let mut terminal = false;
-    for stmt in body {
+    let heap_scope=p.heap_pages.map(|_|slots.iter().map(Option::is_some).collect::<Vec<_>>());
+    for (index,stmt) in body.iter().enumerate() {
         require(
             !terminal,
             "unreachable IR statement after guaranteed return",
@@ -980,14 +991,20 @@ fn validate_stmts(
                 set_slot(slots, *slot, &e.ty, false)?;
             }
             S::DropArenaSlots(drops) => {
+                if let Some(incoming)=&heap_scope{
+                    let expected=slots.iter().enumerate().rev().filter_map(|(i,entry)|{
+                        (!incoming[i]&&entry.as_ref().is_some_and(|(root,ty,_)|*root==i&&heap_value(ty))).then_some(i)
+                    }).collect::<Vec<_>>();
+                    require(index+1==body.len() && *drops==expected,"heap cleanup must be exact final lexical resource roots, excluding enclosing owners")?;
+                }
                 require(
                     !drops.is_empty() && drops.windows(2).all(|w| w[0] > w[1]),
                     "invalid arena scope cleanup order",
                 )?;
                 for slot in drops {
                     require(
-                        f.arena_slots.binary_search(slot).is_ok(),
-                        "unregistered arena cleanup slot",
+                        f.arena_slots.binary_search(slot).is_ok() || f.heap_slots.binary_search(slot).is_ok(),
+                        "unregistered resource cleanup slot",
                     )?;
                     let entry = slots
                         .get_mut(*slot)
@@ -996,8 +1013,8 @@ fn validate_stmts(
                             unsupported("arena cleanup requires initialized root slot")
                         })?;
                     require(
-                        entry.0 == *slot && arena_value(&entry.1),
-                        "arena cleanup of nonowner",
+                        entry.0 == *slot && resource_value(&entry.1),
+                        "resource cleanup of nonowner",
                     )?;
                     // A moved value has a runtime zero sentinel. A maybe-moved
                     // value may still need runtime release on the live path.
@@ -1012,7 +1029,10 @@ fn validate_stmts(
                 )?;
                 read_reference(slots, *slot, &e.ty, true)?;
             }
-            S::Expr(e) => validate_expr(p, slots, e)?,
+            S::Expr(e) => {
+                validate_expr(p,slots,e)?;
+                require(!heap_value(&e.ty),"discarded heap owner expression")?;
+            }
             S::Return(e) => {
                 if let Some(e) = e {
                     validate_expr(p, slots, e)?;
@@ -1212,7 +1232,7 @@ pub fn uses_arena(p: &ir::Program) -> bool {
     fn stmts(body: &[S]) -> bool {
         body.iter().any(|s| match s {
             S::Store(_, v) | S::StoreRef(_, v) | S::Expr(v) => expr(v),
-            S::DropArenaSlots(slots) => !slots.is_empty(),
+            S::DropArenaSlots(_) => false,
             S::Return(v) => v.as_ref().is_some_and(expr),
             S::Throw(_,v) => expr(v),
             S::Try(b,catches,finally,_) => stmts(b)
@@ -1226,6 +1246,27 @@ pub fn uses_arena(p: &ir::Program) -> bool {
     p.functions
         .iter()
         .any(|f| !f.arena_slots.is_empty() || stmts(&f.body))
+}
+
+// Exact heap allocation presence; a heap owner signature alone cannot
+// authorize a mapping. Walk all retained executable IR, including unused functions.
+fn uses_heap(p:&ir::Program)->bool{
+    fn expr(e:&Expr)->bool{match &e.kind{
+        E::HeapAllocate(_)=>true,
+        E::Call(_,args)=>args.iter().any(expr),
+        E::Construct(fields)|E::EnumConstruct{fields,..}=>fields.iter().any(|(_,v)|expr(v)),
+        E::HeapUnbox(v)|E::ArenaAllocate(v)|E::ArenaExtract(v)|E::ArenaDrop(v)|E::Field(v,_)|E::ArrayLength(v)|E::Print(v)|E::NominalWrap(v)|E::NominalUnwrap(v)|E::Convert{value:v,..}|E::Unary(_,v)=>expr(v),
+        E::Index{base,index}|E::Binary(_,base,index)=>expr(base)||expr(index),
+        _=>false
+    }}
+    fn stmts(b:&[S])->bool{b.iter().any(|s|match s{
+        S::Store(_,v)|S::StoreRef(_,v)|S::Expr(v)|S::Throw(_,v)=>expr(v),
+        S::Return(v)=>v.as_ref().is_some_and(expr),
+        S::If(c,a,b)=>expr(c)||stmts(a)||stmts(b),S::While(c,b)=>expr(c)||stmts(b),
+        S::Try(b,cs,f,_)=>stmts(b)||cs.iter().any(|c|stmts(&c.body))||f.as_ref().is_some_and(|f|stmts(&f.body)),
+        S::Match(v,arms)=>expr(v)||arms.iter().any(|a|stmts(&a.body)),_=>false
+    })}
+    p.functions.iter().any(|f|stmts(&f.body))
 }
 
 type FilterInsn = (u16, u8, u8, u32);
@@ -1279,8 +1320,10 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     if let Some(l)=&p.listener {return Ok(if l.http {crate::aarch64_http::generate(l)} else {crate::aarch64_listener::generate(l)});}
     let arena = uses_arena(p);
     let mut startup = String::from(STARTUP_HEAD);
-    if arena {
-        startup.push_str(ARENA_STARTUP_GUARD);
+    if arena || p.heap_pages.is_some() {startup.push_str(ARENA_STARTUP_GUARD);}
+    if let Some(pages)=p.heap_pages{
+        writeln!(startup,".set .Lheap_bytes, {}\n.set .Lheap_block_count, {}",usize::from(pages)*4096,usize::from(pages)*4).unwrap();
+        startup.push_str(HEAP_STARTUP);
     }
     startup.push_str(STARTUP_FILTER);
     let mut g = Generator {
@@ -1296,6 +1339,7 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         exception_target: None,
         return_target: None,
         frame_arena_slots: Vec::new(),
+        frame_heap_slots: Vec::new(),
         current_throws: false,
     };
     writeln!(g.out, "  bl .Lfn{}\n  mov x0, #0\n  b .Lexit", p.main).unwrap();
@@ -1309,9 +1353,8 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     if p.stdout {
         g.out.push_str(IO_RUNTIME);
     }
-    if arena {
-        g.out.push_str(ARENA_RUNTIME);
-    }
+    if arena {g.out.push_str(ARENA_RUNTIME);}
+    if p.heap_pages.is_some(){g.out.push_str(include_str!("aarch64_heap.S"));}
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
     let bpf = console_filter(p.stdout);
@@ -1340,6 +1383,11 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     }
     if arena {
         writeln!(g.out,".section .bss,\"aw\",%nobits\n.balign 65536\n.Larena_data:\n  .zero {}\n.Larena_occupied:\n  .zero {}", ARENA_CELLS*8, ARENA_CELLS).unwrap();
+    }
+    if let Some(pages)=p.heap_pages {
+        g.out.push_str(".section .rodata\n.balign 8\n.Lheap_metadata:\n");
+        writeln!(g.out,"  .byte {}",HEAP_METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
+        writeln!(g.out,"  .quad .Lheap_base, {pages}\n.section .bss,\"aw\",%nobits\n.balign 65536\n.Lheap_base:\n  .zero 8").unwrap();
     }
     g.out.push_str(".section .note.GNU-stack,\"\",%progbits\n");
     Ok(g.out)
@@ -1372,6 +1420,26 @@ const ARENA_STARTUP_GUARD: &str = r#"  mov w0, #-1
   svc #0
   tbnz x0, #63, .Lstartup_fail
   tbnz x0, #22, .Lstartup_fail
+"#;
+const HEAP_STARTUP:&str=r#"  // Single bounded anonymous private non-executable mapping before seccomp.
+  mov x0,xzr
+  mov x1,#.Lheap_bytes
+  mov x2,#3
+  mov x3,#0x22
+  mov x4,#-1
+  mov x5,xzr
+  mov x8,#222
+  svc #0
+  cmp x0,#0
+  b.le .Lstartup_fail
+  tst x0,#4095
+  b.ne .Lstartup_fail
+  mov x9,#.Lheap_bytes
+  adds x9,x0,x9
+  b.cs .Lstartup_fail
+  adrp x9,.Lheap_base
+  add x9,x9,:lo12:.Lheap_base
+  str x0,[x9]
 "#;
 const STARTUP_FILTER: &str = r#"  // prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog, 0, 0).
   mov x0, #22
@@ -1417,6 +1485,7 @@ struct Generator {
     exception_target: Option<UnwindTarget>,
     return_target: Option<UnwindTarget>,
     frame_arena_slots: Vec<usize>,
+    frame_heap_slots: Vec<usize>,
     current_throws: bool,
 }
 impl Generator {
@@ -1504,6 +1573,8 @@ impl Generator {
         self.exception_target = exception_exit.clone().map(|label| UnwindTarget {label,slots:0..f.locals});
         self.return_target = None;
         self.frame_arena_slots = f.arena_slots.clone();
+        self.frame_heap_slots = f.heap_slots.clone();
+        let mut resource_slots=f.arena_slots.clone();resource_slots.extend(&f.heap_slots);resource_slots.sort_unstable();
         self.mark(&format!(".Lfn{id}"));
         self.emit("stp x29, x30, [sp, #-16]!");
         self.emit("mov x29, sp");
@@ -1515,7 +1586,7 @@ impl Generator {
             self.imm("x9", frame as u64);
             self.emit("sub sp, sp, x9");
         }
-        for slot in &f.arena_slots {
+        for slot in &resource_slots {
             self.slot_address(*slot);
             self.emit("str xzr, [x9]");
         }
@@ -1550,12 +1621,12 @@ impl Generator {
             self.emit("brk #0");
         }
         self.mark(&self.end.clone());
-        if !f.arena_slots.is_empty() {
+        if !resource_slots.is_empty() {
             if self.current_throws {
                 self.unwind_slots(&(0..f.locals));
             } else {
                 self.push();
-                for slot in f.arena_slots.iter().rev() {
+                for slot in resource_slots.iter().rev() {
                     self.drop_arena_slot(*slot);
                 }
                 self.pop("x0");
@@ -1711,7 +1782,7 @@ impl Generator {
         self.emit("ldr x0, [x9]");
         self.emit(format!("cbz x0, {skip}"));
         self.emit("str xzr, [x9]");
-        self.emit("bl .Larena_extract");
+        self.emit(if self.frame_heap_slots.binary_search(&slot).is_ok(){"bl .Lheap_release"}else{"bl .Larena_extract"});
         self.mark(&skip);
     }
     fn stmts(&mut self, body: &[ir::Stmt]) {
@@ -1756,7 +1827,7 @@ impl Generator {
                 }
                 S::Store(slot, e) => {
                     self.expr(e);
-                    if e.ty.arena() {
+                    if e.ty.arena() || e.ty.heap() {
                         self.push(); // preserve new owner while dropping prior one
                         self.drop_arena_slot(*slot);
                         self.pop("x0");
@@ -1924,6 +1995,23 @@ impl Generator {
                     self.slot_address(*slot);
                     self.emit("ldr x0, [x9]");
                 }
+            }
+            E::HeapAllocate(v)=>{
+                self.expr(v);
+                if !v.ty.aggregate(){
+                    let temp=self.scratch(1);self.slot_address(temp);self.emit("str x0,[x9]");self.emit("mov x0,x9");
+                }
+                self.imm("x1",v.ty.words() as u64);
+                self.emit("bl .Lheap_allocate");
+            }
+            E::HeapUnbox(v)=>{
+                self.expr(v);
+                let words=e.ty.words();let temp=self.scratch(words);
+                self.frame_address("x1",temp,words,0);
+                self.imm("x2",words as u64);
+                self.emit("bl .Lheap_consume");
+                self.frame_address("x0",temp,words,0);
+                if !e.ty.aggregate(){self.emit("ldr x0,[x0]");}
             }
             E::ArenaAllocate(v) => {
                 self.expr(v);
@@ -2209,7 +2297,6 @@ impl Generator {
                     Bin::And | Bin::Or => unreachable!(),
                 }
             }
-            _ => unreachable!("closed ARM64 whitelist validated expressions"),
         }
     }
 }
@@ -2357,6 +2444,51 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_heap_target_rejects_bad_metadata_width_scope_and_local_owner_signature(){
+        let manifest=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[memory.heap]\npages=1\n").unwrap();
+        let parse=|src|crate::check_with_manifest(src,Some(&manifest)).unwrap();
+        let initial=parse("import std.heap fn main(){let outer=heap.box(1) if true{let inner=heap.box(2)} let x=heap.unbox(outer)}");
+        assert!(uses_heap(&initial)&&!uses_arena(&initial));
+        assert!(generate(&initial).is_ok());
+        for i in 0..14{
+            let mut p=initial.clone();let f=&mut p.functions[p.main];
+            match i{
+                0=>p.heap_pages=None,
+                1=>p.heap_pages=Some(0),
+                2=>p.heap_pages=Some(17),
+                3=>f.heap_slots.clear(),
+                4=>f.heap_slots.push(f.heap_slots[0]),
+                5=>f.heap_slots.push(usize::MAX),
+                6=>{let S::If(_,yes,_)=&mut f.body[1] else{panic!()};yes.pop();},
+                7=>{let S::If(_,yes,_)=&mut f.body[1] else{panic!()};let S::DropArenaSlots(drops)=yes.last_mut().unwrap() else{panic!()};drops.push(0);},
+                8=>{let S::If(_,yes,_)=&mut f.body[1] else{panic!()};yes.push(S::Expr(Expr{ty:Type::INT,kind:E::Int(2)}));},
+                9=>{let S::Store(_,e)=&mut f.body[0] else{panic!()};e.ty=Type::HeapBox(Box::new(Type::BOOL));},
+                10=>{let S::Store(_,e)=&mut f.body[2] else{panic!()};e.ty=Type::BOOL;},
+                11=>{let S::Store(_,e)=&f.body[0] else{panic!()};f.body[0]=S::Expr(e.clone());},
+                12=>{let S::Store(_,e)=&mut f.body[0] else{panic!()};e.ty=Type::HeapBox(Box::new(Type::Enum{name:"Invalid".into(),words:1}));},
+                13=>f.scratch=0,
+                _=>unreachable!()
+            }
+            assert!(generate(&p).is_err(),"heap mutation {i}");
+        }
+        let original=parse("import std.heap fn f(x:Int)->Int{return x} fn main(){let h=heap.box(1)}");
+        let id=original.functions.iter().position(|f|f.name=="f").unwrap();
+        let mut p=original.clone();p.functions[id].args[0]=Type::HeapBox(Box::new(Type::INT));
+        assert!(generate(&p).is_err());
+        let mut p=original.clone();p.functions[id].result=Type::HeapBox(Box::new(Type::INT));
+        assert!(generate(&p).is_err());
+        for source in [
+            "import std.heap fn main(){let h=heap.box(1) let a=allocate(1)}",
+            "import std.heap fn main(){let h=heap.box(1) let a=own(1)}",
+            "import std.heap fn f(x:&Int){} fn main(){let h=heap.box(1) let x=1 f(&x)}",
+            "import std.heap fn main(){let h=heap.box(1) try{}finally{}}",
+            "import std.heap fn f(x:Bool)->Bool ensures result==x{return x} fn main(){let h=heap.box(1)}",
+        ]{
+            let p=parse(source);assert!(generate(&p).is_err(),"{source}");
+        }
+    }
 
     #[test]
     fn finite_target_replays_metadata_and_rejects_mutated_model(){

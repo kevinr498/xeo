@@ -24,6 +24,7 @@ pub(crate) fn link(
     exe: &Path,
     stdout: bool,
     arena: bool,
+    heap: Option<u8>,
     listener: Option<&xeo_compiler::ir::Listener>,
     manifest_evidence:Option<&[u8]>,
     asset_evidence:Option<&[u8]>,
@@ -53,7 +54,7 @@ pub(crate) fn link(
         "-z",
         "noexecstack",
     ]);
-    if arena || listener.is_some() {
+    if arena || heap.is_some() || listener.is_some() {
         // The zero-file-byte BSS must start on a boundary valid on every
         // admitted 4K/16K/64K ARM kernel. Pure-console command is unchanged.
         ld.args(["-z", "max-page-size=0x10000"]);
@@ -64,7 +65,7 @@ pub(crate) fn link(
     )?;
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
     if let Some(l)=listener {
-        if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
+        if arena || heap.is_some() || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
         let state=validate_elf_region(&bytes,Some(if !l.site_assets.is_empty(){xeo_compiler::aarch64_http::SITE_STATE_BYTES} else if l.connection_budget.is_some(){xeo_compiler::aarch64_http::MANY_STATE_BYTES} else if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
             .ok_or("error[BUILD-004]: missing ARM listener state")?;
         validate_listener_evidence(&bytes,l,state)?;
@@ -77,7 +78,13 @@ pub(crate) fn link(
         }
         Ok(())
     } else {
-        validate_elf_bytes(&bytes, arena)?;
+        if let Some(pages)=heap {
+            if arena || proof_evidence.is_some(){return Err("error[BUILD-004]: mixed ARM heap state".into());}
+            let state=validate_elf_region(&bytes,Some(xeo_compiler::aarch64::HEAP_BASE_BYTES))?
+                .ok_or("error[BUILD-004]: missing heap base slot")?;
+            validate_heap_evidence(&bytes,state,pages)?;
+            validate_finite_readonly_evidence(&bytes,manifest_evidence.ok_or("error[BUILD-004]: missing heap manifest evidence")?)?;
+        }else{validate_elf_bytes(&bytes, arena)?;}
         validate_embedded_policy(&bytes, stdout)?;
         if let Some(proof)=proof_evidence {
             validate_finite_readonly_evidence(&bytes,proof)?;
@@ -409,6 +416,31 @@ fn validate_finite_readonly_evidence(b:&[u8],record:&[u8])->Result<(),String>{
         found+=b[off..off+size].windows(record.len()).filter(|w|*w==record).count();
     }
     if found!=1{return Err(bad());}Ok(())
+}
+fn validate_heap_evidence(b:&[u8],state:u64,pages:u8)->Result<(),String>{
+    let bad=||"error[BUILD-004]: exact ARM heap base/budget metadata invalid".to_owned();
+    if !(1..=16).contains(&pages){return Err(bad());}
+    let mut record=xeo_compiler::aarch64::HEAP_METADATA_MAGIC.to_vec();
+    record.extend_from_slice(&state.to_le_bytes());record.extend_from_slice(&u64::from(pages).to_le_bytes());
+    validate_finite_readonly_evidence(b,&record).map_err(|_|bad())?;
+    // Reject an extra metadata marker even with different base or page count.
+    validate_finite_readonly_evidence(b,&xeo_compiler::aarch64::HEAP_METADATA_MAGIC).map_err(|_|bad())
+}
+pub(crate) fn heap_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,pages:u8)->String{
+    security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
+      .replace("console-bootstrap","console-owned-heap-v1")
+      .replace("  \"startup_failure_exit\":",&format!("  \"manifest_heap_pages_approved\": {pages},\n  \"heap_pages_effective\": {pages},\n  \"heap_mapping_bytes\": {},\n  \"heap_live_block_capacity\": {},\n  \"heap_block_bytes\": 1024,\n  \"heap_payload_max_qwords\": 64,\n  \"heap_mapping_executable\": false,\n  \"heap_base_bss_bytes\": 8,\n  \"heap_invalid_handle_exit\": 97,\n  \"heap_exhausted_exit\": 98,\n  \"startup_failure_exit\":",usize::from(pages)*4096,usize::from(pages)*4))
+      .replace("Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend","Experimental bounded owned heap only; one exact initial anonymous private RW nonexec mapping; logical 4KiB budget, kernel may round mapping to native page size; no post-startup mapping calls, general allocator, other owners, references, arena, GC, exceptions, proof, listener or database")
+}
+pub(crate) fn heap_verification(sha:&str)->String{
+    verification_report(sha,false,false,false)
+      .replace("static_ELF_architecture_and_segment_validation","static_ELF_architecture_and_segment_validation\", \"exact heap owner slot metadata and manifest budget, checked immutable base/budget descriptor")
+      .replace("seccomp startup success\"]","seccomp startup success\", \"startup personality query rejects READ_IMPLIES_EXEC and failure, one exact anonymous RW nonexec mapping\", \"generation and checked block index/occupancy and exact payload width\", \"full payload clearing before reuse, affine move and deterministic normal scope cleanup\"]")
+      .replace("arena and heap owners","arena, other owners and references")
+}
+pub(crate) fn heap_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,pages:u8)->String{
+    provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
+      .replace("  \"compiler_version\":",&format!("  \"heap_pages_effective\": {pages},\n  \"compiler_version\":"))
 }
 pub(crate) fn finite_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,proof_sha:&str)->String {
     security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
@@ -872,6 +904,29 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn bounded_heap_base_and_budget_exact_loaded_metadata(){
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,160,8);put64(&mut b,168,65536);put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);put64(&mut b,sh+32,8);put64(&mut b,sh+48,65536);
+        b[256..272].copy_from_slice(&xeo_compiler::aarch64::HEAP_METADATA_MAGIC);
+        put64(&mut b,272,0x420000);put64(&mut b,280,16);
+        assert_eq!(validate_elf_region(&b,Some(8)),Ok(Some(0x420000)));
+        assert!(validate_heap_evidence(&b,0x420000,16).is_ok());
+        assert!(validate_heap_evidence(&b,0x420008,16).is_err());
+        assert!(validate_heap_evidence(&b,0x420000,1).is_err());
+        assert!(validate_elf_region(&b,Some(1152)).is_err());
+        let mut q=b.clone();q[300..316].copy_from_slice(&xeo_compiler::aarch64::HEAP_METADATA_MAGIC);
+        assert!(validate_heap_evidence(&q,0x420000,16).is_err());
+        let mut q=b.clone();q[256]^=1;
+        assert!(validate_heap_evidence(&q,0x420000,16).is_err());
+        let mut q=b.clone();put64(&mut q,160,16);
+        assert!(validate_elf_region(&q,Some(8)).is_err());
+    }
+
     #[test]
     fn finite_evidence_requires_unique_loaded_immutable_bytes(){
         let mut b=sample();b.resize(512,0);
