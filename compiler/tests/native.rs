@@ -2730,3 +2730,32 @@ fn owned_heap_native_full_word_copy_mixed_cleanup_and_capacity_rebind() {
     let out=run_asm(&heap_assembly("import std.heap fn main(){var a=heap.box(1) let b=heap.box(2) let c=heap.box(3) let d=heap.box(4) a=heap.box(5)}",1));
     assert_eq!(out.status.code(), Some(98));
 }
+
+#[test]
+fn inferred_local_loans_actual_native_mutation_and_last_use() {
+    let out = run(include_str!("../../examples/inferred_loans.xeo"));
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n68\n68\n0\n1\n2\n");
+    let out = run(r#"import std.io
+        type Fault=distinct Int
+        fn fail() throws Fault{throw Fault(7)}
+        fn f()->Int {
+            var x=42
+            let view=&x
+            try{return 9}finally{io.println(*view)}
+        }
+        fn main(){
+            var x=42
+            let r=&x
+            try{fail()}catch Fault{io.println(*r)}finally{io.println(*r)}
+            x=58
+            let edit=&mut x
+            try{*edit+=10 fail()}catch Fault{io.println(*edit)}finally{*edit+=1}
+            io.println(x)
+            try{let short=&mut x; *short+=1 fail()}catch Fault{x+=1}
+            io.println(x)
+            io.println(f())
+        }"#);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"42\n42\n68\n69\n71\n42\n9\n");
+}

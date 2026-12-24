@@ -1,0 +1,20 @@
+import std.heap
+import std.io
+type Failure=distinct Int
+fn fail() throws Failure {
+    let value=heap.box(99)
+    throw Failure(7)
+}
+fn main() {
+    let outer=heap.box(42)
+    try {
+        let a=heap.box(1)
+        fail()
+    } catch Failure as error {
+        let other=heap.box(9)
+        io.println(unwrap(error))
+    } finally {
+        let final=heap.box(3)
+    }
+    io.println(heap.unbox(outer))
+}

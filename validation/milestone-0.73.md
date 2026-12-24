@@ -1,0 +1,3 @@
+# Xeo 0.73 bounded inferred local borrowing milestone
+Exact candidate: 419900ff0893d1ca4fdc78f788ab140a4ad70081.
+Compiler regression: 255 default + 122 optional CLI + 28 optional runtime = 405 passed, 106 live DB ignored; 44 database artifact and 16 ordinary native executable/sidecar comparisons byte-identical. Independent source review passed. Root independent actual Linux x86-64 acceptance: 15 real native ELF positives, 28 compiler rejection cases, all passed. An initial independent harness had a missing closing brace in the enum case; harness syntax corrected before full successful rerun. Compiler source not changed during independent review. This is a bounded local loan feature only and no generalized memory-safety proof.

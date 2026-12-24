@@ -426,6 +426,19 @@ fn validate_heap_evidence(b:&[u8],state:u64,pages:u8)->Result<(),String>{
     // Reject an extra metadata marker even with different base or page count.
     validate_finite_readonly_evidence(b,&xeo_compiler::aarch64::HEAP_METADATA_MAGIC).map_err(|_|bad())
 }
+pub(crate) fn local_loan_security(report:String,exceptions:bool,finally:bool)->String{
+    let (old,new)=if finally{("console-finally-v1","console-local-loans-finally-v1")}else if exceptions{("console-exceptions-v1","console-local-loans-exceptions-v1")}else{("console-bootstrap","console-local-loans-v1")};
+    report.replace(old,new)
+      .replace("  \"outbound\":","  \"inferred_local_loans\": true,\n  \"local_loan_limit_per_function\": 64,\n  \"outbound\":")
+      .replace("Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend","Experimental bounded nonescaping inferred local stack loans and call-scoped reference parameters; no heap, arena, affine owners, general lifetime inference, listener, database or contract backend")
+      .replace("Experimental copy-only typed exceptions and finally; no ownership, reference, arena, heap or resource unwinding; fatal traps and divergence do not promise cleanup; no network, database or contract backend","Experimental bounded nonescaping inferred local stack loans with typed exceptions and finally; no reference parameters in exception-enabled source, affine ownership, arena, heap or general resource unwinding; fatal traps and divergence do not promise cleanup; no network, database or contract backend")
+      .replace("Experimental copy-only typed exceptions console subset; no finally, ownership, reference, arena, heap or resource unwinding; no network, database or contract backend","Experimental bounded nonescaping inferred local stack loans with typed exceptions; no reference parameters in exception-enabled source, affine ownership, arena, heap or general resource unwinding; no network, database or contract backend")
+}
+pub(crate) fn local_loan_verification(report:String)->String{
+    report.replace("static_ELF_architecture_and_segment_validation\"]", "static_ELF_architecture_and_segment_validation\", \"exact local loan root and immutable reference slot registration\", \"bounded shared typed IR loan liveness replay\"]")
+      .replace("unsupported array forms and local/escaping references","unsupported array forms, escaping references and general lifetime inference")
+      .replace("owner, arena, heap and reference interaction","owner, arena, heap and reference parameter interaction in exception-enabled source")
+}
 pub(crate) fn heap_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,stdout:bool,pages:u8)->String{
     security_report(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,stdout,false,false,false)
       .replace("console-bootstrap","console-owned-heap-v1")

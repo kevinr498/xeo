@@ -327,7 +327,7 @@ fn exception_value(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize>) -> 
 }
 fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize>) -> Result<()> {
     require(
-        copy_value(&e.ty) || resource_value(&e.ty) || e.ty == Type::Unit,
+        copy_value(&e.ty) || resource_value(&e.ty) || e.ty == Type::Unit || (reference_type(&e.ty) && matches!(e.kind,E::Borrow{..})),
         "exception-enabled expressions require copy value or local approved resource",
     )?;
     match &e.kind {
@@ -360,7 +360,7 @@ fn exception_effect_expr(p: &ir::Program, e: &Expr, effects: &mut BTreeSet<usize
             exception_effect_expr(p, index, effects)?;
         }
         E::MoveLocal(_) if resource_value(&e.ty) => {}
-        E::Int(_) | E::Bool(_) | E::String(_) | E::Local(_) => {}
+        E::Int(_) | E::Bool(_) | E::String(_) | E::Local(_) | E::Borrow{..} | E::Deref(_) => {}
         _ => {
             return Err(unsupported(
                 "owner, reference, arena or heap expression in exception-enabled source",
@@ -373,7 +373,7 @@ fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
     let mut effects = BTreeSet::new();
     for s in body {
         match s {
-            S::Store(_, e) => exception_value(p, e, &mut effects)?,
+            S::Store(_, e) | S::StoreRef(_,e) => exception_value(p, e, &mut effects)?,
             S::Expr(e) => {
                 require(e.ty == Type::Unit, "cannot discard a non-Unit expression")?;
                 exception_value(p, e, &mut effects)?;
@@ -426,11 +426,6 @@ fn exception_effects(p: &ir::Program, body: &[S]) -> Result<BTreeSet<usize>> {
                         && exception_effects(p, &finalizer.body)?.is_empty(),
                         "finally cannot return or let a recoverable error escape")?;
                 }
-            }
-            _ => {
-                return Err(unsupported(
-                    "reference, owner or other resource cleanup in exception-enabled source",
-                ));
             }
         }
     }
@@ -528,6 +523,54 @@ fn catch_slots(f: &ir::Function) -> Result<BTreeSet<usize>> {
     walk(&f.body, f.locals, &mut slots)?;
     Ok(slots)
 }
+/// Recover the only permitted local pointer definitions directly from typed
+/// stores. No user-provided loan metadata is accepted. The frontend proves
+/// source mutability; target admission replays its bounded alias/liveness model.
+fn local_loans(f:&ir::Function)->Result<Vec<crate::loans::Loan>> {
+    fn walk(body:&[S],out:&mut Vec<crate::loans::Loan>)->Result<()> {
+        for s in body {
+            match s {
+                S::Store(slot,e) if matches!(e.ty,Type::Reference{..})=>{
+                    let E::Borrow{slot:root,mutable}=e.kind else{return Err(unsupported("local reference must bind an exact whole-root borrow"));};
+                    require(reference_type(&e.ty)&&matches!(&e.ty,Type::Reference{mutable:m,..} if *m==mutable),"invalid local loan reference type")?;
+                    require(out.len()<crate::loans::MAX_LOANS && out.iter().all(|l|l.slot!=*slot),"duplicate or excessive local loan definition")?;
+                    out.push(crate::loans::Loan{slot:*slot,root,mutable,name:format!("slot{slot}"),root_name:format!("slot{root}"),span:0..0});
+                }
+                S::If(_,a,b)=>{walk(a,out)?;walk(b,out)?;}
+                S::While(_,b)=>walk(b,out)?,
+                S::Match(_,arms)=>{for a in arms{walk(&a.body,out)?;}}
+                S::Try(b,cs,fin,_)=>{walk(b,out)?;for c in cs{walk(&c.body,out)?;}if let Some(f)=fin{walk(&f.body,out)?;}}
+                _=>{}
+            }
+        }
+        Ok(())
+    }
+    let mut out=Vec::new();
+    walk(&f.body,&mut out)?;
+    Ok(out)
+}
+pub fn uses_local_loans(p:&ir::Program)->bool {
+    fn walk(body:&[S])->bool {body.iter().any(|s|match s {
+        S::Store(_,e)=>matches!(e.ty,Type::Reference{..}),
+        S::If(_,a,b)=>walk(a)||walk(b),S::While(_,b)=>walk(b),
+        S::Match(_,arms)=>arms.iter().any(|a|walk(&a.body)),
+        S::Try(b,cs,f,_)=>walk(b)||cs.iter().any(|c|walk(&c.body))||f.as_ref().is_some_and(|f|walk(&f.body)),
+        _=>false
+    })}
+    p.functions.iter().any(|f|walk(&f.body))
+}
+fn no_affine_in_loan_profile(body:&[S])->bool {
+    fn expr(e:&Expr)->bool{!ir::expression_flags(e,&BTreeSet::new()).0}
+    body.iter().all(|s|match s{
+        S::Store(_,e)|S::StoreRef(_,e)|S::Expr(e)|S::Throw(_,e)=>expr(e),
+        S::Return(e)=>e.as_ref().is_none_or(expr),
+        S::If(e,a,b)=>expr(e)&&no_affine_in_loan_profile(a)&&no_affine_in_loan_profile(b),
+        S::While(e,b)=>expr(e)&&no_affine_in_loan_profile(b),
+        S::Match(e,arms)=>expr(e)&&arms.iter().all(|a|no_affine_in_loan_profile(&a.body)),
+        S::Try(b,cs,f,_)=>no_affine_in_loan_profile(b)&&cs.iter().all(|c|no_affine_in_loan_profile(&c.body))&&f.as_ref().is_none_or(|f|no_affine_in_loan_profile(&f.body)),
+        S::DropArenaSlots(_)=>false,
+    })
+}
 /// The trusted frontend establishes declaration-specific layout/type identity.
 /// This target also checks every emitted memory range, exact local/call type,
 /// tag range, nonoverlapping fields and complete struct construction, scratch
@@ -543,6 +586,8 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         "network and web profiles are unsupported",
     )?;
     let finite=!p.proofs.is_empty();
+    let loan_mode=uses_local_loans(p);
+    if loan_mode {require(!heap && !finite && !uses_arena(p),"local loans cannot mix with heap, arena or proof profiles")?;}
     let exception = uses_exceptions(p);
     if heap {
         require(!finite && !uses_arena(p),"owned heap cannot mix with finite proofs or arena")?;
@@ -561,6 +606,7 @@ pub fn validate(p: &ir::Program) -> Result<()> {
         "entry must take no arguments and return Unit",
     )?;
     for f in &p.functions {
+        if loan_mode {require(f.args.iter().all(|t|copy_value(t)||reference_type(t)) && (f.result==Type::Unit||copy_value(&f.result)) && no_affine_in_loan_profile(&f.body),"local loans require copy-safe values, no affine owners")?;}
         require(
             f.throws.len() <= 16
                 && f.throws.iter().copied().collect::<BTreeSet<_>>().len() == f.throws.len(),
@@ -628,14 +674,23 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             )?;
         }
         let catches = catch_slots(f)?;
+        let loans=local_loans(f)?;
+        let loan_slots=loans.iter().map(|l|l.slot).collect::<BTreeSet<_>>();
+        let arg_words=f.args.iter().map(Type::words).sum::<usize>();
+        for l in &loans {
+            require(l.slot>=arg_words && l.slot<f.locals && l.root<l.slot && !catches.contains(&l.slot),"local loan slot overlaps reserved storage or cannot reference a prior root")?;
+        }
+        crate::loans::check(&f.body,&loans,0..0).map_err(|_|unsupported("bounded local loan liveness replay rejected IR"))?;
+        let mut reserved=catches.clone();
+        reserved.extend(&loan_slots);
         let mut slots = vec![None; f.locals];
         let mut next = 0;
         for ty in &f.args {
-            frame_value(f, next, ty, &catches)?;
+            frame_value(f, next, ty, &reserved)?;
             set_slot(&mut slots, next, ty, true)?;
             next += ty.words();
         }
-        let terminal = validate_stmts(p, f, &mut slots, &f.body, &catches)?;
+        let terminal = validate_stmts(p, f, &mut slots, &f.body, &catches,&reserved)?;
         require(
             f.result == Type::Unit || terminal,
             "missing guaranteed return",
@@ -977,6 +1032,7 @@ fn validate_stmts(
     slots: &mut Slots,
     body: &[ir::Stmt],
     catch_bindings: &BTreeSet<usize>,
+    reserved: &BTreeSet<usize>,
 ) -> Result<bool> {
     let mut terminal = false;
     let heap_scope=p.heap_pages.map(|_|slots.iter().map(Option::is_some).collect::<Vec<_>>());
@@ -987,10 +1043,18 @@ fn validate_stmts(
         )?;
         match stmt {
             S::Store(slot, e) => {
-                validate_expr(p, slots, e)?;
-                require(value(&e.ty), "only by-value local storage is supported")?;
-                frame_value(f, *slot, &e.ty, catch_bindings)?;
-                set_slot(slots, *slot, &e.ty, false)?;
+                if let Type::Reference{mutable,pointee}=&e.ty {
+                    let E::Borrow{slot:root,mutable:actual}=e.kind else{return Err(unsupported("local loan must directly borrow a prior root"));};
+                    require(actual==*mutable && reference_type(&e.ty) && root<*slot && reserved.contains(slot) && !catch_bindings.contains(slot),"invalid local loan slot, root or mutability")?;
+                    read_slot(slots,root,pointee)?;
+                    frame_value(f,*slot,&e.ty,catch_bindings)?;
+                    set_slot(slots,*slot,&e.ty,true)?;
+                } else {
+                    validate_expr(p, slots, e)?;
+                    require(value(&e.ty), "only by-value local storage is supported")?;
+                    frame_value(f, *slot, &e.ty, reserved)?;
+                    set_slot(slots, *slot, &e.ty, false)?;
+                }
             }
             S::DropArenaSlots(drops) => {
                 if let Some(incoming)=&heap_scope{
@@ -1064,7 +1128,7 @@ fn validate_stmts(
                 require(roots == expected && roots.iter().all(|s| slots[*s].is_none()),
                     "arena activity must match protected region and exclude enclosing owners")?;
                 let mut protected = slots.clone();
-                let body_returns = validate_stmts(p, f, &mut protected, body, catch_bindings)?;
+                let body_returns = validate_stmts(p, f, &mut protected, body, catch_bindings,reserved)?;
                 require(body_returns || new_arenas_cleaned(slots,&protected),
                     "missing normal protected-region arena cleanup")?;
                 let mut continuing = if body_returns { None } else { Some(protected) };
@@ -1082,7 +1146,7 @@ fn validate_stmts(
                         )?;
                         set_slot(&mut handler, slot, ty, true)?;
                     }
-                    let returns = validate_stmts(p, f, &mut handler, &catch.body, catch_bindings)?;
+                    let returns = validate_stmts(p, f, &mut handler, &catch.body, catch_bindings,reserved)?;
                     require(returns || new_arenas_cleaned(slots,&handler),
                         "missing normal catch-region arena cleanup")?;
                     if !returns {
@@ -1101,7 +1165,7 @@ fn validate_stmts(
                         "finalizer arena activity must be local to finalizer")?;
                     let mut local = slots.clone();
                     require(!has_return(&finalizer.body)
-                        && !validate_stmts(p, f, &mut local, &finalizer.body, catch_bindings)?,
+                        && !validate_stmts(p, f, &mut local, &finalizer.body, catch_bindings,reserved)?,
                         "finally must complete normally")?;
                     require(new_arenas_cleaned(slots,&local),
                         "missing normal finalizer arena cleanup")?;
@@ -1118,8 +1182,8 @@ fn validate_stmts(
                 require(c.ty == Type::BOOL, "non-Bool condition")?;
                 let mut a = slots.clone();
                 let mut b = slots.clone();
-                let ra = validate_stmts(p, f, &mut a, yes, catch_bindings)?;
-                let rb = validate_stmts(p, f, &mut b, no, catch_bindings)?;
+                let ra = validate_stmts(p, f, &mut a, yes, catch_bindings,reserved)?;
+                let rb = validate_stmts(p, f, &mut b, no, catch_bindings,reserved)?;
                 require(
                     (ra || new_arenas_cleaned(slots, &a)) && (rb || new_arenas_cleaned(slots, &b)),
                     "missing arena scope cleanup on continuing branch",
@@ -1143,7 +1207,7 @@ fn validate_stmts(
                     "loop condition changes affine availability",
                 )?;
                 let mut loop_slots = slots.clone();
-                let returns = validate_stmts(p, f, &mut loop_slots, block, catch_bindings)?;
+                let returns = validate_stmts(p, f, &mut loop_slots, block, catch_bindings,reserved)?;
                 require(
                     returns
                         || (owners_preserved(&before, &loop_slots)
@@ -1181,10 +1245,10 @@ fn validate_stmts(
                         for i in range {
                             payload[i] = true;
                         }
-                        frame_value(f, bind.slot, &bind.ty, catch_bindings)?;
+                        frame_value(f, bind.slot, &bind.ty, reserved)?;
                         set_slot(&mut local, bind.slot, &bind.ty, true)?;
                     }
-                    let returns = validate_stmts(p, f, &mut local, &arm.body, catch_bindings)?;
+                    let returns = validate_stmts(p, f, &mut local, &arm.body, catch_bindings,reserved)?;
                     if !returns {
                         require(
                             new_arenas_cleaned(slots, &local),
@@ -2935,6 +2999,46 @@ mod tests {
             pointee: Box::new(Type::Owned(Box::new(Type::INT))),
         };
         rejected(&p);
+    }
+
+    #[test]
+    fn local_loans_target_reconstructs_exact_roots_and_replays_liveness(){
+        let original=crate::check("fn main(){var x=1 var y=2 let r=&mut x; *r=3 let n=*r x=4 let s=&y let m=*s}").unwrap();
+        assert!(uses_local_loans(&original));assert!(generate(&original).is_ok());
+        for mutation in 0..12 {
+            let mut p=original.clone();let f=&mut p.functions[p.main];
+            let S::Store(root,_)=f.body[0] else{panic!()};let S::Store(r,ref loan)=f.body[2] else{panic!()};
+            let loan=loan.clone();
+            match mutation{
+                0=>{let S::Store(_,e)=&mut f.body[2] else{panic!()};e.kind=E::Borrow{slot:usize::MAX,mutable:true};}
+                1=>{let S::Store(_,e)=&mut f.body[2] else{panic!()};e.kind=E::Borrow{slot:root,mutable:false};}
+                2=>{let S::Store(_,e)=&mut f.body[2] else{panic!()};e.kind=E::Local(root);}
+                3=>{let S::Store(slot,_)=&mut f.body[2] else{panic!()};*slot=root;}
+                4=>{f.body.insert(3,S::Store(r,loan));}
+                5=>{let S::Store(_,e)=&f.body[0] else{panic!()};f.body.insert(3,S::Store(root,e.clone()));}
+                6=>{f.body.insert(3,S::Store(f.locals-1,Expr{ty:Type::INT,kind:E::Local(root)}));}
+                7=>{let S::Store(_,e)=&mut f.body[4] else{panic!()};e.kind=E::Deref(usize::MAX);}
+                8=>{let S::Store(_,e)=&mut f.body[6] else{panic!()};e.kind=E::Borrow{slot:r,mutable:false};}
+                9=>{let S::Store(_,e)=&f.body[0] else{panic!()};f.body.insert(3,S::Store(r,e.clone()));}
+                10=>{let S::Store(_,e)=&mut f.body[2] else{panic!()};e.ty=Type::Reference{mutable:true,pointee:Box::new(Type::BOOL)};}
+                11=>{let S::Store(slot,_)=&mut f.body[2] else{panic!()};*slot=usize::MAX;}
+                _=>unreachable!()
+            }
+            assert!(generate(&p).is_err(),"accepted loan mutation {mutation}");
+        }
+        let valid=crate::check("struct P{a:Int b:Int} fn main(){var p=P(a:1,b:2) let x=3 let r=&x let n=*r}").unwrap();
+        let mut p=valid.clone();let S::Store(_,e)=&mut p.functions[p.main].body[2] else{panic!()};e.kind=E::Borrow{slot:1,mutable:false};
+        assert!(generate(&p).is_err());
+        let valid=crate::check("type E=distinct Int fn main(){var x=1 let r=&x try{throw E(1)}catch E as e{let n=*r}finally{let m=*r}}").unwrap();
+        assert!(generate(&valid).is_ok());
+        let mut p=valid.clone();let S::Try(_,cs,_,_)=&mut p.functions[p.main].body[2] else{panic!()};cs[0].binding=Some(1);
+        assert!(generate(&p).is_err());
+        let mut p=valid.clone();let S::Try(_,_,Some(fin),_)=&mut p.functions[p.main].body[2] else{panic!()};fin.kind_slot=1;
+        assert!(generate(&p).is_err());
+        let valid=crate::check("fn main(){var x=1 let r=&x let y=*r}").unwrap();
+        let mut p=valid.clone();let f=&mut p.functions[p.main];let S::Store(_,e)=&f.body[1] else{panic!()};let e=e.clone();
+        for i in 0..64{f.body.push(S::Store(f.locals+i,e.clone()));}
+        f.locals+=64;assert!(generate(&p).is_err());
     }
 
     #[test]

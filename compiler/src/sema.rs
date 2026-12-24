@@ -731,6 +731,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             heap_slots: Vec::new(),
             heap_capability,
             heap_used: false,
+            loans: Vec::new(),
             slots: 0,
             ret: sig.ret.clone(),
             exception_mode,
@@ -769,6 +770,7 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
             None
         };
         let (body, returns) = checker.block(&f.body, false)?;
+        crate::loans::check(&body, &checker.loans, f.span.clone())?;
         let native_slots = checker.slots;
         if let Some(contract) = &f.ensures {
             let [ir::Stmt::Return(Some(returned))] = body.as_slice() else {
@@ -872,6 +874,7 @@ struct Checker<'a> {
     heap_slots: Vec<usize>,
     heap_capability: bool,
     heap_used: bool,
+    loans: Vec<crate::loans::Loan>,
     slots: usize,
     ret: Type,
     exception_mode: bool,
@@ -883,7 +886,17 @@ struct Checker<'a> {
 }
 impl Checker<'_> {
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: &ast::Span) -> Result<usize> {
-        if self.exception_mode && matches!(ty, Type::Reference { .. }) {
+        self.declare_kind(name, ty, mutable, span, false)
+    }
+    fn declare_kind(
+        &mut self,
+        name: &str,
+        ty: Type,
+        mutable: bool,
+        span: &ast::Span,
+        local_loan: bool,
+    ) -> Result<usize> {
+        if self.exception_mode && matches!(ty, Type::Reference { .. }) && !local_loan {
             return Err(Diagnostic::new(
                 "EXC-004",
                 "references are unsupported in exception-enabled source",
@@ -1149,6 +1162,65 @@ impl Checker<'_> {
                 annotation,
                 init,
             } => {
+                if let ast::ExprKind::Borrow {
+                    name: root_name,
+                    mutable: exclusive,
+                } = &init.kind
+                {
+                    if *mutable || annotation.is_some() {
+                        return Err(Diagnostic::new("BORROW-004","local borrow requires immutable let binding with inferred reference type",s.span.clone()));
+                    }
+                    let root = self.lookup(root_name, &init.span)?;
+                    if !matches!(
+                        root.ty,
+                        Type::Primitive(_)
+                            | Type::Nominal { .. }
+                            | Type::Struct { .. }
+                            | Type::Enum { .. }
+                    ) {
+                        return Err(Diagnostic::new("BORROW-004","local loans require an exact copy-safe scalar, struct or enum root; arrays, references and affine owners are unsupported",init.span.clone()));
+                    }
+                    if *exclusive && !root.mutable {
+                        return Err(Diagnostic::new(
+                            "BORROW-002",
+                            format!("cannot exclusively borrow immutable local '{root_name}'"),
+                            init.span.clone(),
+                        ));
+                    }
+                    if self.loans.len() >= crate::loans::MAX_LOANS {
+                        return Err(Diagnostic::new(
+                            "BORROW-004",
+                            "maximum 64 local loan bindings per function",
+                            s.span.clone(),
+                        ));
+                    }
+                    let ty = Type::Reference {
+                        mutable: *exclusive,
+                        pointee: Box::new(root.ty),
+                    };
+                    let slot = self.declare_kind(name, ty.clone(), false, &s.span, true)?;
+                    self.loans.push(crate::loans::Loan {
+                        slot,
+                        root: root.slot,
+                        mutable: *exclusive,
+                        name: name.clone(),
+                        root_name: root_name.clone(),
+                        span: init.span.clone(),
+                    });
+                    return Ok((
+                        I::Store(
+                            slot,
+                            ir::Expr {
+                                ty,
+                                kind: ir::ExprKind::Borrow {
+                                    slot: root.slot,
+                                    mutable: *exclusive,
+                                },
+                            },
+                        ),
+                        false,
+                    ));
+                }
                 let annotation = annotation
                     .as_ref()
                     .map(|t| resolve_type(t, self.nominals, self.layouts))
@@ -1184,7 +1256,7 @@ impl Checker<'_> {
                         _ => {
                             return Err(Diagnostic::new(
                                 "BORROW-001",
-                                "dereference requires a reference parameter",
+                                "dereference requires a local reference or reference parameter",
                                 s.span.clone(),
                             ))
                         }
@@ -1500,7 +1572,7 @@ impl Checker<'_> {
             A::Name(n) => {
                 let local = self.lookup(n, &expr.span)?;
                 if matches!(local.ty,Type::Reference{..}){
-                    return Err(Diagnostic::new("BORROW-001","reference parameters are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
+                    return Err(Diagnostic::new("BORROW-001","references are not first-class values; read their value using '*' (forwarding is unsupported)",expr.span.clone()));
                 }
                 if local.ty.affine(){
                     self.protect_affine(&local,&expr.span)?;
@@ -1508,10 +1580,10 @@ impl Checker<'_> {
                     (local.ty,I::MoveLocal(local.slot))
                 }else{(local.ty, I::Local(local.slot))}
             }
-            A::Borrow{..}=>return Err(Diagnostic::new("BORROW-001","borrow is only permitted as a direct whole-local argument to a reference parameter",expr.span.clone())),
+            A::Borrow{..}=>return Err(Diagnostic::new("BORROW-001","borrow is only permitted as an inferred immutable local loan or direct whole-local argument to a reference parameter",expr.span.clone())),
             A::Deref(name)=>{
                 let local=self.lookup(name,&expr.span)?;
-                let Type::Reference{pointee,..}=local.ty else{return Err(Diagnostic::new("BORROW-001","dereference requires a reference parameter",expr.span.clone()));};
+                let Type::Reference{pointee,..}=local.ty else{return Err(Diagnostic::new("BORROW-001","dereference requires a local reference or reference parameter",expr.span.clone()));};
                 (*pointee,I::Deref(local.slot))
             }
             A::Unary(op, v) => {
@@ -1823,7 +1895,7 @@ impl Checker<'_> {
                             };
                             let local=self.lookup(name,&arg.span)?;
                             if matches!(local.ty,Type::Reference{..}){
-                                return Err(Diagnostic::new("BORROW-001","reference parameters cannot be reborrowed or forwarded",arg.span.clone()));
+                                return Err(Diagnostic::new("BORROW-001","references cannot be reborrowed or forwarded",arg.span.clone()));
                             }
                             if actual!=mutable {
                                 return Err(Diagnostic::new("BORROW-002",format!("borrow mutability does not match expected {expected}"),arg.span.clone()));

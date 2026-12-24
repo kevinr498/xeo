@@ -15,6 +15,7 @@ pub mod ir;
 mod lexer;
 mod listener;
 mod listener_codegen;
+mod loans;
 pub mod manifest;
 mod parser;
 mod sema;

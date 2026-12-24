@@ -1,4 +1,4 @@
-# Xeo language specification — draft 0.72
+# Xeo language specification — draft 0.73
 
 **Secure by design. Correct by construction.**
 
@@ -127,3 +127,5 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.71 native fixed-length typed arrays](fixed-arrays.md)
 
 - [Implemented 0.72 bounded native owned heap](owned-heap.md)
+
+- [Implemented 0.73 bounded inferred local loans](inferred-local-loans.md)

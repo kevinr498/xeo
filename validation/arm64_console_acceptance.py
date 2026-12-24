@@ -27,7 +27,8 @@ KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
 STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
-STATS.update(dict(heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
+VERSION_DELTA=[]
+STATS.update(dict(local_loan_values=0,local_loan_rejections=0,local_loan_x86_oracles=0,prior_arm_version_only_metadata=0,prior_arm_heap_exception_exact_artifacts=0,heap_exception_values=0,heap_exception_fatal=0,heap_exception_rejects=0,heap_exception_x86_oracles=0,heap_exception_live_occupancy=0,prior_arm_heap_exact_artifacts=0,heap_elf_regions_verified=0,heap_value_programs=0,heap_exhaustion_programs=0,heap_source_rejections=0,heap_live_mapping_checks=0,heap_x86_program_oracles=0,prior_arm_finite_exact_artifacts=0,finite_elf_evidence_checks=0,finite_value_programs=0,finite_guard_exits=0,finite_rejections=0,finite_native_value_oracles=0,finite_x86_program_oracles=0,prior_arm_site_exact_artifacts=0,site_elf_regions_verified=0,site_programs=0,site_accepted_clients=0,site_valid_clients=0,site_failed_clients=0,site_source_rejections=0,site_live_mapping_checks=0,site_x86_request_oracles=0,prior_arm_many_exact_artifacts=0,prior_x86_site_exact_artifacts=0))
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -45,7 +46,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None):
+def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -108,12 +109,18 @@ def inspect(exe, source, stdout, manifest=None, arena=False, exceptions=False, f
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
-    assert r["profile"]==("console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
+    assert r["profile"]==("console-local-loans-finally-v1" if loans and finalizers else "console-local-loans-exceptions-v1" if loans and exceptions else "console-local-loans-v1" if loans else "console-owned-heap-finally-v1" if heap and finalizers else "console-owned-heap-exceptions-v1" if heap and exceptions else "console-owned-heap-v1" if heap else "console-finite-verification-v1" if finite else "console-arena-finally-v1" if arena and finalizers else "console-arena-exceptions-v1" if arena and exceptions else "console-finally-v1" if finalizers else "console-exceptions-v1" if exceptions else "console-arena-v1" if arena else "console-bootstrap")
     if arena and exceptions:
         assert r["exception_local_arena_cleanup"] is True
         assert "exact lexical arena cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
     else:
         assert "exception_local_arena_cleanup" not in r
+    if loans:
+        assert r["inferred_local_loans"] is True and r["local_loan_limit_per_function"]==64
+        assert "bounded shared typed IR loan liveness replay" in reports["verification"]["static_checks_performed"]
+        assert "exact local loan root and immutable reference slot registration" in reports["verification"]["static_checks_performed"]
+    else:
+        assert "inferred_local_loans" not in r and "local_loan_limit_per_function" not in r
     if heap and exceptions:
         assert r["exception_local_heap_cleanup"] is True
         assert "exact lexical heap cleanup on recoverable transfer" in reports["verification"]["runtime_checks"]
@@ -207,7 +214,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False, exceptions=False, finalizers=False, finite=False, heap=None, loans=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -216,7 +223,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap)
+        digest=inspect(exe,source,stdout,mf,arena,exceptions,finalizers,finite,heap,loans)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -720,7 +727,6 @@ def borrow_corpus(f):
         ('shared-to-exclusive','var x=1\nbump(&x)',M),
         ('immutable-to-exclusive','let x=1\nbump(&mut x)',M),
         ('wrong-pointee','let x="x"\nread(&x)',R),
-        ('borrow-value-binding','let x=1\nlet b=&x',''),
         ('borrow-local-type','let x=1\nlet b:&Int=&x',''),
         ('return-ref','let x=1\nf(&x)','fn f(x:&Int)->&Int{return x}'),
         ('store-field','let a=1\nlet x=Bad(v:&a)','struct Bad{v:&Int}'),
@@ -830,6 +836,51 @@ def borrow_corpus(f):
     case("affine-reference-denied","let a=own(1) f(&a)","fn f(a:&Owned<Int>){}",diag="MOVE-001")
     case("exception-reference-denied","let a=1 f(&a)",
          "type Failure=distinct Int fn f(a:&Int){} fn bad() throws Failure{throw Failure(1)}",diag="EXC-004")
+
+def local_loan_corpus(f):
+    def positive(label,src,want):
+        source="import std.io\n"+src
+        exceptions="try{" in src
+        finalizers="finally{" in src
+        exe=f.program(source,want.encode(),loans=True,exceptions=exceptions,finalizers=finalizers)
+        path=exe.parent.parent.parent/"main.xeo"
+        ok([f.xeo,"check","--target","linux-aarch64",path])
+        oracle=getattr(f,"http_x86_oracle",None)
+        if oracle:
+            old=path.parent/"baseline"
+            ok([oracle,"build",path,"-o",old])
+            r=proc([old]);assert (r.returncode,r.stdout)==(0,want.encode()),label
+            STATS["local_loan_x86_oracles"]+=1
+        STATS["local_loan_values"]+=1
+    def negative(label,src,code="BORROW-004",heap=False):
+        f.reject(("import std.heap\n" if heap else "")+src,manifest=heap_manifest(1) if heap else None,reason=code)
+        STATS["local_loan_rejections"]+=1
+    positive('shared independent local','fn main(){var x=5 let r=&x let s=&x io.println(*r+*s) x=7 io.println(x)}','10\n7\n')
+    positive('exclusive sequential','fn main(){var x=1 let r=&mut x; *r=42 io.println(*r) let s=&mut x; *s+=2 io.println(*s) io.println(x)}','42\n44\n44\n')
+    positive('condition last use','fn main(){var x=3 let r=&x if *r==3{x=9}else{x=8} io.println(x)}','9\n')
+    for flag in ('true','false'):
+     positive('branch '+flag,f'fn choose(b:Bool){{var x=3 let r=&x if b{{io.println(*r)}}else{{x=7 io.println(x)}} x=9 io.println(x)}} fn main(){{choose({flag})}}',('3' if flag=='true' else '7')+'\n9\n')
+    positive('loop reentry','fn main(){var x:UInt64=0 while x<1000{let r=&mut x; *r+=1} io.println(x)}','1000\n')
+    positive('loop exit last-use','fn main(){var x=0 let r=&mut x while *r<1000{*r+=1} io.println(x)}','1000\n')
+    positive('root shadowing','fn main(){var x=1 let outer=&mut x if true{var x=5 let inner=&mut x; *inner+=1 io.println(*inner) io.println(x)} *outer+=2 io.println(*outer) io.println(x)}','6\n6\n3\n3\n')
+    positive('enum tag read last use','enum E{A(v:Int) B} fn main(){var e=E.A(v:6) let r=&e match *r{A(v)=>{io.println(v) e=E.B()} B=>{e=E.A(v:7)}} match e {A(v)=>{io.println(v)} B=>{io.println(8)}}}','6\n8\n')
+    positive('struct copy return','struct P{x:Int y:Int} fn f()->P{var p=P(x:3,y:4) let edit=&mut p; *edit=P(x:5,y:6) return *edit} fn main(){let p=f() io.println(p.x+p.y)}','11\n')
+    positive('ordinary ref call interop','fn read(v:&Int)->Int{return *v} fn bump(v:&mut Int){*v+=1} fn main(){var x=8 let r=&x io.println(read(&x)+*r) bump(&mut x) io.println(x)}','16\n9\n')
+    positive('recoverable caught loan','type Fault=distinct Int fn fail() throws Fault{throw Fault(9)} fn main(){var x=8 let r=&mut x try{*r+=1 fail()}catch Fault{io.println(*r)}finally{*r+=2} io.println(x)}','9\n11\n')
+    positive('finally on early return','fn f()->Int{var x=3 let r=&x try{return 8}finally{io.println(*r)}} fn main(){io.println(f())}','3\n8\n')
+    positive('local loan abandoned before catch','type Fault=distinct Int fn fail() throws Fault{throw Fault(1)} fn main(){var x=1 try{let r=&mut x; *r+=1 fail()}catch Fault{x+=3} io.println(x)}','5\n')
+    positive('64 simultaneous shared loans','fn main(){var x=1 '+''.join(f'let r{i}=&x ' for i in range(64))+' io.println('+'+'.join(f'*r{i}' for i in range(64))+') x=2 io.println(x)}','64\n2\n')
+    N=[('shared write','fn main(){var x=1 let r=&x x=2 let y=*r}'),('exclusive read','fn main(){var x=1 let r=&mut x let a=x let y=*r}'),('exclusive direct write','fn main(){var x=1 let r=&mut x x=2 let y=*r}'),('shared exclusive overlap','fn main(){var x=1 let r=&x let s=&mut x let y=*r+*s}'),('exclusive shared overlap','fn main(){var x=1 let r=&mut x let s=&x let y=*r+*s}'),('two exclusive overlap','fn main(){var x=1 let r=&mut x let s=&mut x let y=*r+*s}'),('exclusive nested borrow','fn g(v:&Int)->Int{return *v} fn main(){var x=1 let r=&mut x let y=g(&x)+*r}'),('shared nested mut','fn g(v:&mut Int)->Int{*v+=1 return *v} fn main(){var x=1 let r=&x let y=g(&mut x)+*r}'),('branch merge','fn main(){var x=1 let r=&x if true{x=2}else{} let y=*r}'),('loop backedge','fn main(){var x=1 var n=0 let r=&x while n<2{let y=*r x=2 n+=1}}'),('catch liveness','type Fault=distinct Int fn fail() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{x=2 fail()}catch Fault{let y=*r}}'),('finally liveness','type Fault=distinct Int fn fail() throws Fault{throw Fault(1)} fn main(){var x=1 let r=&x try{fail()}catch Fault{x=2}finally{let y=*r}}'),('return through finally','fn f()->Int{var x=1 let r=&x try{x=2 return 3}finally{let y=*r}} fn main(){let y=f()}'),('whole-expression write','fn main(){var x=1 let r=&x x=*r}'),('array root','fn main(){let x:[Int;2]=[1,2] let r=&x}'),('affine root','fn main(){let x=own(1) let r=&x}'),('arena root','fn main(){let x=allocate(1) let r=&x}'),('65 loans','fn main(){let x=1 '+''.join(f'let r{i}=&x ' for i in range(65))+'}')]
+    for label,src in N: negative(label,src)
+    negative('approved heap root','fn main(){let h=heap.box(1) let r=&h}',heap=True)
+    for label,src in [('reference copy','fn main(){let x=1 let r=&x let s=r}'),('reference reborrow','fn main(){let x=1 let r=&x let s=&r}'),('ref forwarding','fn f(v:&Int){} fn main(){let x=1 let r=&x f(r)}'),('ref return','fn f()->Int{let x=1 let r=&x return r} fn main(){let y=f()}'),('ref container','fn main(){let x=1 let r=&x let a:[Int;1]=[r]}'),('write shared','fn main(){var x=1 let r=&x; *r=2}'),('mut immutable','fn main(){let x=1 let r=&mut x}'),('ref rebind','fn main(){var x=1 let r=&x r=&x}'),('subobject root','struct P{x:Int} fn main(){let p=P(x:1) let r=&p.x}')]: negative(label,src,code=None)
+    positive("upstream example",(ROOT/"examples/inferred_loans.xeo").read_text().replace("import std.io",""),"42\n68\n68\n0\n1\n2\n")
+    positive("unused local loan","fn main(){let x=1 let r=&x io.println(x)}","1\n")
+    negative("other affine wrapper","fn main(){let x=1 let r=&x let o=own(1)}",code="TARGET-002")
+    negative("mixed arena","fn main(){let x=1 let r=&x let o=allocate(1)}",code="TARGET-002")
+    negative("mixed heap","fn main(){let x=1 let r=&x let o=heap.box(1)}",code="TARGET-002",heap=True)
+    negative("mixed finite proof","fn f(x:Bool)->Bool ensures result==x{return x} fn main(){let x=1 let r=&x}",code="TARGET-002")
+    negative("exception signature still rejects parameter reference","type E=distinct Int fn f(x:&Int) throws E{throw E(1)} fn main(){let x=1 let r=&x}",code="EXC-004")
 
 def owned_corpus(f):
     # Exact independent 0.9 source acceptance, with actual ARM ELF evidence.
@@ -2347,6 +2398,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     aggregate_corpus(f)
     array_corpus(f)
     borrow_corpus(f)
+    local_loan_corpus(f)
     owned_corpus(f)
     arena_corpus(f)
     arena_map_probe(f)
@@ -2433,7 +2485,7 @@ def x86_compare(f,baseline):
         if name=="static_site/serve.xeo":STATS["prior_x86_site_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo","static_site/serve.xeo","finite_proof/verified.xeo","finite_requires/verified.xeo","owned_heap/main.xeo","owned_heap/exceptional.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -2446,8 +2498,26 @@ def prior_arm_pure_compare(f,baseline):
         # For profiles without an arena the compiler emits the same native
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json")+((".assets.json",) if name=="static_site/serve.xeo" else ()):
-            assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_heap_exact_artifacts" if name=="owned_heap/main.xeo" else "prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
+            a=Path(str(old)+suffix).read_bytes();b=Path(str(new)+suffix).read_bytes()
+            if suffix in (".sbom.json",".provenance.json"):
+                old_doc=json.loads(a);new_doc=json.loads(b)
+                if suffix==".sbom.json":
+                    assert old_doc["components"][0]["version"]=="0.72.0"
+                    assert new_doc["components"][0]["version"]=="0.73.0"
+                    old_doc["components"][0]["version"]="0.73.0"
+                else:
+                    assert old_doc["compiler_version"]=="0.72.0" and new_doc["compiler_version"]=="0.73.0"
+                    old_doc["compiler_version"]="0.73.0"
+                assert old_doc==new_doc,(name,suffix)
+                # Also require raw identity aside from one exact serialized
+                # version field. Record original hashes without normalization.
+                marker=b'"version":"0.72.0"' if suffix==".sbom.json" else b'"compiler_version":"0.72.0"'
+                assert a.count(marker)==1 and a.replace(marker,marker.replace(b"0.72.0",b"0.73.0"))==b,(name,suffix)
+                VERSION_DELTA.append({"example":name,"sidecar":suffix,"old_sha256":sha(a),"new_sha256":sha(b)})
+                STATS["prior_arm_version_only_metadata"]+=1
+            else:
+                assert a==b,(name,suffix)
+        STATS["prior_arm_heap_exception_exact_artifacts" if name=="owned_heap/exceptional.xeo" else "prior_arm_heap_exact_artifacts" if name=="owned_heap/main.xeo" else "prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_many_exact_artifacts" if name=="sequential_html/serve.xeo" else "prior_arm_site_exact_artifacts" if name=="static_site/serve.xeo" else "prior_arm_finite_exact_artifacts" if name.startswith("finite_") else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()
@@ -2477,7 +2547,7 @@ def main():
         if args.prior_arm_xeo is not None:
             assert not native
             prior_arm_pure_compare(f,args.prior_arm_xeo.resolve())
-    print(json.dumps({"mode":args.mode,"kernel_machine":platform.machine(),"native_runtime_claim":native,**STATS},indent=2))
+    print(json.dumps({"mode":args.mode,"kernel_machine":platform.machine(),"native_runtime_claim":native,**STATS,"prior_arm_version_delta_hashes":VERSION_DELTA},indent=2))
 
 if __name__=="__main__":
     main()

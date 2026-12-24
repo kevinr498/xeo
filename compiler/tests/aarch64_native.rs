@@ -1207,3 +1207,31 @@ fn real_kernel_exceptional_heap_clear_root_before_release_and_preserve_completio
     let probe=raw.replace(marker,&format!("{marker}  mov x8,#222\n  svc #0\n  brk #0\n"));
     assert_eq!(run_asm(&probe).status.signal(),Some(31));
 }
+
+fn local_loan_kernel_fixture()->(String,String){
+    let src="import std.io fn main(){var x=40 let r=&mut x; *r=42 io.println(*r) io.println(x)}";
+    let p=check(src).unwrap();
+    assert!(aarch64::uses_local_loans(&p));
+    let raw=aarch64::generate(&p).unwrap();
+    // The pointer has just been dereferenced in the actual native loan body.
+    // This test-only alteration is never part of the language or compiler.
+    let marker="  ldr x0, [x0]\n";
+    assert_eq!(raw.matches(marker).count(),1);
+    let probe=raw.replace(marker,&format!("{marker}  mov x8,#222\n  svc #0\n  brk #0\n"));
+    (raw,probe)
+}
+#[test]
+fn local_loan_kernel_probe_preflight(){
+    let (raw,probe)=local_loan_kernel_fixture();
+    assert_eq!(probe.matches("  mov x8,#222\n  svc #0\n  brk #0").count(),1);
+    assert_ne!(raw,probe);
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_local_loan_stack_value_and_denied_mapping(){
+    let (raw,probe)=local_loan_kernel_fixture();
+    let report=run_asm(&raw);
+    assert_eq!(report.status.code(),Some(0));
+    assert_eq!(report.stdout,b"42\n42\n");
+    assert_eq!(run_asm(&probe).status.signal(),Some(31));
+}
