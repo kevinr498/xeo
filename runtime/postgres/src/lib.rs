@@ -879,6 +879,11 @@ pub use native::{
     TenantTransactionPlan, WriteTransaction,
 };
 
+#[cfg(feature = "libpq")]
+pub use native::{
+    acknowledge, claim, ApprovedDispatcher, Claim, ClaimOutcome, DeliveryError, DeliveryFailure,
+    DeliveryReceipt,
+};
 #[cfg(test)]
 mod tests {
     use super::*;

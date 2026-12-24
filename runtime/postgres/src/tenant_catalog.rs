@@ -204,6 +204,7 @@ pub(super) enum CatalogMode {
     TenantApp,
     MigrationOwner,
     OutboxEnqueue,
+    OutboxDispatchEvent,
     OutboxBusiness,
 }
 pub(super) fn verify_table(
@@ -218,11 +219,15 @@ pub(super) fn verify_table(
     let table = &m.table;
     let key = m.tenant_key.as_deref();
     let migration_owner = matches!(mode, CatalogMode::MigrationOwner);
-    let exact_app_grants = matches!(mode, CatalogMode::TenantApp | CatalogMode::OutboxEnqueue);
+    let exact_app_grants = matches!(
+        mode,
+        CatalogMode::TenantApp | CatalogMode::OutboxEnqueue | CatalogMode::OutboxDispatchEvent
+    );
     let valid = match mode {
         CatalogMode::TenantApp => key.is_some() && !m.outbox,
         CatalogMode::MigrationOwner => !m.outbox,
         CatalogMode::OutboxEnqueue => schema.has_outbox() && m.outbox && key.is_none(),
+        CatalogMode::OutboxDispatchEvent => schema.has_delivery() && m.outbox && key.is_none(),
         CatalogMode::OutboxBusiness => schema.has_outbox() && !m.outbox && key.is_none(),
     };
     if !valid || schema.is_tenant_scoped() != key.is_some() {
@@ -438,8 +443,36 @@ pub(super) fn verify_table(
 // on the referring table and two action triggers on the referenced table.
 // Validate the inventory and actual enabled state, not just convalidated:
 // DISABLE TRIGGER ALL can leave the pg_constraint row unchanged.
+pub(super) fn delivery_fk_row(other: &str, fun: &str, kind: &str, index: &str) -> Vec<String> {
+    vec![
+        "__xeo_delivery_fk",
+        "outbox_delivery",
+        "public",
+        other,
+        "public",
+        "pg_catalog",
+        fun,
+        kind,
+        "O",
+        "t",
+        "f",
+        "f",
+        "0",
+        "t",
+        "",
+        index,
+        "public",
+        "0",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+pub(super) fn fk_trigger_rows(c: &Connection, table: &str) -> CResult<Vec<Vec<String>>> {
+    rows(c,b"SELECT COALESCE(k.conname::text,''), COALESCE(src.relname::text,''), COALESCE(sn.nspname::text,''), COALESCE(other.relname::text,''), COALESCE(onsp.nspname::text,''), fnn.nspname::text,p.proname::text,g.tgtype::text,g.tgenabled::text,g.tgisinternal,g.tgdeferrable,g.tginitdeferred,g.tgnargs::text,g.tgqual IS NULL,g.tgattr::text,COALESCE(ix.relname::text,''),COALESCE(ixn.nspname::text,''),g.tgparentid::text FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid=g.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid=g.tgfoid JOIN pg_catalog.pg_namespace fnn ON fnn.oid=p.pronamespace LEFT JOIN pg_catalog.pg_constraint k ON k.oid=g.tgconstraint LEFT JOIN pg_catalog.pg_class src ON src.oid=k.conrelid LEFT JOIN pg_catalog.pg_namespace sn ON sn.oid=src.relnamespace LEFT JOIN pg_catalog.pg_class other ON other.oid=g.tgconstrrelid LEFT JOIN pg_catalog.pg_namespace onsp ON onsp.oid=other.relnamespace LEFT JOIN pg_catalog.pg_class ix ON ix.oid=g.tgconstrindid LEFT JOIN pg_catalog.pg_namespace ixn ON ixn.oid=ix.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[table])
+}
 fn verify_fk_triggers(c: &Connection, schema: &Schema, m: &Model) -> CResult<()> {
-    let mut actual=rows(c,b"SELECT COALESCE(k.conname::text,''), COALESCE(src.relname::text,''), COALESCE(sn.nspname::text,''), COALESCE(other.relname::text,''), COALESCE(onsp.nspname::text,''), fnn.nspname::text,p.proname::text,g.tgtype::text,g.tgenabled::text,g.tgisinternal,g.tgdeferrable,g.tginitdeferred,g.tgnargs::text,g.tgqual IS NULL,g.tgattr::text,COALESCE(ix.relname::text,''),COALESCE(ixn.nspname::text,''),g.tgparentid::text FROM pg_catalog.pg_trigger g JOIN pg_catalog.pg_class c ON c.oid=g.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid=g.tgfoid JOIN pg_catalog.pg_namespace fnn ON fnn.oid=p.pronamespace LEFT JOIN pg_catalog.pg_constraint k ON k.oid=g.tgconstraint LEFT JOIN pg_catalog.pg_class src ON src.oid=k.conrelid LEFT JOIN pg_catalog.pg_namespace sn ON sn.oid=src.relnamespace LEFT JOIN pg_catalog.pg_class other ON other.oid=g.tgconstrrelid LEFT JOIN pg_catalog.pg_namespace onsp ON onsp.oid=other.relnamespace LEFT JOIN pg_catalog.pg_class ix ON ix.oid=g.tgconstrindid LEFT JOIN pg_catalog.pg_namespace ixn ON ixn.oid=ix.relnamespace WHERE n.nspname='public' AND c.relname=$1\0",&[&m.table])?;
+    let mut actual = fk_trigger_rows(c, &m.table)?;
     let mut expected = Vec::new();
     for (t, source) in schema.models().iter().enumerate() {
         for (f, field) in source.fields.iter().enumerate() {
@@ -492,6 +525,24 @@ fn verify_fk_triggers(c: &Connection, schema: &Schema, m: &Model) -> CResult<()>
                     add(&source.table, "RI_FKey_restrict_upd", "17");
                 }
             }
+        }
+    }
+    if schema.has_delivery() && m.outbox {
+        let t = schema
+            .models()
+            .iter()
+            .position(|x| x.outbox)
+            .ok_or(E::Constraint)?;
+        for (fun, kind) in [
+            ("RI_FKey_restrict_del", "9"),
+            ("RI_FKey_restrict_upd", "17"),
+        ] {
+            expected.push(delivery_fk_row(
+                "outbox_delivery",
+                fun,
+                kind,
+                &format!("__xeo_pk_{t}_0"),
+            ));
         }
     }
     actual.sort();

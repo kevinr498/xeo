@@ -13,7 +13,7 @@ fn all_true(actual: Vec<Vec<String>>, count: usize) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn verify(c: &Connection, a: &ApprovedLoopback, outbox: bool) -> Result<()> {
+pub(super) fn verify_base(c: &Connection, a: &ApprovedLoopback) -> Result<()> {
     // An ordinary unmarked source cannot reuse a derived tenant identity,
     // even before a live RLS/policy catalog check. Tenant-specific entry
     // points do not call this guard and retain their stronger typed gate.
@@ -39,12 +39,25 @@ pub(super) fn verify(c: &Connection, a: &ApprovedLoopback, outbox: bool) -> Resu
         return Err(Error::Begin);
     }
     all_true(rows(c, ROLE, &[&a.role]).map_err(|_| Error::Begin)?, 9)?;
+    Ok(())
+}
+pub(super) fn verify(
+    c: &Connection,
+    a: &ApprovedLoopback,
+    outbox: bool,
+    delivery: bool,
+) -> Result<()> {
+    verify_base(c, a)?;
     all_true(rows(c, TABLE, &[]).map_err(|_| Error::Begin)?, 4)?;
     let reserved=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_events')\0",&[]).map_err(|_|Error::Begin)?;
     if reserved != [vec![if outbox { "t" } else { "f" }]] {
         return Err(Error::Begin);
     }
 
+    let ledger=rows(c,b"SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='outbox_delivery')\0",&[]).map_err(|_|Error::Begin)?;
+    if ledger != [vec![if delivery { "t" } else { "f" }]] {
+        return Err(Error::Begin);
+    }
     Ok(())
 }
 #[cfg(test)]

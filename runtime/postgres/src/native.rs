@@ -332,9 +332,14 @@ impl Connection {
     // Ordinary application roles have no DDL/ownership authority. This is
     // not a complete grant inventory or proof of hostile-admin resistance;
     // exact declared statements still come from sealed compiler plans.
-    fn application_role(&self, approved: &ApprovedLoopback, outbox: bool) -> Result<()> {
+    fn application_role(
+        &self,
+        approved: &ApprovedLoopback,
+        outbox: bool,
+        delivery: bool,
+    ) -> Result<()> {
         self.restricted_role(approved)?;
-        application_role::verify(self, approved, outbox)
+        application_role::verify(self, approved, outbox, delivery)
     }
     fn insert(&self, bound: &BoundInsert) -> std::result::Result<(), WriteReason> {
         self.insert_mixed(bound).map_err(|e| match e {
@@ -539,7 +544,7 @@ pub fn read(
             return Err(Error::Begin);
         }
         c.read_only()?;
-        c.application_role(approved, false)?;
+        c.application_role(approved, false, false)?;
         c.query(q, params)
     })();
     match work {
@@ -641,7 +646,7 @@ pub fn write_pair(
             return Err(WriteError::Begin);
         }
         c.transaction_mode(b"off").map_err(|_| WriteError::Begin)?;
-        c.application_role(&approved.endpoint, false)
+        c.application_role(&approved.endpoint, false, false)
             .map_err(|_| WriteError::Begin)?;
         stage = WriteStage::First;
         c.insert(&first)
@@ -730,7 +735,7 @@ pub fn begin_write(
             return Err(Error::Begin);
         }
         c.transaction_mode(b"off")?;
-        c.application_role(&approved.endpoint, false)?;
+        c.application_role(&approved.endpoint, false, false)?;
         Ok(())
     })();
     if result.is_err() {
@@ -964,10 +969,11 @@ fn begin_serializable(
     application_name: &str,
     ordinary_application: bool,
     outbox: bool,
+    delivery: bool,
 ) -> MixedResult<Connection> {
     let c = Connection::connect_mode(endpoint, password, application_name)
         .map_err(MixedError::Connect)?;
-    begin_serializable_on(&c, endpoint, ordinary_application, outbox)?;
+    begin_serializable_on(&c, endpoint, ordinary_application, outbox, delivery)?;
     Ok(c)
 }
 fn begin_serializable_on(
@@ -975,6 +981,7 @@ fn begin_serializable_on(
     endpoint: &ApprovedLoopback,
     ordinary_application: bool,
     outbox: bool,
+    delivery: bool,
 ) -> MixedResult<()> {
     let mut begun = false;
     let result = (|| {
@@ -986,7 +993,7 @@ fn begin_serializable_on(
         c.transaction_mode(b"off")?;
         c.check_setting(b"SHOW transaction_isolation\0", b"serializable")?;
         if ordinary_application {
-            c.application_role(endpoint, outbox)
+            c.application_role(endpoint, outbox, delivery)
         } else {
             c.restricted_role(endpoint)
         }
@@ -1008,6 +1015,7 @@ pub fn begin_read_insert(
         password,
         "xeo-experimental-read-insert",
         true,
+        false,
         false,
     )?;
     Ok(ReadInsertTransaction {
@@ -1264,6 +1272,10 @@ pub fn begin_transaction_plan(
         "xeo-experimental-transaction-plan",
         true,
         approved.outbox_schema.is_some(),
+        approved
+            .outbox_schema
+            .as_ref()
+            .is_some_and(Schema::has_delivery),
     )
     .map_err(|e| match e {
         MixedError::Connect(e) => PlanError::Connect(e),
@@ -1300,6 +1312,9 @@ pub fn begin_transaction_plan(
                 };
                 tenant_catalog::verify_table(&c, schema, t, m, select, insert || enqueue, mode)
                     .map_err(|_| Error::Begin)?;
+            }
+            if schema.has_delivery() {
+                delivery::verify_ledger(&c, schema, false).map_err(|_| Error::Begin)?;
             }
             Ok::<(), Error>(())
         })();
@@ -1619,6 +1634,7 @@ pub fn begin_tenant_plan(
         "xeo-experimental-tenant-plan",
         false,
         false,
+        false,
     )
     .map_err(|e| match e {
         MixedError::Connect(e) => PlanError::Connect(e),
@@ -1846,3 +1862,10 @@ pub use migration::{
 
 #[path = "application_role.rs"]
 mod application_role;
+
+#[path = "delivery.rs"]
+mod delivery;
+pub use delivery::{
+    acknowledge, claim, ApprovedDispatcher, Claim, ClaimOutcome, DeliveryError, DeliveryFailure,
+    DeliveryReceipt,
+};

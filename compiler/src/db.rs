@@ -148,6 +148,7 @@ pub struct Model {
     /// Present only in compiler-checked tenant-scoped schema units.
     pub tenant_key: Option<String>,
     pub outbox: bool,
+    pub delivery: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
@@ -335,6 +336,7 @@ struct RawField {
 #[derive(Debug)]
 struct RawModel {
     outbox: bool,
+    delivery: bool,
     tenant_scoped: bool,
     name: String,
     table: String,
@@ -499,6 +501,18 @@ impl Parser {
                         ));
                     }
                 }
+                let delivery = matches!(&self.current().kind,T::Ident(n) if n=="outboxDelivery");
+                if delivery {
+                    self.keyword("outboxDelivery")?;
+                    self.expect(&T::At, "'@outbox' after @outboxDelivery")?;
+                    if !matches!(&self.current().kind,T::Ident(n) if n=="outbox") {
+                        return Err(err(
+                            "DB-020",
+                            "@outboxDelivery requires @outbox",
+                            self.current().span.clone(),
+                        ));
+                    }
+                }
                 let outbox = matches!(&self.current().kind,T::Ident(n) if n=="outbox");
                 if outbox {
                     self.keyword("outbox")?;
@@ -542,6 +556,7 @@ impl Parser {
                 }
                 models.push(RawModel {
                     outbox,
+                    delivery,
                     tenant_scoped,
                     name,
                     table,
@@ -1091,7 +1106,11 @@ fn resolve(
     let outboxes = raw.iter().filter(|m| m.outbox).count();
     if outboxes > 1
         || (outboxes > 0 && tenant_scoped)
-        || raw.iter().any(|m| m.outbox != (m.table == "outbox_events"))
+        || raw.iter().any(|m| {
+            m.outbox != (m.table == "outbox_events")
+                || m.table == "outbox_delivery"
+                || m.delivery && !m.outbox
+        })
     {
         return Err(err("DB-019","exactly one optional ordinary @outbox must use reserved physical table outbox_events; tenant or unmarked mappings forbidden",0..0));
     }
@@ -1259,6 +1278,7 @@ fn resolve(
         }
         models.push(Model {
             outbox: m.outbox,
+            delivery: m.delivery,
             name: m.name.clone(),
             table: m.table.clone(),
             fields,
@@ -1624,9 +1644,28 @@ fn tenant_predicate(key: &str) -> String {
     // not a caller-changeable custom GUC or query parameter.
     format!("(CURRENT_USER::pg_catalog.text COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) (('xeo_tenant_'::pg_catalog.text OPERATOR(pg_catalog.||) pg_catalog.replace(({}::pg_catalog.text COLLATE pg_catalog.\"C\"), '-'::pg_catalog.text, ''::pg_catalog.text)) COLLATE pg_catalog.\"C\")",quote(key))
 }
+const DELIVERY_DDL:&str=concat!(
+    "CREATE TABLE \"public\".\"outbox_delivery\" (\n",
+    "  \"event_id\" UUID NOT NULL,\n",
+    "  \"attempt\" INTEGER NOT NULL,\n",
+    "  \"lease_token\" UUID NOT NULL,\n",
+    "  \"claimed_at\" TIMESTAMPTZ NOT NULL,\n",
+    "  \"lease_until\" TIMESTAMPTZ NOT NULL,\n",
+    "  \"acked_at\" TIMESTAMPTZ,\n",
+    "  CONSTRAINT \"__xeo_delivery_pk\" PRIMARY KEY (\"event_id\"),\n",
+    "  CONSTRAINT \"__xeo_delivery_uq\" UNIQUE (\"lease_token\"),\n",
+    "  CONSTRAINT \"__xeo_delivery_fk\" FOREIGN KEY (\"event_id\") REFERENCES \"public\".\"outbox_events\" (\"id\") ON UPDATE RESTRICT ON DELETE RESTRICT NOT DEFERRABLE,\n",
+    "  CONSTRAINT \"__xeo_delivery_attempt\" CHECK (\"attempt\" >= 1 AND \"attempt\" <= 5),\n",
+    "  CONSTRAINT \"__xeo_delivery_lease\" CHECK (\"lease_until\" > \"claimed_at\"),\n",
+    "  CONSTRAINT \"__xeo_delivery_ack\" CHECK (\"acked_at\" IS NULL OR (\"acked_at\" >= \"claimed_at\" AND \"acked_at\" < \"lease_until\"))\n",
+    ");\n"
+);
 impl Schema {
     pub fn tenant_nominal(&self) -> Option<&str> {
         self.tenant_nominal.as_deref()
+    }
+    pub fn has_delivery(&self) -> bool {
+        self.models.iter().any(|m| m.delivery)
     }
     pub fn has_outbox(&self) -> bool {
         self.models.iter().any(|m| m.outbox)
@@ -1731,6 +1770,9 @@ impl Schema {
                 }
             }
         }
+        if self.has_delivery() {
+            sql.push_str(DELIVERY_DDL);
+        }
         sql.push_str("COMMIT;\n");
         sql
     }
@@ -1772,6 +1814,8 @@ impl Schema {
             }
             let tenant_metadata = if let Some(key) = &m.tenant_key {
                 format!(", \"tenant_scoped\": true, \"tenant_key\": \"{key}\"")
+            } else if m.delivery {
+                ", \"outbox\": true, \"outbox_delivery\": true".into()
             } else if m.outbox {
                 ", \"outbox\": true".into()
             } else {
@@ -1968,6 +2012,10 @@ impl Schema {
             }).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
+        }
+        if self.has_delivery() {
+            json = json.replacen("xeo-postgresql-schema-v7", "xeo-postgresql-schema-v8", 1);
+            json.push_str(",\n  \"delivery\": {\"table\":\"outbox_delivery\",\"generated\":true,\"event_table\":\"outbox_events\",\"event_fk\":\"__xeo_delivery_fk\",\"event_id\":\"UUID primary key\",\"attempt\":\"INTEGER 1..5\",\"lease_token\":\"UUID unique\",\"claimed_at\":\"TIMESTAMPTZ\",\"lease_until\":\"TIMESTAMPTZ\",\"acked_at\":\"Optional<TIMESTAMPTZ>\",\"max_attempts\":5,\"lease_seconds\":{\"min\":1,\"max\":300},\"clock\":\"PostgreSQL statement_timestamp for claim; clock_timestamp for final freshness and acknowledgement\",\"external_dispatch_supported\":false,\"native_execution_supported\":false}");
         }
         json.push_str("\n}\n");
         json
