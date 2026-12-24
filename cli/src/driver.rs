@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
-const HELP:&str="Xeo 0.16.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
+const HELP:&str="Xeo 0.17.0 (experimental Linux x86_64 bootstrap)\n\nUsage:\n  xeo check SOURCE.xeo\n  xeo build [--release] [--size|--speed] SOURCE.xeo [-o OUTPUT]\n  xeo run SOURCE.xeo\n  xeoc SOURCE.xeo [-o OUTPUT]\n\nDefault output: SOURCE_DIRECTORY/build/SOURCE_STEM.\nSupports console and manifest-approved one-shot IPv4 loopback literal TCP and restricted HTTP/1.1 GET /, including a single embedded HTML file.\nGeneral networking, production HTTP, TLS, filesystem and database capabilities are unsupported.\n";
 pub fn entry(compiler: bool) -> i32 {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     match execute(args, compiler) {
@@ -22,7 +22,7 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         return Ok(0);
     }
     if args[0] == "--version" {
-        println!("xeo 0.16.0 (experimental linux-x86_64)");
+        println!("xeo 0.17.0 (experimental linux-x86_64)");
         return Ok(0);
     }
     let (cmd, tail) = if compiler && !matches!(args[0].to_str(), Some("build" | "check" | "run")) {
@@ -92,16 +92,20 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let manifest = policy_input.as_ref().map(|x| &x.manifest);
     let text = crate::policy::read_source(&source)?;
     if cmd == "check" {
-        let ir = xeo_compiler::check_with_manifest(&text, manifest)
-            .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
-        println!("Checked {} function(s). {} capability checks passed. Formal verification not implemented.",ir.functions.len(),if ir.listener.as_ref().is_some_and(|l|l.http){"Literal loopback HTTP"}else if ir.listener.is_some(){"Literal loopback listener"}else{"Types and console"});
+        let ir = xeo_compiler::check_with_asset_loader(&text, manifest, |name| {
+            crate::policy::read_asset(source_dir, name)
+        })
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+        println!("Checked {} function(s). {} capability checks passed. Formal verification not implemented.",ir.functions.len(),if ir.listener.as_ref().is_some_and(|l|l.asset_name.is_some()) {"Embedded HTML loopback HTTP"}else if ir.listener.as_ref().is_some_and(|l|l.http){"Literal loopback HTTP"}else if ir.listener.is_some(){"Literal loopback listener"}else{"Types and console"});
         return Ok(0);
     }
     if release || profile.is_some() {
         eprintln!("note: all bootstrap builds use the same stripped native backend; optimization profiles are not yet differentiated")
     }
-    let (ir, mut asm) = xeo_compiler::assembly_with_manifest(&text, manifest)
-        .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
+    let (ir, mut asm) = xeo_compiler::assembly_with_asset_loader(&text, manifest, |name| {
+        crate::policy::read_asset(source_dir, name)
+    })
+    .map_err(|d| d.render(&source.to_string_lossy(), &text))?;
     let stem = source.file_stem().ok_or("invalid source file stem")?;
     let output = output.unwrap_or_else(|| source_dir.join("build").join(stem));
     let output = if output.is_absolute() {
@@ -114,6 +118,8 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .map_err(|e| format!("error[BUILD-001]: cannot create output directory: {e}"))?;
     let output_dir = fs::canonicalize(output_dir).map_err(|e| e.to_string())?;
     let output = output_dir.join(output.file_name().ok_or("invalid output filename")?);
+    let asset_name = ir.listener.as_ref().and_then(|l| l.asset_name.as_deref());
+    let asset_path = asset_name.map(|name| source_dir.join(name));
     // Avoid clobbering source or existing non-regular files with a user-chosen
     // output path. Existing binaries may be atomically replaced on success.
     for candidate in std::iter::once(output.clone()).chain(
@@ -126,6 +132,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         .iter()
         .map(|s| append_suffix(&output, s)),
     ) {
+        if asset_path.as_ref().is_some_and(|path| candidate == *path) {
+            return Err("error[BUILD-001]: output must not overwrite embedded HTML asset".into());
+        }
         if candidate == source
             || policy_input.as_ref().is_some_and(|p| candidate == p.path)
             || candidate.file_name().is_some_and(|name| name == "xeo.toml")
@@ -159,6 +168,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             fs::write(&raw_path, &input.raw).map_err(|e| e.to_string())?;
             let raw_hash = digest(&raw_path)?;
             let canonical = match &ir.listener {
+                Some(l) if l.asset_name.is_some() => {
+                    input.manifest.canonical_policy_with_html_asset(l.port)
+                }
                 Some(l) if l.http => input.manifest.canonical_policy_with_http(l.port),
                 _ => input.manifest.canonical_policy_with_listener(
                     ir.stdout,
@@ -187,6 +199,16 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 None,
             )
         };
+    let (asset_digest, asset_size, asset_evidence) = if let Some(name) = asset_name {
+        let payload = &ir.listener.as_ref().unwrap().payload;
+        let snapshot = stage.0.join("asset.input");
+        fs::write(&snapshot, payload.as_bytes()).map_err(|e| e.to_string())?;
+        let sha = digest(&snapshot)?;
+        let evidence = crate::policy::embed_asset(&mut asm, name, payload.len(), &sha)?;
+        (Some(sha), Some(payload.len()), Some(evidence))
+    } else {
+        (None, None, None)
+    };
     fs::write(&a, asm).map_err(|e| e.to_string())?;
     tool(
         Command::new("as").arg("--64").arg("-o").arg(&o).arg(&a),
@@ -217,6 +239,18 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
             );
         }
     }
+    if let Some(evidence) = asset_evidence {
+        let binary = fs::read(&exe).map_err(|e| e.to_string())?;
+        let payload = ir.listener.as_ref().unwrap().payload.as_bytes();
+        if !binary.windows(evidence.len()).any(|w| w == evidence)
+            || !binary.windows(payload.len()).any(|w| w == payload)
+        {
+            return Err(
+                "error[BUILD-004]: embedded HTML payload or evidence missing from executable"
+                    .into(),
+            );
+        }
+    }
     let sha = digest(&exe)?;
     // Hash the exact source bytes consumed, not a possibly changed source file.
     let input = stage.0.join("input.xeo");
@@ -237,7 +271,9 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         "null"
     };
     let http = ir.listener.as_ref().is_some_and(|l| l.http);
-    let profile = if http {
+    let profile = if asset_name.is_some() {
+        "loopback-http-asset-one-shot"
+    } else if http {
         "loopback-http-one-shot"
     } else if listener_port.is_some() {
         "loopback-one-shot"
@@ -254,15 +290,24 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
         r#"["exit"]"#
     };
     let security=format!("{{\n  \"profile\": \"{profile}\",\n  \"target\": \"linux-x86_64\",\n  \"executable_sha256\": \"{sha}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_stdout_approved\": {approved_json},\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"manifest_fingerprint_embedded\": {embedded},\n  \"stdout_authorized\": {auth},\n  \"policy\": \"deny_by_default\",\n  \"manifest_inbound_tcp_approved\": {approved_tcp_json},\n  \"inbound_tcp_ports\": {inbound_ports},\n  \"inbound_bind_address\": {bind_address},\n  \"outbound\": [],\n  \"filesystem_read\": [],\n  \"filesystem_write\": [],\n  \"environment_access\": [],\n  \"subprocesses\": false,\n  \"post_startup_syscalls\": {syscall_names},\n  \"enforcement\": \"Linux no_new_privs and seccomp-BPF, architecture check, exact syscall allowlist\",\n  \"startup_failure_exit\": 125,\n  \"policy_embedded_in_executable\": true,\n  \"limitations\": [\"Console stdout may be any inherited fd 1 authorized by the launcher\", \"No general network/filesystem capabilities or resource limits; one-shot listener uses only fixed loopback port, one accepted connection and bounded literal payload\", \"No separate runtime self-verification of sidecar integrity\", \"Linux-x86_64 only\"]\n}}\n");
-    let verification = if http {
+    let verification = if asset_name.is_some() {
+        format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_single_literal_asset_entry_check\", \"exact_approved_port_and_asset_name_check\", \"bounded_regular_UTF8_asset_snapshot_check\", \"asset_payload_and_digest_evidence_embedded\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4\", \"4096-byte request ceiling\", \"strict GET / HTTP/1.1 request and header allowlist\", \"exact local Host and no duplicate headers\", \"observed trailing bytes rejected\", \"16 read and 32 send attempts\", \"2048-byte response chunks and complete bounded response send\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
+    } else if http {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_single_literal_http_entry_check\", \"exact_approved_port_and_payload_length_check\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4\", \"4096-byte request ceiling\", \"strict GET / HTTP/1.1 request and header allowlist\", \"exact local Host and no duplicate headers\", \"observed trailing bytes rejected\", \"16 read and 16 send attempts\", \"complete bounded response send\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
     } else if listener_port.is_some() {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"capability_manifest_check\", \"unconditional_single_literal_listener_entry_check\", \"exact_approved_port_and_payload_length_check\"],\n  \"runtime_checks\": [\"stdio descriptor existence\", \"close_range success\", \"loopback socket/bind/listen success\", \"exact listener fd3\", \"seccomp startup success\", \"bounded poll readiness\", \"exact accepted fd4\", \"complete nonblocking literal send\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": []\n}}\n")
     } else {
         format!("{{\n  \"executable_sha256\": \"{sha}\",\n  \"static_checks_performed\": [\"lexer\", \"parser\", \"name_resolution\", \"concrete_type_checking\", \"nominal_identity_check\", \"integer_literal_range_check\", \"finite_aggregate_layout_check\", \"typed_struct_fields_and_construction\", \"typed_enum_variant_construction\", \"exhaustive_enum_match\", \"closed_optional_result_specialization_check\", \"concrete_generic_function_specialization_check\", \"concrete_generic_aggregate_specialization_check\", \"bounded_call_scoped_reference_check\", \"affine_owned_availability_check\", \"bounded_arena_ownership_check\", \"typed_recoverable_effect_check\", \"non_escaping_finalizer_check\", \"bounded_exceptional_resource_cleanup_check\", \"aggregate_frame_size_check\", \"mutable_binding_check\", \"conservative_return_analysis\", \"console_import_check\", \"capability_manifest_check\"],\n  \"runtime_checks\": [\"fixed-width signed and unsigned checked arithmetic\", \"division by zero\", \"checked numeric conversions\", \"invalid enum tag integrity trap\", \"seccomp startup success\"],\n  \"formal_verification\": \"unsupported\",\n  \"proven_properties\": [],\n  \"unsupported\": [\"SMT contracts\", \"ownership and borrow proofs\", \"information flow proofs\"]\n}}\n")
     };
-    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.16.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
-    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n  \"compiler_version\":\"0.16.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
+    let sbom=format!("{{\n  \"format\": \"xeo-bootstrap-inventory-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"components\": [{{\"name\":\"Xeo generated machine code and {profile} runtime\",\"version\":\"0.17.0\"}}],\n  \"dynamically_linked_libraries\": [],\n  \"note\": \"minimal native component inventory, not a full SPDX/CycloneDX package SBOM\"\n}}\n");
+    let asset_provenance = if let (Some(name), Some(sha), Some(size)) =
+        (asset_name, asset_digest.as_ref(), asset_size)
+    {
+        format!("  \"embedded_asset\": {{\"name\": \"{name}\", \"sha256\": \"{sha}\", \"bytes\": {size}, \"mime\": \"text/html; charset=utf-8\"}},\n")
+    } else {
+        String::new()
+    };
+    let provenance=format!("{{\n  \"format\": \"xeo-bootstrap-provenance-v1\",\n  \"executable_sha256\": \"{sha}\",\n  \"source_sha256\": \"{source_hash}\",\n  \"manifest_mode\": \"{mode}\",\n  \"manifest_source_sha256\": {raw_hash_json},\n  \"effective_manifest_sha256\": {canonical_hash_json},\n{asset_provenance}  \"compiler_version\":\"0.17.0\",\n  \"backend\":\"typed IR to x86_64 assembly, GNU as and GNU ld\",\n  \"signed_attestation\": false\n}}\n");
     let sidecars = [
         (".security.json", security),
         (".verification.json", verification),

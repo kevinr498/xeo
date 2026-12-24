@@ -1390,3 +1390,76 @@ fn http_entry_is_closed_and_exactly_authorized() {
     )
     .is_err());
 }
+
+#[test]
+fn embedded_asset_loader_is_explicit_and_only_runs_after_authorization() {
+    use xeo_compiler::{
+        check_with_asset_loader, check_with_manifest, manifest::Manifest, valid_asset_name,
+        MAX_ASSET_BYTES,
+    };
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]").unwrap();
+    let good = "import std.web fn main(){web.serveAsset(8080,\"index.html\")}";
+    assert!(check_with_manifest(good, Some(&m)).is_err());
+    assert!(
+        check_with_asset_loader(good, None, |_| panic!("unauthorized loader invoked")).is_err()
+    );
+    for bad in [
+        "../index.html",
+        "a/index.html",
+        "/index.html",
+        ".html",
+        ".hidden.html",
+        "a..html",
+        "index.htm",
+        "a HTML.html",
+        "a.HTML",
+        "a\\\\b.html",
+        "é.html",
+        "a:foo.html",
+    ] {
+        let src = format!("import std.web fn main(){{web.serveAsset(8080,\"{bad}\")}}");
+        assert!(check_with_asset_loader(&src, Some(&m), |_| panic!(
+            "unsafe loader invoked: {bad}"
+        ))
+        .is_err());
+    }
+    for bad in [
+        "import std.web fn main(){web.serveAsset(8081,\"index.html\")}",
+        "import std.net fn main(){web.serveAsset(8080,\"index.html\")}",
+        "import std.web import std.io fn main(){web.serveAsset(8080,\"index.html\")}",
+        "import std.web fn main(){let f=\"index.html\" web.serveAsset(8080,f)}",
+        "import std.web fn main(){web.serveAsset(8080,\"index.html\") return;}",
+    ] {
+        assert!(check_with_asset_loader(bad, Some(&m), |_| panic!(
+            "invalid profile loader invoked"
+        ))
+        .is_err());
+    }
+    assert!(valid_asset_name(&format!("{}.html", "a".repeat(59))));
+    assert!(!valid_asset_name(&format!("{}.html", "a".repeat(60))));
+    let payload = "é".repeat(MAX_ASSET_BYTES / 2);
+    let ir = check_with_asset_loader(good, Some(&m), |name| {
+        assert_eq!(name, "index.html");
+        Ok(payload.clone())
+    })
+    .unwrap();
+    let l = ir.listener.unwrap();
+    assert_eq!(l.asset_name.as_deref(), Some("index.html"));
+    assert_eq!(l.payload, payload);
+    assert!(l.http);
+    assert!(
+        check_with_asset_loader(good, Some(&m), |_| Ok("x".repeat(MAX_ASSET_BYTES + 1))).is_err()
+    );
+    assert!(check_with_asset_loader(good, Some(&m), |_| Ok(String::new())).is_err());
+    assert!(check_with_asset_loader(good, Some(&m), |_| Err("missing".into())).is_err());
+    assert_ne!(
+        m.canonical_policy_with_html_asset(8080),
+        m.canonical_policy_with_http(8080)
+    );
+    assert!(check_with_asset_loader(
+        "import std.web fn main(){web.serve(8080,\"hello\")}",
+        Some(&m),
+        |_| panic!("literal invoked loader")
+    )
+    .is_ok());
+}

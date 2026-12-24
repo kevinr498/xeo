@@ -222,10 +222,14 @@
   test r15d, 1
   jz .Lhttp_bad
   # Send fixed response via scratch buffer, advancing only by actual sent bytes.
-  # Fixed total <=2048; up to 16 bounded poll/send attempts.
+  # Literal total <=2048; asset uses bounded 2048-byte chunks.
   lea r12, [rip + .Lpayload]
   mov r13d, OFFSET FLAT:.Lresponse_len
+  .if .Lhttp_asset
+  mov r14d, 32
+  .else
   mov r14d, 16
+  .endif
 .Lhttp_send:
   test r13, r13
   jz .Lhttp_success
@@ -245,12 +249,25 @@
   jz .Lsend_fail
   mov rsi, r12
   lea rdi, [rip + .Lsend_chunk]
+  .if .Lhttp_asset
+  mov r15, r13
+  cmp r15, 2048
+  jbe .Lhttp_asset_chunk
+  mov r15d, 2048
+.Lhttp_asset_chunk:
+  mov rcx, r15
+  .else
   mov rcx, r13
+  .endif
   rep movsb
   mov eax, 44
   mov edi, 4
   lea rsi, [rip + .Lsend_chunk]
+  .if .Lhttp_asset
+  mov rdx, r15
+  .else
   mov rdx, r13
+  .endif
   mov r10d, 0x4000
   xor r8d, r8d
   xor r9d, r9d
@@ -261,7 +278,11 @@
   je .Lhttp_send
   test rax, rax
   jle .Lsend_fail
+  .if .Lhttp_asset
+  cmp rax, r15
+  .else
   cmp rax, r13
+  .endif
   ja .Lsend_fail
   add r12, rax
   sub r13, rax

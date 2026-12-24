@@ -8,6 +8,93 @@ use std::{
 };
 use xeo_compiler::assembly;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+// Do not let another native fixture acquire a port while a generated server
+// is assembling/linking or while a fixture's client connection is active.
+static NETWORK_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Reserve outside the host's outbound ephemeral source-port range. A
+// dropped bind(0) reservation can otherwise be claimed immediately by an
+// unrelated outbound connection (including another test's loopback client).
+static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+// Reserve with the same socket semantics as the Xeo runtime. Rust's
+// TcpListener::bind may request SO_REUSEADDR; that can reserve a port in
+// TIME_WAIT which the generated server (without REUSEADDR) cannot bind.
+fn raw_reservation(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, address: *const u8, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    // Linux AF_INET, SOCK_STREAM|SOCK_CLOEXEC; no SO_REUSEADDR.
+    let fd = unsafe { socket(2, 0x80001, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was returned by socket and is uniquely owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut address = [0u8; 16];
+    address[..2].copy_from_slice(&2u16.to_ne_bytes());
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    // SAFETY: fixed 16-byte sockaddr_in, valid descriptor and exact length.
+    if unsafe { bind(fd.as_raw_fd(), address.as_ptr(), 16) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { listen(fd.as_raw_fd(), 1) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::net::TcpListener::from(fd))
+}
+fn reserve_test_port() -> std::net::TcpListener {
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("read ephemeral port range");
+    let bounds = range
+        .split_whitespace()
+        .map(|v| v.parse::<u16>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(bounds.len(), 2);
+    for _ in 0..64000 {
+        let candidate = 1024
+            + (std::process::id() as usize * 997 + NEXT_PORT.fetch_add(1, Ordering::Relaxed))
+                % 64512;
+        let port = candidate as u16;
+        if (bounds[0]..=bounds[1]).contains(&port) {
+            continue;
+        }
+        if let Ok(reservation) = raw_reservation(port) {
+            return reservation;
+        }
+    }
+    panic!("no available non-ephemeral loopback fixture port");
+}
+thread_local! {
+    static RESERVED_PORT: std::cell::RefCell<Option<std::net::TcpListener>> = const { std::cell::RefCell::new(None) };
+}
+fn release_reserved_port() {
+    RESERVED_PORT.with(|slot| {
+        if let Some(reservation) = slot.borrow_mut().take() {
+            let port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            // Another concurrently forked test subprocess can retain the
+            // CLOEXEC fd until exec. Wait for exact no-reuse bind availability.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match raw_reservation(port) {
+                    Ok(ready) => {
+                        drop(ready);
+                        break;
+                    }
+                    Err(e)
+                        if e.raw_os_error() == Some(98) && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("fixture reservation {port} not released: {e}"),
+                }
+            }
+        }
+    });
+}
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
@@ -59,6 +146,7 @@ fn link_asm(text: &str) -> (Dir, PathBuf) {
 }
 fn run_asm(text: &str) -> Output {
     let (_dir, exe) = link_asm(text);
+    release_reserved_port();
     Command::new(&exe).output().unwrap()
 }
 fn run(s: &str) -> Output {
@@ -1375,8 +1463,18 @@ fn manifest_authority_controls_actual_native_seccomp() {
 }
 
 fn free_loopback_port() -> u16 {
-    let s = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    s.local_addr().unwrap().port()
+    let s = reserve_test_port();
+    let port = s.local_addr().unwrap().port();
+    // Keep the reservation open across the assembler/linker subprocesses.
+    // Release immediately before spawning the actual native program.
+    RESERVED_PORT.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "previous test reservation was not released"
+        );
+        *slot.borrow_mut() = Some(s);
+    });
+    port
 }
 fn listener_asm(port: u16) -> String {
     let m = xeo_compiler::manifest::Manifest::parse(&format!(
@@ -1390,11 +1488,53 @@ fn listener_asm(port: u16) -> String {
     .unwrap()
     .1
 }
+// Test-only startup diagnostics: each failure branch gets a distinct exit
+// code, so a probe that never reached the seccomp boundary cannot be confused
+// with a filter failure. Production assembly and the actual startup tests
+// are unchanged.
+fn run_probe_asm(text: &str) -> Output {
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    let (pre, post) = text
+        .split_once(marker)
+        .expect("missing native sandbox boundary");
+    let mut n = 0;
+    let mut instrumented = String::new();
+    let mut labels = String::new();
+    for line in pre.lines() {
+        if line.ends_with(" .Lstartup_fail") {
+            n += 1;
+            let label = format!(".Ltest_startup_{n}");
+            instrumented.push_str(&line.replace(".Lstartup_fail", &label));
+            labels.push_str(&format!("{label}:\n  mov edi, {}\n  jmp .Lexit\n", 100 + n));
+        } else {
+            instrumented.push_str(line);
+        }
+        instrumented.push('\n');
+    }
+    assert_eq!(n, 9, "unexpected native startup branch count");
+    instrumented.push_str(marker);
+    instrumented.push_str(post);
+    let old = ".Lstartup_fail:\n";
+    instrumented = instrumented.replacen(old, &format!("{labels}{old}"), 1);
+    // The security probe is solely about the post-sandbox filter. Bind an
+    // atomically allocated kernel ephemeral port in its TEST-ONLY startup;
+    // production exact-port provisioning is tested separately unchanged.
+    let address = instrumented
+        .lines()
+        .find(|line| line.starts_with("  .byte ") && line.ends_with(", 127, 0, 0, 1"))
+        .expect("missing listener sockaddr")
+        .to_owned();
+    assert_eq!(instrumented.matches(&address).count(), 1);
+    instrumented = instrumented.replacen(&address, "  .byte 0, 0, 127, 0, 0, 1", 1);
+    let result = run_asm(&instrumented);
+    assert!(!matches!(result.status.code(),Some(101..=109)),"native probe startup failed at stage {:?} (1=no_new_privs,2..4=stdio,5=close_range,6=socket,7=bind,8=listen,9=seccomp)",result.status.code());
+    result
+}
 fn listener_probe(instructions: &str) -> Output {
     let asm = listener_asm(free_loopback_port());
     let marker = "  # No application code or arbitrary syscall execution beyond this point.";
     assert_eq!(asm.matches(marker).count(), 1);
-    run_asm(&asm.replacen(
+    run_probe_asm(&asm.replacen(
         marker,
         &format!("{marker}\n{instructions}\n  xor edi, edi\n  jmp .Lexit"),
         1,
@@ -1402,6 +1542,7 @@ fn listener_probe(instructions: &str) -> Output {
 }
 #[test]
 fn listener_seccomp_rejects_unapproved_syscalls_and_high_bits() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     for nr in [0, 1, 3, 39, 41, 42, 43, 49, 50, 54, 257, 0x4000002c] {
         let out = listener_probe(&format!(
             "  mov eax, {nr}\n  xor edi, edi\n  xor esi, esi\n  xor edx, edx\n  syscall"
@@ -1471,7 +1612,8 @@ fn listener_seccomp_rejects_unapproved_syscalls_and_high_bits() {
 }
 #[test]
 fn listener_startup_conflict_and_timeout_fail_closed() {
-    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let occupied = reserve_test_port();
     let asm = listener_asm(occupied.local_addr().unwrap().port());
     assert_eq!(run_asm(&asm).status.code(), Some(125));
     let asm = listener_asm(free_loopback_port());
@@ -1511,16 +1653,16 @@ fn http_exchange(
         time::{Duration, Instant},
     };
     let (_d, exe) = link_asm(asm);
+    release_reserved_port();
     let mut child = Command::new(exe).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut peer = loop {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
             break s;
         }
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "server exited before connect"
-        );
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("server exited before connect to {port}: {status:?}");
+        }
         assert!(Instant::now() < deadline, "connect timeout");
         thread::sleep(Duration::from_millis(5));
     };
@@ -1554,6 +1696,7 @@ fn good_http(body: &str) -> Vec<u8> {
 }
 #[test]
 fn native_http_valid_fragmentation_and_bounds() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let port = free_loopback_port();
     let asm = http_asm(port, "café 🌊");
     let host = format!("hOsT: 127.0.0.1:{port}\r");
@@ -1591,6 +1734,7 @@ fn native_http_valid_fragmentation_and_bounds() {
 }
 #[test]
 fn native_http_rejects_malformed_and_ambiguous_requests() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let requests: &[&[u8]]=&[
         b"GET / HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n", b"GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n",
         b"GET / HTTP/1.1\r\nHost: localhost\r\nhOsT: localhost\r\n\r\n",b"GET / HTTP/1.1\r\nHost : localhost\r\n\r\n",b"GET / HTTP/1.1\r\n Host: localhost\r\n\r\n",
@@ -1623,14 +1767,15 @@ fn native_http_rejects_malformed_and_ambiguous_requests() {
 }
 #[test]
 fn native_http_partial_send_advances_and_caps_attempts() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     // Instrument only the trusted send syscall length, forcing real partial
     // sends while preserving the production progress logic and BPF policy.
     let p = free_loopback_port();
     let asm = http_asm(p, "hello");
-    let marker = "  mov rdx, r13\n  mov r10d, 0x4000";
+    let marker = "  mov r10d, 0x4000";
     let short = asm.replacen(
         marker,
-        "  mov rdx, r13\n  cmp rdx, 16\n  jbe 1f\n  mov edx, 16\n1:\n  mov r10d, 0x4000",
+        "  cmp rdx, 16\n  jbe 1f\n  mov edx, 16\n1:\n  mov r10d, 0x4000",
         1,
     );
     assert_ne!(short, asm);
@@ -1656,6 +1801,7 @@ fn native_http_partial_send_advances_and_caps_attempts() {
 }
 #[test]
 fn native_http_seccomp_rejects_recv_and_send_argument_bypasses() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     let marker = "  # No application code or arbitrary syscall execution beyond this point.";
     let recv="  mov eax, 45\n  mov edi, 4\n  lea rsi, [rip + .Lrecv_chunk]\n  mov edx, 512\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d";
     let send="  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lsend_chunk]\n  mov edx, 5\n  mov r10d, 0x4000\n  xor r8d, r8d\n  xor r9d, r9d";
@@ -1699,7 +1845,7 @@ fn native_http_seccomp_rejects_recv_and_send_argument_bypasses() {
                 &format!("{marker}\n{base}\n  {bad}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
                 1,
             );
-            assert_eq!(run_asm(&probe).status.signal(), Some(31), "{bad}");
+            assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "{bad}");
         }
     }
     let poll = "  mov eax,7\n  lea rdi,[rip+.Lpollfd]\n  mov esi,1\n  mov edx,500";
@@ -1718,7 +1864,7 @@ fn native_http_seccomp_rejects_recv_and_send_argument_bypasses() {
             &format!("{marker}\n{poll}\n  {bad}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
             1,
         );
-        assert_eq!(run_asm(&probe).status.signal(), Some(31), "{bad}");
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "{bad}");
     }
     for nr in [0, 1, 3, 39, 41, 42, 49, 50, 54, 257, 0x4000002d] {
         let asm = http_asm(free_loopback_port(), "hello");
@@ -1727,6 +1873,87 @@ fn native_http_seccomp_rejects_recv_and_send_argument_bypasses() {
             &format!("{marker}\n  mov eax,{nr}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
             1,
         );
-        assert_eq!(run_asm(&probe).status.signal(), Some(31), "{nr}");
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "{nr}");
     }
+}
+
+fn html_asset_asm(port: u16, body: &str) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_asset_loader(
+        &format!("import std.web fn main(){{web.serveAsset({port},\"index.html\")}}"),
+        Some(&m),
+        |name| {
+            assert_eq!(name, "index.html");
+            Ok(body.to_owned())
+        },
+    )
+    .unwrap()
+    .1
+}
+fn html_response(body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+}
+#[test]
+fn native_embedded_asset_full_maximum_and_partial_chunk_progress() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "é\0abc\r\n".repeat(2048);
+    assert_eq!(body.len(), 16384);
+    let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let p = free_loopback_port();
+    let asm = html_asset_asm(p, &body);
+    let (s, r) = http_exchange(p, &asm, &[request], false);
+    assert!(s.success(), "{s:?}");
+    assert_eq!(r, html_response(&body));
+    let p = free_loopback_port();
+    let asm = html_asset_asm(p, &body);
+    let marker = "  mov r10d, 0x4000";
+    assert_eq!(asm.matches(marker).count(), 1);
+    let partial = asm.replacen(
+        marker,
+        "  cmp rdx, 600\n  jbe 1f\n  mov edx, 600\n1:\n  mov r10d, 0x4000",
+        1,
+    );
+    let (s, r) = http_exchange(p, &partial, &[request], false);
+    assert!(s.success(), "{s:?}");
+    assert_eq!(r, html_response(&body));
+    let p = free_loopback_port();
+    let asm = html_asset_asm(p, &body);
+    let partial = asm.replacen(
+        marker,
+        "  cmp rdx, 128\n  jbe 1f\n  mov edx, 128\n1:\n  mov r10d, 0x4000",
+        1,
+    );
+    let (s, r) = http_exchange(p, &partial, &[request], false);
+    assert_eq!(s.code(), Some(74));
+    assert_eq!(r, html_response(&body)[..4096]);
+    let p = free_loopback_port();
+    let asm = html_asset_asm(p, "<p>root</p>");
+    let (s, r) = http_exchange(
+        p,
+        &asm,
+        &[b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+        true,
+    );
+    assert!(!s.success());
+    assert!(r.is_empty());
+}
+#[test]
+fn embedded_asset_profile_does_not_expand_kernel_authority() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    for nr in [0, 1, 2, 3, 9, 41, 42, 49, 50, 54, 257, 437, 0x4000002c] {
+        let asm = html_asset_asm(free_loopback_port(), "<p>hello</p>");
+        let probe = asm.replacen(
+            marker,
+            &format!("{marker}\n  mov eax,{nr}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+            1,
+        );
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "{nr}");
+    }
+    let asm = html_asset_asm(free_loopback_port(), "<p>hello</p>");
+    let probe=asm.replacen(marker,&format!("{marker}\n  mov eax,44\n  mov edi,4\n  lea rsi,[rip+.Lsend_chunk]\n  mov edx,2049\n  mov r10d,0x4000\n  xor r8d,r8d\n  xor r9d,r9d\n  syscall\n  xor edi,edi\n  jmp .Lexit"),1);
+    assert_eq!(run_probe_asm(&probe).status.signal(), Some(31));
 }

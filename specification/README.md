@@ -1,8 +1,8 @@
-# Xeo language specification — draft 0.16
+# Xeo language specification — draft 0.17
 
 **Secure by design. Correct by construction.**
 
-Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3 and [enums-match.md](enums-match.md) for 0.4 and [optional-result.md](optional-result.md) for 0.5 and [generic-functions.md](generic-functions.md) for 0.6 and [generic-aggregates.md](generic-aggregates.md) for 0.7 and [stack-borrows.md](stack-borrows.md) for 0.8 and [affine-values.md](affine-values.md) for 0.9 and [native-arena.md](native-arena.md) for 0.10 and [typed-exceptions.md](typed-exceptions.md) for 0.11 and [finally.md](finally.md) for 0.12 and [exceptional-cleanup.md](exceptional-cleanup.md) for 0.13 and [capability-manifest.md](capability-manifest.md) for 0.14 and [loopback-listener.md](loopback-listener.md) for 0.15 and [http-loopback.md](http-loopback.md) for 0.16. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
+Status: design draft for an independently implemented, statically typed language. This document set is normative for intended semantics only where explicitly labeled **target**; it is neither a proof of correctness nor a list of shipped functionality. The bootstrap implementation has an intentionally smaller accepted grammar and a narrower target, documented in [bootstrap.md](bootstrap.md) for 0.1 and [numeric-nominal.md](numeric-nominal.md) for 0.2 and [structs.md](structs.md) for 0.3 and [enums-match.md](enums-match.md) for 0.4 and [optional-result.md](optional-result.md) for 0.5 and [generic-functions.md](generic-functions.md) for 0.6 and [generic-aggregates.md](generic-aggregates.md) for 0.7 and [stack-borrows.md](stack-borrows.md) for 0.8 and [affine-values.md](affine-values.md) for 0.9 and [native-arena.md](native-arena.md) for 0.10 and [typed-exceptions.md](typed-exceptions.md) for 0.11 and [finally.md](finally.md) for 0.12 and [exceptional-cleanup.md](exceptional-cleanup.md) for 0.13 and [capability-manifest.md](capability-manifest.md) for 0.14 and [loopback-listener.md](loopback-listener.md) for 0.15 and [http-loopback.md](http-loopback.md) for 0.16 and [embedded-html.md](embedded-html.md) for 0.17. See [feature status and delivery gates](roadmap.md). Reject unsupported syntax; never silently reinterpret it.
 
 Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project declaration: `xeo.toml`; locked package graph: `xeo.lock`. Compiler initially written in Rust, independently parses Xeo, checks its own types and emits a typed IR and native machine instructions. Assembly used as a machine-code backend is not source-to-source translation into another general-purpose language. Proposed licence: Apache-2.0. Eventual self-hosting is a separate milestone.
 
@@ -24,6 +24,7 @@ Language: Xeo; source: `.xeo`; compiler: `xeoc`; developer CLI: `xeo`; project d
 - [Implemented 0.14 strict console capability manifest](capability-manifest.md)
 - [Implemented 0.15 exact one-shot IPv4 loopback listener](loopback-listener.md)
 - [Implemented 0.16 bounded loopback HTTP root response](http-loopback.md)
+- [Implemented 0.17 compile-time embedded HTML](embedded-html.md)
 - [Grammar and syntax](grammar.md)
 - [Operational and compilation semantics](semantics.md)
 - [Types and validation](types.md)

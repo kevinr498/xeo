@@ -85,11 +85,17 @@ _start:
 "#,
     );
     let payload = if listener.http {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", listener.payload.len(), listener.payload)
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/{}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if listener.asset_name.is_some() {"html"} else {"plain"}, listener.payload.len(), listener.payload)
     } else {
         listener.payload.clone()
     };
     if listener.http {
+        writeln!(
+            out,
+            ".set .Lhttp_asset, {}",
+            usize::from(listener.asset_name.is_some())
+        )
+        .unwrap();
         out.push_str(include_str!("http_runtime.S"));
     } else {
         out.push_str("  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lpayload]\n");

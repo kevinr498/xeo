@@ -7,7 +7,11 @@ use crate::{
     manifest::Manifest,
     types::Type,
 };
-pub fn check(p: &ast::Program, manifest: Option<&Manifest>) -> Result<ir::Program> {
+pub fn check(
+    p: &ast::Program,
+    manifest: Option<&Manifest>,
+    loader: impl FnOnce(&str) -> std::result::Result<String, String>,
+) -> Result<ir::Program> {
     let fail = |msg: &str| Diagnostic::new("SEC-006", msg, 0..0);
     let approved = manifest
         .and_then(Manifest::tcp_port_approved)
@@ -33,7 +37,7 @@ pub fn check(p: &ast::Program, manifest: Option<&Manifest>) -> Result<ir::Progra
         || f.body.len() != 1
     {
         return Err(fail(
-            "listener main must consist solely of net.serve or web.serve(port, literal_payload)",
+            "listener main must consist solely of net.serve, web.serve or web.serveAsset(port, literal_string)",
         ));
     }
     let ast::StmtKind::Expr(e) = &f.body[0].kind else {
@@ -41,13 +45,14 @@ pub fn check(p: &ast::Program, manifest: Option<&Manifest>) -> Result<ir::Progra
     };
     let ast::ExprKind::Call(name, args) = &e.kind else {
         return Err(fail(
-            "listener main requires net.serve or web.serve(port, literal_payload)",
+            "listener main requires net.serve, web.serve or web.serveAsset(port, literal_string)",
         ));
     };
     let expected = if p.web { "web.serve" } else { "net.serve" };
-    if name != expected || args.len() != 2 {
+    let asset = p.web && name == "web.serveAsset";
+    if (name != expected && !asset) || args.len() != 2 {
         return Err(fail(
-            "listener main requires net.serve or web.serve(port, literal_payload)",
+            "listener main requires net.serve, web.serve or web.serveAsset(port, literal_string)",
         ));
     }
     let ast::ExprKind::Int(port) = args[0].kind else {
@@ -61,15 +66,33 @@ pub fn check(p: &ast::Program, manifest: Option<&Manifest>) -> Result<ir::Progra
     let ast::ExprKind::String(payload) = &args[1].kind else {
         return Err(fail("listener payload must be a static String literal"));
     };
-    if payload.is_empty() || payload.len() > 1024 {
-        return Err(fail("listener payload must contain 1..1024 UTF-8 bytes"));
-    }
+    let (payload, asset_name) = if asset {
+        if !crate::valid_asset_name(payload) {
+            return Err(fail(
+                "asset requires a literal HTML basename: 1..64 ASCII bytes, [A-Za-z0-9_-]+.html",
+            ));
+        }
+        let name = payload.clone();
+        let bytes = loader(&name).map_err(|msg| Diagnostic::new("ASSET-001", msg, 0..0))?;
+        if bytes.is_empty() || bytes.len() > crate::MAX_ASSET_BYTES {
+            return Err(fail(
+                "embedded HTML asset must contain 1..16384 UTF-8 bytes",
+            ));
+        }
+        (bytes, Some(name))
+    } else {
+        if payload.is_empty() || payload.len() > 1024 {
+            return Err(fail("listener payload must contain 1..1024 UTF-8 bytes"));
+        }
+        (payload.clone(), None)
+    };
     Ok(ir::Program {
         stdout: false,
         listener: Some(ir::Listener {
             port: approved,
-            payload: payload.clone(),
+            payload,
             http: p.web,
+            asset_name,
         }),
         functions: vec![ir::Function {
             name: "main".into(),

@@ -6,6 +6,63 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static NETWORK_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Reserve outside the host's outbound ephemeral source-port range. A
+// dropped bind(0) reservation can otherwise be claimed immediately by an
+// unrelated outbound connection (including another test's loopback client).
+static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+// Reserve with the same socket semantics as the Xeo runtime. Rust's
+// TcpListener::bind may request SO_REUSEADDR; that can reserve a port in
+// TIME_WAIT which the generated server (without REUSEADDR) cannot bind.
+fn raw_reservation(port: u16) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, address: *const u8, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    // Linux AF_INET, SOCK_STREAM|SOCK_CLOEXEC; no SO_REUSEADDR.
+    let fd = unsafe { socket(2, 0x80001, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was returned by socket and is uniquely owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut address = [0u8; 16];
+    address[..2].copy_from_slice(&2u16.to_ne_bytes());
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    // SAFETY: fixed 16-byte sockaddr_in, valid descriptor and exact length.
+    if unsafe { bind(fd.as_raw_fd(), address.as_ptr(), 16) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { listen(fd.as_raw_fd(), 1) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::net::TcpListener::from(fd))
+}
+fn reserve_test_port() -> std::net::TcpListener {
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .expect("read ephemeral port range");
+    let bounds = range
+        .split_whitespace()
+        .map(|v| v.parse::<u16>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(bounds.len(), 2);
+    for _ in 0..64000 {
+        let candidate = 1024
+            + (std::process::id() as usize * 997 + NEXT_PORT.fetch_add(1, Ordering::Relaxed))
+                % 64512;
+        let port = candidate as u16;
+        if (bounds[0]..=bounds[1]).contains(&port) {
+            continue;
+        }
+        if let Ok(reservation) = raw_reservation(port) {
+            return reservation;
+        }
+    }
+    panic!("no available non-ephemeral loopback fixture port");
+}
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
@@ -372,14 +429,15 @@ fn manifest_and_source_discovery_fail_closed() {
 
 #[test]
 fn actual_loopback_listener_manifest_and_inherited_descriptor_isolation() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     use std::{
         io::Read,
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         thread,
         time::{Duration, Instant},
     };
     let d = Dir::new();
-    let reserve = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let reserve = reserve_test_port();
     let port = reserve.local_addr().unwrap().port();
     let source = d.0.join("server.xeo");
     let manifest = d.0.join("xeo.toml");
@@ -492,14 +550,15 @@ fn actual_loopback_listener_manifest_and_inherited_descriptor_isolation() {
 
 #[test]
 fn http_policy_profile_and_evidence_differ_from_raw_listener() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
     use std::{
         io::{Read, Write},
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         thread,
         time::{Duration, Instant},
     };
     let d = Dir::new();
-    let reserve = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let reserve = reserve_test_port();
     let port = reserve.local_addr().unwrap().port();
     let source = d.0.join("server.xeo");
     let manifest = d.0.join("xeo.toml");
@@ -577,5 +636,174 @@ fn http_policy_profile_and_evidence_differ_from_raw_listener() {
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes,b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn embedded_asset_cli_path_snapshot_provenance_and_reproducibility() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        os::unix::fs::symlink,
+        thread,
+        time::{Duration, Instant},
+    };
+    let d = Dir::new();
+    let reserve = reserve_test_port();
+    let port = reserve.local_addr().unwrap().port();
+    let source = d.0.join("server.xeo");
+    let manifest = d.0.join("xeo.toml");
+    let asset = d.0.join("index.html");
+    let raw = format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]");
+    fs::write(&manifest, &raw).unwrap();
+    let valid = format!("import std.web fn main(){{web.serveAsset({port},\"index.html\")}}");
+    fs::write(&source, &valid).unwrap();
+    let bad = |cmdname: &str| {
+        let out = cmd().arg(cmdname).arg(&source).output().unwrap();
+        assert!(!out.status.success(), "{cmdname} succeeded unexpectedly");
+    };
+    bad("check");
+    bad("build");
+    bad("run");
+    assert!(!Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let outside = d.0.join("other.html");
+    fs::write(&outside, "outside").unwrap();
+    symlink(&outside, &asset).unwrap();
+    bad("check");
+    fs::remove_file(&asset).unwrap();
+    fs::hard_link(&outside, &asset).unwrap();
+    bad("build");
+    fs::remove_file(&asset).unwrap();
+    fs::create_dir(&asset).unwrap();
+    bad("check");
+    fs::remove_dir(&asset).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&asset)
+        .status()
+        .unwrap()
+        .success());
+    bad("check");
+    fs::remove_file(&asset).unwrap();
+    for data in [vec![], vec![0xff, 0xfe], vec![b'x'; 16385]] {
+        fs::write(&asset, data).unwrap();
+        bad("check");
+        bad("build");
+    }
+    let body = "<!doctype html>\n<p>café 🌊</p>\0\n";
+    fs::write(&asset, body).unwrap();
+    for name in [
+        "../index.html",
+        "/index.html",
+        "folder/index.html",
+        ".html",
+        "index.htm",
+    ] {
+        fs::write(
+            &source,
+            format!("import std.web fn main(){{web.serveAsset({port},\"{name}\")}}"),
+        )
+        .unwrap();
+        bad("check");
+    }
+    fs::write(&source, &valid).unwrap();
+    assert!(cmd()
+        .arg("check")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!cmd()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&asset)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&asset).unwrap(), body.as_bytes());
+    assert!(Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let exe = d.0.join("build/server");
+    let bytes = fs::read(&exe).unwrap();
+    let security = d.0.join("build/server.security.json");
+    let provenance = d.0.join("build/server.provenance.json");
+    let sec = fs::read_to_string(&security).unwrap();
+    assert_eq!(field(&sec, "profile"), "loopback-http-asset-one-shot");
+    assert!(sec.contains("\"filesystem_read\": []"));
+    let canonical = xeo_compiler::manifest::Manifest::parse(&raw)
+        .unwrap()
+        .canonical_policy_with_html_asset(port);
+    let canonical_path = d.0.join("canonical");
+    fs::write(&canonical_path, &canonical).unwrap();
+    let phash = hash(&canonical_path);
+    assert_eq!(field(&sec, "effective_manifest_sha256"), phash);
+    let ahash = hash(&asset);
+    let marker = format!(
+        "XEO_EMBEDDED_ASSET_V1\0index.html\0{}\0{ahash}\0",
+        body.len()
+    );
+    assert!(bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    let prov = fs::read_to_string(&provenance).unwrap();
+    assert!(prov.contains(&format!("\"embedded_asset\": {{\"name\": \"index.html\", \"sha256\": \"{ahash}\", \"bytes\": {}, \"mime\": \"text/html; charset=utf-8\"}}",body.len())));
+    assert!(cmd()
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&exe).unwrap(), bytes);
+    let copy = d.0.join("old-executable");
+    fs::copy(&exe, &copy).unwrap();
+    fs::write(&asset, "changed").unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&source)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_ne!(fs::read(&exe).unwrap(), bytes);
+    assert_eq!(
+        field(
+            &fs::read_to_string(&security).unwrap(),
+            "effective_manifest_sha256"
+        ),
+        phash
+    );
+    assert_eq!(fs::read(&copy).unwrap(), bytes);
+    fs::remove_file(&asset).unwrap();
+    let updated = fs::read(&exe).unwrap();
+    bad("run");
+    assert_eq!(fs::read(&exe).unwrap(), updated);
+    drop(reserve);
+    let mut child = Command::new(&copy).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peer = loop {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+            break s;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(received,format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes());
     assert!(child.wait().unwrap().success());
 }

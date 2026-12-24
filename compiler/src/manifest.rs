@@ -162,4 +162,9 @@ impl Manifest {
         policy.push_str("network.inbound.protocol=http-one-shot-v1\n");
         policy
     }
+    pub fn canonical_policy_with_html_asset(&self, effective_tcp: u16) -> String {
+        let mut policy = self.canonical_policy_with_listener(false, Some(effective_tcp));
+        policy.push_str("network.inbound.protocol=http-asset-one-shot-v1\n");
+        policy
+    }
 }

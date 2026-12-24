@@ -70,3 +70,5 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.15 evidence contributes narrowly to sections 7, 8, 10 and 23: one exact explicitly approved nonzero IPv4 loopback port, source activation required, trusted startup descriptor isolation and actual kernel syscall/argument restrictions. Other capabilities and HTTP requirements (29–39) remain incomplete. See [loopback listener](../specification/loopback-listener.md).
 
 0.16 demonstrates narrow actual HTTP request/response and mandatory port scope contributing to sections 29, 35 and 39 only. Static asset embedding, general API and production security requirements remain incomplete. See [HTTP subset](../specification/http-loopback.md).
+
+0.17 provides partial evidence for sections 29–31, 35 and 39: one compile-time sibling HTML snapshot served from a static executable, no runtime filesystem permission; no multi-asset full frontend, route tree, compression/cache/TLS or production assurance. See [embedded HTML](../specification/embedded-html.md).

@@ -38,3 +38,5 @@ Exact x86-64 arch and syscall numbers, default KILL_PROCESS; exit only plus poll
 Policy profile loopback-http-one-shot, approved/effective port and bind, actual post-startup syscalls, effective canonical encoding appends HTTP-only line `network.inbound.protocol=http-one-shot-v1` plus newline. Distinct raw and HTTP fingerprints even with same approved port and no privileges expanded by editable sidecar. Read-only canonical evidence in static ELF; hash-bound reports do not replace kernel policy. Verification reports actual checks, no formal proof.
 
 See [0.16 validation](../validation/milestone-0.16.md). Full HTTP static asset deployment, MIME/ETag/ranges, dynamic routes, TLS and multi-client server remain planned.
+
+**0.17 implementation update:** [One compile-time embedded HTML asset](embedded-html.md) adds explicit source-parent sibling snapshot with safe basename and bounded read, immutable response, separate content SHA256 and effective protocol discriminator http-asset-one-shot-v1. No runtime filesystem access or full frontend/asset directory integration; trusted stable build filesystem and content. Prior console/raw/literal HTTP behavior is preserved.

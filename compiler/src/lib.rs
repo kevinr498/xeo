@@ -24,6 +24,18 @@ pub fn check_with_manifest(
     source: &str,
     manifest: Option<&manifest::Manifest>,
 ) -> Result<ir::Program> {
+    check_with_asset_loader(source, manifest, |_| {
+        Err("no compile-time asset loader was provided".into())
+    })
+}
+
+/// Load only a validated basename selected by an authorized literal web entry.
+/// The host supplies the immutable snapshot; no filesystem I/O occurs here.
+pub fn check_with_asset_loader(
+    source: &str,
+    manifest: Option<&manifest::Manifest>,
+    loader: impl FnOnce(&str) -> std::result::Result<String, String>,
+) -> Result<ir::Program> {
     if source.len() > 256 * 1024 {
         return Err(Diagnostic::new(
             "LEX-004",
@@ -41,7 +53,7 @@ pub fn check_with_manifest(
     }
     let ast = parser::parse(tokens)?;
     if ast.network || ast.web {
-        return listener::check(&ast, manifest);
+        return listener::check(&ast, manifest, loader);
     }
     if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {
         return Err(Diagnostic::new(
@@ -62,7 +74,28 @@ pub fn assembly_with_manifest(
     source: &str,
     manifest: Option<&manifest::Manifest>,
 ) -> Result<(ir::Program, String)> {
-    let ir = check_with_manifest(source, manifest)?;
+    assembly_with_asset_loader(source, manifest, |_| {
+        Err("no compile-time asset loader was provided".into())
+    })
+}
+pub fn assembly_with_asset_loader(
+    source: &str,
+    manifest: Option<&manifest::Manifest>,
+    loader: impl FnOnce(&str) -> std::result::Result<String, String>,
+) -> Result<(ir::Program, String)> {
+    let ir = check_with_asset_loader(source, manifest, loader)?;
     let text = codegen::generate(&ir);
     Ok((ir, text))
+}
+
+/// The initial asset profile intentionally admits one immediate-directory file.
+pub const MAX_ASSET_BYTES: usize = 16 * 1024;
+pub fn valid_asset_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.strip_suffix(".html").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }

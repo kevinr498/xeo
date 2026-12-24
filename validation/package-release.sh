@@ -48,8 +48,8 @@ for source in "${sources[@]}"; do
   rel_dir="${source_dir#examples}"
   target/release/xeo build "$source"
   cmp "$source_dir/build/$stem" "prebuilt-linux-x86_64/examples$rel_dir/$stem"
-  # Network examples are exercised by listener_acceptance.py and http_acceptance.py.
-  if [[ "$source" != examples/loopback/* && "$source" != examples/http_loopback/* ]]; then "$source_dir/build/$stem"; fi
+  # Network examples are exercised by listener_acceptance.py, http_acceptance.py, embedded_html_acceptance.py.
+  if [[ "$source" != examples/loopback/* && "$source" != examples/http_loopback/* && "$source" != examples/embedded_html/* ]]; then "$source_dir/build/$stem"; fi
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"
