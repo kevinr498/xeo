@@ -9,6 +9,8 @@ use crate::{
 pub struct Program {
     pub stdout: bool,
     pub input_decimal: bool,
+    pub secret_equal: bool,
+    pub html_text: bool,
     /// Exact approved pages if the checked program actually allocates heap storage.
     pub heap_pages: Option<u8>,
     /// At least one checked concrete function has an affine HeapBox parameter/result.
@@ -52,9 +54,29 @@ pub struct Listener {
     pub port: u16,
     pub payload: String,
     pub http: bool,
+    pub text_query: bool,
+    pub uint_json: bool,
+    pub uint_json_pair: bool,
+    pub(crate) uint_query_handler: Option<crate::http_uint::CheckedHandler>,
     pub asset_name: Option<String>,
     pub connection_budget: Option<u8>,
     pub site_assets: Vec<SiteAsset>,
+}
+impl Listener {
+    pub fn uint_query(&self) -> bool {
+        self.uint_query_handler.is_some()
+    }
+    pub fn uint_graph_policy(&self) -> Option<String> {
+        self.uint_query_handler
+            .as_ref()?
+            .graph()
+            .map(|g| g.policy())
+    }
+    pub fn uint_handler_name(&self) -> Option<&str> {
+        self.uint_query_handler
+            .as_ref()
+            .map(|h| h.function().name.as_str())
+    }
 }
 #[derive(Debug, Clone)]
 pub struct SiteAsset {

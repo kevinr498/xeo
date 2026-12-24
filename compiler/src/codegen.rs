@@ -42,6 +42,26 @@ pub fn generate(program: &ir::Program) -> String {
     g.out.push_str(".intel_syntax noprefix\n.section .text\n.global _start\n.type _start, @function\n_start:\n  and rsp, -16\n");
     g.out.push_str("  mov eax, 157\n  mov edi, 38\n  mov esi, 1\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
     g.out.push_str(crate::x86_startup::PERSONALITY_GUARD);
+    if program.html_text {
+        // Fixed Linux x86-64 kernel sigaction: SIGPIPE ignored before any
+        // read, so closed output pipe yields EPIPE and checked exit74.
+        // No postfilter signal disposition authority.
+        g.out.push_str("  mov eax, 13\n  mov edi, 13\n  lea rsi, [rip + .Lhtml_sigpipe_ignore]\n  xor edx, edx\n  mov r10d, 8\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+        // Exact inherited read-only regular fd0; no path or general stdout.
+        g.out.push_str("  mov eax, 5\n  xor edi, edi\n  lea rsi, [rip + .Lhtml_stat]\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n  mov eax, DWORD PTR [rip + .Lhtml_stat + 24]\n  and eax, 0xf000\n  cmp eax, 0x8000\n  jne .Lstartup_fail\n  mov eax, 72\n  xor edi, edi\n  mov esi, 3\n  xor edx, edx\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x204003\n  jnz .Lstartup_fail\n  mov eax, 436\n  mov edi, 3\n  mov esi, -1\n  xor edx, edx\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    }
+    if program.secret_equal {
+        // Reduce ordinary core-dump/ptrace exposure before any secret read.
+        // Confirm effective nondumpable state, not only successful SET.
+        for option in [4, 3] {
+            writeln!(g.out,"  mov eax, 157\n  mov edi, {option}\n  xor esi, esi\n  xor edx, edx\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail").unwrap();
+        }
+        // Exact inherited regular read-only candidate and expected descriptors.
+        for fd in [0, 3] {
+            writeln!(g.out,"  mov eax, 5\n  mov edi, {fd}\n  lea rsi, [rip + .Lsecret_stat]\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n  mov eax, DWORD PTR [rip + .Lsecret_stat + 24]\n  and eax, 0xf000\n  cmp eax, 0x8000\n  jne .Lstartup_fail\n  mov eax, 72\n  mov edi, {fd}\n  mov esi, 3\n  xor edx, edx\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x204003\n  jnz .Lstartup_fail").unwrap();
+        }
+        g.out.push_str("  mov eax, 436\n  mov edi, 4\n  mov esi, -1\n  xor edx, edx\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
+    }
     if program.input_decimal {
         // fstat on inherited fd0 only; exact regular-file type, no path.
         // F_GETFL: O_RDONLY (access bits zero), not O_PATH or O_DIRECT.
@@ -92,6 +112,20 @@ pub fn generate(program: &ir::Program) -> String {
                 crate::gc::intrinsic(&f.name).unwrap()
             )
             .unwrap();
+        } else if program.html_text && crate::html_text::intrinsic(&f.name).is_some() {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  jmp {}",
+                crate::html_text::intrinsic(&f.name).unwrap()
+            )
+            .unwrap();
+        } else if program.secret_equal && crate::secret::intrinsic(&f.name).is_some() {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  jmp {}",
+                crate::secret::intrinsic(&f.name).unwrap()
+            )
+            .unwrap();
         } else if program.input_decimal && crate::input::intrinsic(&f.name).is_some() {
             writeln!(
                 g.out,
@@ -102,6 +136,12 @@ pub fn generate(program: &ir::Program) -> String {
         } else {
             g.function(i, f)
         }
+    }
+    if program.html_text {
+        g.out.push_str(include_str!("html_text_runtime.S"));
+    }
+    if program.secret_equal {
+        g.out.push_str(include_str!("secret_runtime.S"));
     }
     if program.input_decimal {
         g.out.push_str(include_str!("input_runtime.S"));
@@ -143,6 +183,51 @@ pub fn generate(program: &ir::Program) -> String {
         (0x06, 0, 0, 0x80000000),
         (0x20, 0, 0, 0),
     ];
+    if program.html_text {
+        // Separate read and write dispatch; full fd, fixed pointer and count
+        // exactly one. Nonmatches retain the syscall number.
+        for (syscall, fd, pointer) in [(0, 0, u32::MAX - 3), (1, 1, u32::MAX - 4)] {
+            bpf.push((0x15, 0, 19, syscall));
+            for (offset, value) in [(20, 0), (16, fd), (28, 0), (24, pointer), (36, 0), (32, 1)] {
+                bpf.extend([
+                    (0x20, 0, 0, offset),
+                    (0x15, 1, 0, value),
+                    (0x06, 0, 0, 0x80000000),
+                ]);
+            }
+            bpf.push((0x06, 0, 0, 0x7fff0000));
+        }
+    }
+    if program.secret_equal {
+        // Exact paired authority: fd0/candidate byte or fd3/expected byte.
+        // Read-only branch: 4 common checks, 1 fd0 dispatch, 13 candidate
+        // instructions, 2 exact fd3 checks, 13 expected instructions.
+        bpf.push((0x15, 0, 33, 0));
+        bpf.extend([
+            (0x20, 0, 0, 20),
+            (0x15, 1, 0, 0),
+            (0x06, 0, 0, 0x80000000),
+            (0x20, 0, 0, 16),
+        ]);
+        bpf.push((0x15, 0, 13, 0));
+        for (offset, value) in [(28, 0), (24, u32::MAX - 1), (36, 0), (32, 1)] {
+            bpf.extend([
+                (0x20, 0, 0, offset),
+                (0x15, 1, 0, value),
+                (0x06, 0, 0, 0x80000000),
+            ]);
+        }
+        bpf.push((0x06, 0, 0, 0x7fff0000));
+        bpf.extend([(0x15, 1, 0, 3), (0x06, 0, 0, 0x80000000)]);
+        for (offset, value) in [(28, 0), (24, u32::MAX - 2), (36, 0), (32, 1)] {
+            bpf.extend([
+                (0x20, 0, 0, offset),
+                (0x15, 1, 0, value),
+                (0x06, 0, 0, 0x80000000),
+            ]);
+        }
+        bpf.push((0x06, 0, 0, 0x7fff0000));
+    }
     if program.input_decimal {
         // Nonmatching read dispatch preserves syscall number in accumulator.
         // Six exact dword checks for fd, pointer and count; any mismatch kills.
@@ -178,7 +263,32 @@ pub fn generate(program: &ir::Program) -> String {
         ])
     }
     for (code, jt, jf, k) in &bpf {
-        if program.input_decimal && *code == 0x15 && *k == u32::MAX {
+        if program.html_text && *code == 0x15 && (*k == u32::MAX - 3 || *k == u32::MAX - 4) {
+            let symbol = if *k == u32::MAX - 3 {
+                ".Lhtml_read_byte"
+            } else {
+                ".Lhtml_write_byte"
+            };
+            writeln!(
+                g.out,
+                "  .short {code}\n  .byte {jt}, {jf}\n  .long {symbol}"
+            )
+            .unwrap();
+        } else if program.secret_equal
+            && *code == 0x15
+            && (*k == u32::MAX - 1 || *k == u32::MAX - 2)
+        {
+            let symbol = if *k == u32::MAX - 1 {
+                ".Lsecret_candidate_byte"
+            } else {
+                ".Lsecret_expected_byte"
+            };
+            writeln!(
+                g.out,
+                "  .short {code}\n  .byte {jt}, {jf}\n  .long {symbol}"
+            )
+            .unwrap();
+        } else if program.input_decimal && *code == 0x15 && *k == u32::MAX {
             // Trusted static GNU linker places the fixed symbol below 4GiB;
             // an unrepresentable address fails relocation, and high dword 0
             // is separately enforced in the filter.
@@ -267,6 +377,14 @@ pub fn generate(program: &ir::Program) -> String {
 /// whitelist, using the ordinary native function ABI and checked operations.
 /// The broker child provides startup, sandbox and arithmetic failure labels.
 pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String {
+    closed_native_function_fragment(handler.function())
+}
+/// Ordinary single-function native emission after closed IR validation by
+/// the profile-specific checker; caller supplies the arithmetic failure label.
+pub(crate) fn closed_native_function_fragment(function: &ir::Function) -> String {
+    closed_native_graph_fragment(std::slice::from_ref(function))
+}
+pub(crate) fn closed_native_graph_fragment(functions: &[ir::Function]) -> String {
     let mut g = Generator {
         out: String::from("\n.section .text\n"),
         strings: vec![],
@@ -277,7 +395,7 @@ pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String
         scratch_end: 0,
         hidden_return: None,
         arena_used: false,
-        throwing: vec![false],
+        throwing: vec![false; functions.len()],
         exception_target: None,
         exception_exit: None,
         current_throws: false,
@@ -285,7 +403,9 @@ pub(crate) fn db_handler_fragment(handler: &crate::db::CheckedHandler) -> String
         frame_arena_slots: vec![],
         frame_heap_slots: vec![],
     };
-    g.function(0, handler.function());
+    for (i, function) in functions.iter().enumerate() {
+        g.function(i, function);
+    }
     assert!(
         g.strings.is_empty() && !g.arena_used,
         "validated handler cannot use native runtime authority"

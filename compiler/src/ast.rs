@@ -179,6 +179,8 @@ pub struct Program {
     pub heap: bool,
     pub gc: bool,
     pub input: bool,
+    pub secret: bool,
+    pub html_text: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,

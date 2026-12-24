@@ -166,7 +166,9 @@ pub(crate) fn check(mut p: ast::Program, approved: bool) -> Result<ir::Program> 
             0..0,
         ));
     }
-    if p.heap
+    if p.html_text
+        || p.secret
+        || p.heap
         || p.gc
         || p.network
         || p.web

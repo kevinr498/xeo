@@ -188,3 +188,6 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.74 partial evidence for optional managed memory: explicitly approved fixed RW non-executable mapping, exact compiler-registered lexical roots, checked generation handles, precise reachability, unreachable cycle reclamation and separate exhaustion/invalid status. 38 independent real native/negative graph tests. No general GC, heap/resource mixing, arbitrary managed type or formal memory-safety proof. See [managed GC](../specification/managed-gc.md).
 
 0.75 partial evidence for typed managed graph memory: exact nominal identity, deterministic read-only type descriptors and root tags, homogeneous checked edges, canonical payloads, bounded precise tracing and legacy byte parity. 49 independent native/negative cases. No general managed object model, call-stack maps, concurrency or resource finalizers. See [typed managed GC](../specification/typed-managed-gc.md).
+
+
+Experimental 0.87: [bounded typed two-field POST](../specification/http-uint-json-pair-post.md), native 1,061-case independent acceptance; no general JSON parser or new network capability. [NAT gateway](../specification/gateway.md) is a separate planned Systems profile, not implemented.

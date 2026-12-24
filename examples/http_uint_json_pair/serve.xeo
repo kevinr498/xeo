@@ -1,0 +1,7 @@
+import std.web
+fn handle(left: UInt64, right: UInt64) -> UInt64 {
+    return left - right
+}
+fn main() {
+    web.serveUIntJsonPair(18090, "left", "right", handle)
+}

@@ -1,0 +1,16 @@
+import std.secret
+import std.io
+
+fn main() {
+    let candidate: Secret<Bytes32> = secret.readCandidate()
+    let expected: Secret<Bytes32> = secret.readExpected()
+    let comparison = secret.discloseEqual(candidate, expected)
+    match comparison {
+        Ok(equal) => { io.println(equal) }
+        Err(error) => {
+            match error {
+                InvalidInput => { io.println("InvalidInput") }
+            }
+        }
+    }
+}

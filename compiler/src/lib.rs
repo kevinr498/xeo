@@ -8,7 +8,10 @@ pub mod db_rollback_child;
 pub mod db_staged_child;
 pub mod db_write_child;
 pub mod diag;
+pub mod gateway;
 mod gc;
+mod html_text;
+mod http_uint;
 mod input;
 pub mod ir;
 mod lexer;
@@ -17,6 +20,7 @@ mod listener_codegen;
 mod loans;
 pub mod manifest;
 mod parser;
+mod secret;
 mod sema;
 mod specialize;
 pub mod types;
@@ -88,6 +92,22 @@ pub fn check_with_asset_loader(
                 f.span.clone(),
             ));
         }
+    }
+    if ast.html_text {
+        return html_text::check(
+            ast,
+            manifest.is_some_and(|m| m.html_text_approved() && m.stdout_approved()),
+        );
+    }
+    if ast.secret {
+        if ast.stdout && !manifest.is_some_and(|m| m.stdout_approved()) {
+            return Err(Diagnostic::new(
+                "SEC-005",
+                "import std.io requires explicit console.stdout = true",
+                0..0,
+            ));
+        }
+        return secret::check(ast, manifest.is_some_and(|m| m.secret_equal_approved()));
     }
     if ast.input {
         if ast.stdout && !manifest.is_some_and(|m| m.stdout_approved()) {

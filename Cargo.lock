@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "xeo-cli"
-version = "0.80.0"
+version = "0.88.0"
 dependencies = [
  "xeo-compiler",
  "xeo-postgres",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "xeo-compiler"
-version = "0.80.0"
+version = "0.88.0"
 
 [[package]]
 name = "xeo-postgres"
-version = "0.80.0"
+version = "0.88.0"
 dependencies = [
  "xeo-compiler",
 ]

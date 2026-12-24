@@ -1,0 +1,9 @@
+import std.web
+
+fn handle(value: UInt64) -> UInt64 {
+    return value * UInt64(2)
+}
+
+fn main() {
+    web.serveUIntJson(18089, "value", handle)
+}

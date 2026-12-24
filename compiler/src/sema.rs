@@ -955,6 +955,8 @@ pub fn lower_with_heap(p: &ast::Program, approved_pages: Option<u8>) -> Result<i
     }
     Ok(ir::Program {
         input_decimal: false,
+        secret_equal: false,
+        html_text: false,
         stdout: p.stdout,
         heap_transfer,
         heap_access,

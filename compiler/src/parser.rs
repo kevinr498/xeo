@@ -248,6 +248,8 @@ impl Parser {
         let mut heap = false;
         let mut gc = false;
         let mut input = false;
+        let mut secret = false;
+        let mut html_text = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
@@ -259,6 +261,8 @@ impl Parser {
                 ("std", "heap") => &mut heap,
                 ("std", "gc") => &mut gc,
                 ("std", "input") => &mut input,
+                ("std", "secret") => &mut secret,
+                ("std", "html") => &mut html_text,
                 _ => {
                     return Err(Diagnostic::new(
                         "SEC-001",
@@ -357,6 +361,8 @@ impl Parser {
             heap,
             gc,
             input,
+            secret,
+            html_text,
             distinct,
             structs,
             enums,

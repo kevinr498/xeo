@@ -1,0 +1,8 @@
+[security]
+default = "deny"
+
+[network.inbound]
+tcp = [18086]
+
+[web.text_query]
+format = "percent-ascii-html-text-v1"

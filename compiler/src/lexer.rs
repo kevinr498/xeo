@@ -240,6 +240,41 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             span: start..i,
         });
     }
+    // The exact Secret identifier is compiler-owned in every source profile,
+    // including the separate schema parser that shares this lexer. Permit it
+    // only in the leading explicit std.secret / optional std.io import set;
+    // the isolated structural checker then permits only Secret<Bytes32>
+    // lexical token bindings. Similar names and string contents are ordinary.
+    if let Some(marker) = out
+        .iter()
+        .find(|t| matches!(&t.kind,Ident(n) if n=="Secret"))
+    {
+        let mut pos = 0;
+        let mut secret = false;
+        let mut only_supported = true;
+        while matches!(out.get(pos).map(|t| &t.kind), Some(Import)) {
+            match out.get(pos..pos + 4) {
+                Some(
+                    [Token { kind: Import, .. }, Token { kind: Ident(a), .. }, Token { kind: Dot, .. }, Token { kind: Ident(b), .. }],
+                ) if a == "std" && (b == "secret" || b == "io") => {
+                    if b == "secret" {
+                        secret = true;
+                    }
+                }
+                _ => {
+                    only_supported = false;
+                    break;
+                }
+            }
+            pos += 4;
+            if matches!(out.get(pos).map(|t| &t.kind), Some(Semi)) {
+                pos += 1;
+            }
+        }
+        if !secret || !only_supported {
+            return Err(Diagnostic::new("SECRET-001","Secret is a compiler-owned marker; only the isolated std.secret profile may spell it as an identifier",marker.span.clone()));
+        }
+    }
     out.push(Token {
         kind: Eof,
         span: source.len()..source.len(),

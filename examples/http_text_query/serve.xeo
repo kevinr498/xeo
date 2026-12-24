@@ -1,0 +1,5 @@
+import std.web
+
+fn main() {
+    web.serveTextQuery(18086, "value")
+}

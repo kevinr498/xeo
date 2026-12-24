@@ -18,17 +18,25 @@ pub fn check(
         .ok_or_else(|| {
             fail("import std.net or std.web requires an explicit network.inbound.tcp=[N] manifest grant")
         })?;
+    let uint_approved = manifest.is_some_and(|m| m.uint_query_approved());
+    let graph_approved = manifest.is_some_and(|m| m.uint_graph_approved());
+    let json_approved = manifest.is_some_and(|m| m.uint_json_approved());
+    let pair_approved = manifest.is_some_and(|m| m.uint_json_pair_approved());
     if p.stdout
         || (p.network && p.web)
         || !p.distinct.is_empty()
         || !p.structs.is_empty()
         || !p.enums.is_empty()
         || !p.generic_instances.is_empty()
-        || p.functions.len() != 1
+        || if graph_approved {
+            !(3..=9).contains(&p.functions.len())
+        } else {
+            p.functions.len() != if uint_approved { 2 } else { 1 }
+        }
     {
         return Err(fail("loopback listener requires only one of import std.net or std.web and one unconditional main serving entry; no other declarations or console import"));
     }
-    let f = &p.functions[0];
+    let f = p.functions.last().expect("checked listener function count");
     if f.name != "main"
         || !f.type_params.is_empty()
         || !f.args.is_empty()
@@ -51,14 +59,31 @@ pub fn check(
         ));
     };
     let expected = if p.web { "web.serve" } else { "net.serve" };
+    let text_query = p.web && name == "web.serveTextQuery";
+    let graph_query = p.web && name == "web.serveUIntQueryGraph";
+    let pair_query = p.web && name == "web.serveUIntJsonPair";
+    let json_query = pair_query || (p.web && name == "web.serveUIntJson");
+    let uint_query = graph_query || json_query || (p.web && name == "web.serveUIntQuery");
+    if uint_query != uint_approved
+        || graph_query != graph_approved
+        || json_query != json_approved
+        || pair_query != pair_approved
+    {
+        return Err(fail("web.serveUIntQuery requires its distinct exact [web.uint_query] capability and cannot use ordinary listener fallback"));
+    }
+    if text_query != manifest.is_some_and(|m| m.text_query_approved()) {
+        return Err(fail("web.serveTextQuery requires its distinct exact [web.text_query] capability and cannot use ordinary listener fallback"));
+    }
     let many = p.web && name == "web.serveAssetMany";
     let site = p.web && name == "web.serveSite";
     let asset = p.web && (name == "web.serveAsset" || many);
-    if (name != expected && !asset && !site)
+    if (name != expected && !asset && !site && !text_query && !uint_query)
         || args.len()
             != if site {
                 5
-            } else if many {
+            } else if pair_query {
+                4
+            } else if many || uint_query {
                 3
             } else {
                 2
@@ -88,7 +113,42 @@ pub fn check(
         None
     };
     let mut site_assets = Vec::new();
-    let (payload, asset_name) = if site {
+    let uint_query_handler = if uint_query {
+        if pair_query {
+            if !matches!(&args[1].kind,ast::ExprKind::String(s) if s=="left")
+                || !matches!(&args[2].kind,ast::ExprKind::String(s) if s=="right")
+            {
+                return Err(fail(
+                    "web.serveUIntJsonPair requires exact ordered literal fields left,right",
+                ));
+            }
+        } else if !matches!(&args[1].kind,ast::ExprKind::String(s) if s=="value") {
+            return Err(fail("web.serveUIntQuery field must be exact literal value"));
+        }
+        if !matches!(&args[if pair_query {3}else{2}].kind,ast::ExprKind::Name(n) if n==&p.functions[0].name)
+        {
+            return Err(fail(
+                "web.serveUIntQuery requires exact sole preceding ordinary handler name",
+            ));
+        }
+        Some(if graph_query {
+            crate::http_uint::check_graph(p.functions[..p.functions.len() - 1].to_vec())?
+        } else if pair_query {
+            crate::http_uint::check_pair(p.functions[0].clone())?
+        } else {
+            crate::http_uint::check(p.functions[0].clone())?
+        })
+    } else {
+        None
+    };
+    let (payload, asset_name) = if uint_query {
+        (String::new(), None)
+    } else if text_query {
+        if !matches!(&args[1].kind,ast::ExprKind::String(s) if s=="value") {
+            return Err(fail("web.serveTextQuery field must be exact literal value"));
+        }
+        (String::new(), None)
+    } else if site {
         let mut names = Vec::new();
         // Validate all arguments before invoking any external asset loader.
         for (arg, ext) in args[2..].iter().zip([".html", ".css", ".js"]) {
@@ -153,6 +213,8 @@ pub fn check(
     };
     Ok(ir::Program {
         input_decimal: false,
+        secret_equal: false,
+        html_text: false,
         stdout: false,
         heap_pages: None,
         heap_transfer: false,
@@ -164,6 +226,10 @@ pub fn check(
             port: approved,
             payload,
             http: p.web,
+            text_query,
+            uint_query_handler,
+            uint_json: json_query,
+            uint_json_pair: pair_query,
             asset_name,
             connection_budget,
             site_assets,
