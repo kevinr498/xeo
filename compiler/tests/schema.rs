@@ -399,3 +399,44 @@ fn insert_combined_plan_and_exact_target_limits() {
     ))
     .is_err());
 }
+
+#[test]
+fn sealed_lookup_snapshot_and_rejections() {
+    use xeo_compiler::db::{parse_application, parse_schema, parse_write_application};
+    let source = include_str!("../../examples/postgresql_mixed_transaction/rates.xeo");
+    let s = parse_schema(source).unwrap();
+    assert_eq!(s.lookups().len(), 1);
+    assert!(s.queries().is_empty());
+    let p = &s.lookups()[0];
+    assert_eq!(p.name(), "obtain_rate");
+    assert_eq!(p.projection()[0].ty.name(), "Cents");
+    assert_eq!(p.parameters()[0].ty.name(), "RateId");
+    assert_eq!(
+        p.sql(),
+        r#"SELECT "cents" FROM "public"."rates" WHERE "id" OPERATOR(pg_catalog.=) $1"#
+    );
+    let json = s.snapshot_json();
+    assert!(json.contains("xeo-postgresql-schema-v4"));
+    assert!(json.contains("\"required_capability\": \"Lookup\""));
+    assert!(json.contains(
+        "\"read_only_transaction_required\": false, \"read_write_transaction_required\": true"
+    ));
+    let old = parse_schema(&source.replace("lookup obtain_rate", "query obtain_rate")).unwrap();
+    assert_eq!(s.ddl(), old.ddl());
+    assert!(old.snapshot_json().contains("xeo-postgresql-schema-v3"));
+    for changed in [
+        source.replace("SELECT cents", "SELECT id,cents"),
+        source.replace("cents: Cents", "cents: Optional<Cents>"),
+        source.replace("WHERE id = :id", ""),
+        source.replace("id: RateId)", "id: UUID)"),
+        source.replace("id: RateId)", "id: RateId, extra: RateId)"),
+        source.replace("lookup obtain_rate", "lookup add_invoice"),
+        source.replace("WHERE id = :id", "WHERE cents = :id"),
+        source.replace("SELECT cents", "SELECT *"),
+        source.replace("id: RateId)", "id: Optional<RateId>)"),
+    ] {
+        assert!(parse_schema(&changed).is_err(), "{changed}");
+    }
+    assert!(parse_application(source).is_err());
+    assert!(parse_write_application(source).is_err());
+}

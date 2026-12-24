@@ -219,6 +219,88 @@ impl ApprovedWritePair {
         })
     }
 }
+/// Separate trusted-host approval of one sealed lookup and one INSERT.
+#[cfg_attr(not(feature = "libpq"), allow(dead_code))]
+pub struct ApprovedReadInsert {
+    endpoint: ApprovedLoopback,
+    lookup: xeo_compiler::db::Lookup,
+    insert: xeo_compiler::db::Insert,
+}
+impl ApprovedReadInsert {
+    pub fn new(
+        port: u16,
+        database: &str,
+        role: &str,
+        ca: &Path,
+        schema: &xeo_compiler::db::Schema,
+        lookup: &str,
+        insert: &str,
+    ) -> Result<Self> {
+        let lookup = schema
+            .lookups()
+            .iter()
+            .find(|p| p.name() == lookup)
+            .ok_or(Error::UnknownQuery)?
+            .clone();
+        let insert = schema
+            .inserts()
+            .iter()
+            .find(|p| p.name() == insert)
+            .ok_or(Error::UnknownQuery)?
+            .clone();
+        Ok(Self {
+            endpoint: ApprovedLoopback::new(port, database, role, ca)?,
+            lookup,
+            insert,
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixedFailure {
+    LookupBinding(Error),
+    LookupResult(Error),
+    RequiredRowMissing,
+    InsertBinding(Error),
+    InsertStatement(WriteReason),
+    SerializationFailure,
+    OutOfOrder,
+    InvalidState,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixedError {
+    Connect(Error),
+    Begin {
+        cleanup_confirmed: bool,
+    },
+    Operation {
+        failure: MixedFailure,
+        rollback: RollbackCertainty,
+    },
+    RollbackOnly {
+        failure: MixedFailure,
+        rollback: RollbackCertainty,
+    },
+    Incomplete {
+        completed: usize,
+        rollback: RollbackCertainty,
+    },
+    ExplicitRollbackFailed,
+    CommitUnknown,
+}
+impl fmt::Display for MixedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL mixed transaction failed: {:?}", self)
+    }
+}
+impl std::error::Error for MixedError {}
+pub struct MixedReceipt {
+    _confirmed: (),
+}
+impl MixedReceipt {
+    pub fn affected_rows(&self) -> u64 {
+        1
+    }
+}
 /// No Debug/Display or plaintext getter. Host must supply an approved secret.
 pub struct Password(Vec<u8>);
 impl Password {
@@ -420,7 +502,9 @@ fn decode(ty: &LogicalType, s: &str) -> Result<Value> {
 #[cfg(feature = "libpq")]
 mod native;
 #[cfg(feature = "libpq")]
-pub use native::{begin_write, read, write_pair, WriteTransaction};
+pub use native::{
+    begin_read_insert, begin_write, read, write_pair, ReadInsertTransaction, WriteTransaction,
+};
 
 #[cfg(test)]
 mod tests {

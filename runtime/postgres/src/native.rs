@@ -240,12 +240,12 @@ impl Connection {
         self.transaction_mode(b"on")
     }
     fn transaction_mode(&self, expected: &[u8]) -> Result<()> {
+        self.check_setting(b"SHOW transaction_read_only\0", expected)
+    }
+    fn check_setting(&self, sql: &[u8], expected: &[u8]) -> Result<()> {
         // Fixed private query inside the transaction, not arbitrary application SQL.
         let r = Reply(
-            NonNull::new(unsafe {
-                PQexec(self.ptr(), b"SHOW transaction_read_only\0".as_ptr().cast())
-            })
-            .ok_or(Error::Begin)?,
+            NonNull::new(unsafe { PQexec(self.ptr(), sql.as_ptr().cast()) }).ok_or(Error::Begin)?,
         );
         let p = r.0.as_ptr();
         if unsafe { PQresultStatus(p) } != PGRES_TUPLES_OK
@@ -294,8 +294,14 @@ impl Connection {
         Ok(())
     }
     fn insert(&self, bound: &BoundInsert) -> std::result::Result<(), WriteReason> {
+        self.insert_mixed(bound).map_err(|e| match e {
+            MixedFailure::InsertStatement(r) => r,
+            _ => WriteReason::Other,
+        })
+    }
+    fn insert_mixed(&self, bound: &BoundInsert) -> std::result::Result<(), MixedFailure> {
         if self.status() != PQTRANS_INTRANS {
-            return Err(WriteReason::Other);
+            return Err(MixedFailure::InsertStatement(WriteReason::Other));
         }
         let vals = bound.values.iter().map(|v| v.as_ptr()).collect::<Vec<_>>();
         let r = Reply(
@@ -311,33 +317,56 @@ impl Connection {
                     0,
                 )
             })
-            .ok_or(WriteReason::Other)?,
+            .ok_or(MixedFailure::InsertStatement(WriteReason::Other))?,
         );
         let p = r.0.as_ptr();
         if unsafe { PQresultStatus(p) } != PGRES_COMMAND_OK {
             // Never expose server error messages, details or data values.
             let sqlstate = unsafe { PQresultErrorField(p, b'C' as c_int) };
-            return Err(classify_sqlstate(sqlstate));
+            return Err(if equal(sqlstate, b"40001") {
+                MixedFailure::SerializationFailure
+            } else {
+                MixedFailure::InsertStatement(classify_sqlstate(sqlstate))
+            });
         }
         if !equal(unsafe { PQcmdStatus(p) }, b"INSERT 0 1")
             || !equal(unsafe { PQcmdTuples(p) }, b"1")
         {
-            return Err(WriteReason::AffectedRows);
+            return Err(MixedFailure::InsertStatement(WriteReason::AffectedRows));
         }
         if self.status() != PQTRANS_INTRANS {
-            return Err(WriteReason::Other);
+            return Err(MixedFailure::InsertStatement(WriteReason::Other));
         }
         Ok(())
     }
     fn query(&self, q: &Query, params: &[TypedValue]) -> Result<Vec<Row>> {
-        let sql = cstr(&q.sql()).map_err(|_| Error::Query)?;
+        self.query_mixed(
+            &q.sql(),
+            &q.parameters,
+            &q.projection,
+            q.at_most_one,
+            params,
+        )
+        .map_err(|f| match f {
+            MixedFailure::LookupResult(e) => e,
+            _ => Error::Query,
+        })
+    }
+    fn query_mixed(
+        &self,
+        sql_text: &str,
+        parameters: &[xeo_compiler::db::QueryParameter],
+        projection: &[xeo_compiler::db::Field],
+        at_most_one: bool,
+        params: &[TypedValue],
+    ) -> std::result::Result<Vec<Row>, MixedFailure> {
+        let sql = cstr(sql_text).map_err(|_| Error::Query)?;
         let encoded = params
             .iter()
             .map(|p| CString::new(p.value.encoded()).map_err(|_| Error::ParameterValue))
             .collect::<Result<Vec<_>>>()?;
         let ptrs = encoded.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
-        let oids = q
-            .parameters
+        let oids = parameters
             .iter()
             .map(|p| p.ty.scalar.postgres_oid())
             .collect::<Vec<_>>();
@@ -358,47 +387,53 @@ impl Connection {
         );
         let p = r.0.as_ptr();
         if unsafe { PQresultStatus(p) } != PGRES_TUPLES_OK || self.status() != PQTRANS_INTRANS {
-            return Err(Error::Query);
+            return Err(
+                if equal(unsafe { PQresultErrorField(p, b'C' as c_int) }, b"40001") {
+                    MixedFailure::SerializationFailure
+                } else {
+                    MixedFailure::LookupResult(Error::Query)
+                },
+            );
         }
         let n = unsafe { PQntuples(p) };
         if n < 0 || n as usize > MAX_ROWS {
-            return Err(Error::ResultLimit);
+            return Err(MixedFailure::LookupResult(Error::ResultLimit));
         }
-        if q.at_most_one && n > 1 {
-            return Err(Error::Decode);
+        if at_most_one && n > 1 {
+            return Err(MixedFailure::LookupResult(Error::Decode));
         }
-        if unsafe { PQnfields(p) } != q.projection.len() as c_int {
-            return Err(Error::Decode);
+        if unsafe { PQnfields(p) } != projection.len() as c_int {
+            return Err(MixedFailure::LookupResult(Error::Decode));
         }
-        for (j, f) in q.projection.iter().enumerate() {
+        for (j, f) in projection.iter().enumerate() {
             let col = j as c_int;
             if !equal(unsafe { PQfname(p, col) }, f.name.as_bytes())
                 || unsafe { PQftype(p, col) } != f.ty.scalar.postgres_oid()
                 || unsafe { PQfformat(p, col) } != 0
             {
-                return Err(Error::Decode);
+                return Err(MixedFailure::LookupResult(Error::Decode));
             }
         }
         let mut total = 0usize;
         let mut rows = Vec::with_capacity(n as usize);
         for i in 0..n {
-            let mut row = Vec::with_capacity(q.projection.len());
-            for (j, f) in q.projection.iter().enumerate() {
+            let mut row = Vec::with_capacity(projection.len());
+            for (j, f) in projection.iter().enumerate() {
                 let col = j as c_int;
                 let value = match unsafe { PQgetisnull(p, i, col) } {
                     1 if f.nullable => None,
                     0 => {
                         let len = unsafe { PQgetlength(p, i, col) };
                         if len < 0 || len as usize > MAX_CELL {
-                            return Err(Error::ResultLimit);
+                            return Err(MixedFailure::LookupResult(Error::ResultLimit));
                         }
                         total = total.checked_add(len as usize).ok_or(Error::ResultLimit)?;
                         if total > MAX_BYTES {
-                            return Err(Error::ResultLimit);
+                            return Err(MixedFailure::LookupResult(Error::ResultLimit));
                         }
                         let ptr = unsafe { PQgetvalue(p, i, col) };
                         if ptr.is_null() {
-                            return Err(Error::Decode);
+                            return Err(MixedFailure::LookupResult(Error::Decode));
                         }
                         let raw =
                             unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize) };
@@ -407,7 +442,7 @@ impl Connection {
                             std::str::from_utf8(raw).map_err(|_| Error::Decode)?,
                         )?)
                     }
-                    _ => return Err(Error::Decode),
+                    _ => return Err(MixedFailure::LookupResult(Error::Decode)),
                 };
                 row.push(Cell {
                     ty: f.ty.clone(),
@@ -804,6 +839,254 @@ impl WriteTransaction {
                     Ok(RollbackReceipt { _confirmed: () })
                 } else {
                     Err(TransactionError::ExplicitRollbackFailed)
+                }
+            }
+        }
+    }
+}
+impl From<Error> for MixedFailure {
+    fn from(e: Error) -> Self {
+        Self::LookupResult(e)
+    }
+}
+type MixedResult<T> = std::result::Result<T, MixedError>;
+enum MixedState {
+    Active {
+        connection: Connection,
+        completed: usize,
+    },
+    Failed {
+        completed: usize,
+        failure: MixedFailure,
+        rollback: RollbackCertainty,
+    },
+}
+/// Owns one SERIALIZABLE read-write transaction. Neither the connection nor
+/// arbitrary SQL is exposed. This handle cannot be cloned or used after commit.
+/// ```compile_fail
+/// use xeo_postgres::ReadInsertTransaction;
+/// fn duplicate(t:&ReadInsertTransaction)->ReadInsertTransaction {t.clone()}
+/// ```
+/// ```compile_fail
+/// use xeo_postgres::ReadInsertTransaction;
+/// fn consumed(t:ReadInsertTransaction) {let _=t.commit();let _=t.completed();}
+/// ```
+pub struct ReadInsertTransaction {
+    lookup: xeo_compiler::db::Lookup,
+    insert: Insert,
+    state: MixedState,
+}
+pub fn begin_read_insert(
+    approved: &ApprovedReadInsert,
+    password: &Password,
+) -> MixedResult<ReadInsertTransaction> {
+    let c = Connection::connect_mode(&approved.endpoint, password, "xeo-experimental-read-insert")
+        .map_err(MixedError::Connect)?;
+    let mut begun = false;
+    let result = (|| {
+        c.command(b"BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE\0", b"BEGIN")?;
+        begun = true;
+        if c.status() != PQTRANS_INTRANS {
+            return Err(Error::Begin);
+        }
+        c.transaction_mode(b"off")?;
+        c.check_setting(b"SHOW transaction_isolation\0", b"serializable")?;
+        c.restricted_role(&approved.endpoint)
+    })();
+    if result.is_err() {
+        return Err(MixedError::Begin {
+            cleanup_confirmed: c.rollback(begun).is_ok(),
+        });
+    }
+    Ok(ReadInsertTransaction {
+        lookup: approved.lookup.clone(),
+        insert: approved.insert.clone(),
+        state: MixedState::Active {
+            connection: c,
+            completed: 0,
+        },
+    })
+}
+impl ReadInsertTransaction {
+    pub fn completed(&self) -> usize {
+        match &self.state {
+            MixedState::Active { completed, .. } | MixedState::Failed { completed, .. } => {
+                *completed
+            }
+        }
+    }
+    pub fn rollback_status(&self) -> Option<RollbackCertainty> {
+        match &self.state {
+            MixedState::Active { .. } => None,
+            MixedState::Failed { rollback, .. } => Some(*rollback),
+        }
+    }
+    fn poison(&mut self, failure: MixedFailure) -> MixedError {
+        let completed = self.completed();
+        let old = std::mem::replace(
+            &mut self.state,
+            MixedState::Failed {
+                completed,
+                failure,
+                rollback: RollbackCertainty::Unconfirmed,
+            },
+        );
+        let rollback = match old {
+            MixedState::Active { connection, .. } => confirmed_rollback(&connection),
+            MixedState::Failed {
+                failure, rollback, ..
+            } => {
+                self.state = MixedState::Failed {
+                    completed,
+                    failure,
+                    rollback,
+                };
+                return MixedError::RollbackOnly { failure, rollback };
+            }
+        };
+        self.state = MixedState::Failed {
+            completed,
+            failure,
+            rollback,
+        };
+        MixedError::Operation { failure, rollback }
+    }
+    pub fn lookup_required(&mut self, params: &[TypedValue]) -> MixedResult<TypedValue> {
+        let result = match &self.state {
+            MixedState::Failed {
+                failure, rollback, ..
+            } => {
+                return Err(MixedError::RollbackOnly {
+                    failure: *failure,
+                    rollback: *rollback,
+                })
+            }
+            MixedState::Active {
+                connection,
+                completed,
+            } => (|| {
+                if *completed != 0 {
+                    return Err(MixedFailure::OutOfOrder);
+                }
+                if connection.status() != PQTRANS_INTRANS {
+                    return Err(MixedFailure::InvalidState);
+                }
+                let want = self.lookup.parameters();
+                if params.len() != want.len() {
+                    return Err(MixedFailure::LookupBinding(Error::ParameterCount));
+                }
+                for (p, w) in params.iter().zip(want) {
+                    if p.ty != w.ty {
+                        return Err(MixedFailure::LookupBinding(Error::ParameterType));
+                    }
+                    if !p.value.fits(&w.ty) {
+                        return Err(MixedFailure::LookupBinding(Error::ParameterValue));
+                    }
+                }
+                let mut rows = connection.query_mixed(
+                    &self.lookup.sql(),
+                    want,
+                    self.lookup.projection(),
+                    true,
+                    params,
+                )?;
+                let row = rows.pop().ok_or(MixedFailure::RequiredRowMissing)?;
+                let cell = row
+                    .into_iter()
+                    .next()
+                    .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+                let value = cell
+                    .value
+                    .ok_or(MixedFailure::LookupResult(Error::Decode))?;
+                TypedValue::new(&cell.ty, value).map_err(MixedFailure::LookupResult)
+            })(),
+        };
+        match result {
+            Ok(value) => {
+                if let MixedState::Active { completed, .. } = &mut self.state {
+                    *completed = 1;
+                }
+                Ok(value)
+            }
+            Err(f) => Err(self.poison(f)),
+        }
+    }
+    pub fn insert_next(&mut self, params: &[TypedValue]) -> MixedResult<()> {
+        let result = match &self.state {
+            MixedState::Failed {
+                failure, rollback, ..
+            } => {
+                return Err(MixedError::RollbackOnly {
+                    failure: *failure,
+                    rollback: *rollback,
+                })
+            }
+            MixedState::Active {
+                connection,
+                completed,
+            } => {
+                if *completed != 1 {
+                    Err(MixedFailure::OutOfOrder)
+                } else if connection.status() != PQTRANS_INTRANS {
+                    Err(MixedFailure::InvalidState)
+                } else {
+                    bind_insert(&self.insert, params)
+                        .map_err(MixedFailure::InsertBinding)
+                        .and_then(|bound| connection.insert_mixed(&bound))
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                if let MixedState::Active { completed, .. } = &mut self.state {
+                    *completed = 2;
+                }
+                Ok(())
+            }
+            Err(f) => Err(self.poison(f)),
+        }
+    }
+    pub fn commit(self) -> MixedResult<MixedReceipt> {
+        match self.state {
+            MixedState::Failed {
+                failure, rollback, ..
+            } => Err(MixedError::RollbackOnly { failure, rollback }),
+            MixedState::Active {
+                connection,
+                completed,
+            } => {
+                if completed != 2 {
+                    return Err(MixedError::Incomplete {
+                        completed,
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.status() != PQTRANS_INTRANS {
+                    return Err(MixedError::Operation {
+                        failure: MixedFailure::InvalidState,
+                        rollback: confirmed_rollback(&connection),
+                    });
+                }
+                if connection.command(b"COMMIT\0", b"COMMIT").is_err()
+                    || connection.status() != PQTRANS_IDLE
+                {
+                    let _ = connection.rollback(false);
+                    return Err(MixedError::CommitUnknown);
+                }
+                Ok(MixedReceipt { _confirmed: () })
+            }
+        }
+    }
+    pub fn rollback(self) -> MixedResult<RollbackReceipt> {
+        match self.state {
+            MixedState::Failed {
+                failure, rollback, ..
+            } => Err(MixedError::RollbackOnly { failure, rollback }),
+            MixedState::Active { connection, .. } => {
+                if confirmed_rollback(&connection) == RollbackCertainty::Confirmed {
+                    Ok(RollbackReceipt { _confirmed: () })
+                } else {
+                    Err(MixedError::ExplicitRollbackFailed)
                 }
             }
         }

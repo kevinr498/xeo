@@ -1640,3 +1640,37 @@ fn insert_schema_artifact_v3_transition_and_invalid_source_no_overwrite() {
     assert_eq!(fs::read(&schema).unwrap(), v1);
     assert_eq!(fs::read(&ddl).unwrap(), sql);
 }
+
+#[test]
+fn lookup_schema_artifact_v4_transition() {
+    let d = Dir::new();
+    let src = d.0.join("mixed.xeo");
+    let base = "import std.db @table(\"rows\") model Row{@primary id:Int value:UInt8}";
+    let lookup = "lookup get(p:Int){SELECT value FROM Row WHERE id=:p}";
+    let generate = || cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    let schema = d.0.join("build/mixed.schema.json");
+    let ddl = d.0.join("build/mixed.schema.sql");
+    let report = d.0.join("build/mixed.database.json");
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    let v1 = fs::read(&schema).unwrap();
+    let sql = fs::read(&ddl).unwrap();
+    fs::write(&src, format!("{base} {lookup}")).unwrap();
+    assert!(generate().status.success());
+    let v4 = fs::read(&schema).unwrap();
+    let evidence = fs::read_to_string(&report).unwrap();
+    assert!(String::from_utf8_lossy(&v4).contains("xeo-postgresql-schema-v4"));
+    assert_eq!(field(&evidence, "schema_sha256"), hash(&schema));
+    assert_eq!(fs::read(&ddl).unwrap(), sql);
+    fs::write(
+        &src,
+        format!("{base} lookup wrong(p:Int){{SELECT id,value FROM Row WHERE id=:p}}"),
+    )
+    .unwrap();
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v4);
+    assert_eq!(fs::read_to_string(&report).unwrap(), evidence);
+    fs::write(&src, base).unwrap();
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v1);
+}

@@ -149,6 +149,7 @@ pub struct Schema {
     models: Vec<Model>,
     queries: Vec<Query>,
     inserts: Vec<Insert>,
+    lookups: Vec<Lookup>,
 }
 /// Immutable, compiler-validated INSERT plan. No public constructor or
 /// mutation of approved names, fields, parameters or SQL.
@@ -242,8 +243,35 @@ impl Query {
         sql
     }
 }
+/// A sealed SELECT plan authorized only in a mixed read-write transaction.
+#[derive(Debug, Clone)]
+pub struct Lookup(Query);
+impl Lookup {
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+    pub fn sql(&self) -> String {
+        self.0.sql()
+    }
+    pub fn parameters(&self) -> &[QueryParameter] {
+        &self.0.parameters
+    }
+    pub fn projection(&self) -> &[Field] {
+        &self.0.projection
+    }
+    pub fn predicates(&self) -> &[(String, usize)] {
+        &self.0.predicates
+    }
+    pub fn model(&self) -> &str {
+        &self.0.model
+    }
+    pub fn table(&self) -> &str {
+        &self.0.table
+    }
+}
 #[derive(Debug)]
 struct RawQuery {
+    lookup: bool,
     name: String,
     params: Vec<(String, String)>,
     projection: Vec<String>,
@@ -458,7 +486,16 @@ impl Parser {
                     ));
                 }
                 self.eat(&T::Semi);
-            } else if matches!(&self.current().kind, T::Ident(n) if n == "query") {
+            } else if matches!(&self.current().kind, T::Ident(n) if n == "query" || n == "lookup") {
+                if (write || application)
+                    && matches!(&self.current().kind,T::Ident(n) if n=="lookup")
+                {
+                    return Err(err(
+                        "DB-015",
+                        "lookup declarations are schema-only in this release",
+                        self.current().span.clone(),
+                    ));
+                }
                 if write {
                     return Err(err(
                         "DB-012",
@@ -780,7 +817,8 @@ impl Parser {
         })
     }
     fn query(&mut self) -> Result<RawQuery> {
-        let span = self.keyword("query")?;
+        let lookup = matches!(&self.current().kind,T::Ident(n) if n=="lookup");
+        let span = self.keyword(if lookup { "lookup" } else { "query" })?;
         let (name, _) = self.ident()?;
         self.expect(&T::LParen, "'('")?;
         let mut params = Vec::new();
@@ -830,6 +868,7 @@ impl Parser {
         }
         self.expect(&T::RBrace, "'}'")?;
         Ok(RawQuery {
+            lookup,
             name,
             params,
             projection,
@@ -1067,6 +1106,7 @@ fn resolve(
     }
     models.sort_by(|a, b| a.table.cmp(&b.table));
     let mut queries = Vec::new();
+    let mut lookups = Vec::new();
     for raw in raw_queries {
         let fail = |message: String| err("DB-007", message, raw.span.clone());
         if !logical_name(&raw.name) || !names.insert(raw.name.clone()) {
@@ -1145,7 +1185,15 @@ fn resolve(
         if used.len() != parameters.len() {
             return Err(fail("every declared query parameter must be used".into()));
         }
-        queries.push(Query {
+        if raw.lookup
+            && (parameters.len() != 1
+                || projection.len() != 1
+                || projection[0].nullable
+                || !at_most_one)
+        {
+            return Err(fail("lookup requires exactly one nonnullable parameter and scalar projection and at-most-one cardinality".into()));
+        }
+        let query = Query {
             name: raw.name,
             model: model.name.clone(),
             table: model.table.clone(),
@@ -1153,9 +1201,15 @@ fn resolve(
             projection,
             predicates,
             at_most_one,
-        });
+        };
+        if raw.lookup {
+            lookups.push(Lookup(query));
+        } else {
+            queries.push(query);
+        }
     }
     queries.sort_by(|a, b| a.name.cmp(&b.name));
+    lookups.sort_by(|a, b| a.name().cmp(b.name()));
     let mut inserts = Vec::new();
     for raw in raw_inserts {
         let fail = |message: String| err("DB-011", message, raw.span.clone());
@@ -1254,6 +1308,7 @@ fn resolve(
         models,
         queries,
         inserts,
+        lookups,
     })
 }
 fn quote(name: &str) -> String {
@@ -1274,6 +1329,9 @@ impl Schema {
     }
     pub fn queries(&self) -> &[Query] {
         &self.queries
+    }
+    pub fn lookups(&self) -> &[Lookup] {
+        &self.lookups
     }
     pub fn inserts(&self) -> &[Insert] {
         &self.inserts
@@ -1383,21 +1441,66 @@ impl Schema {
         }
         json.push_str(&model_rows.join(",\n"));
         json.push_str("\n  ]");
+        let query_json = |q: &Query| {
+            let ty_json = |ty: &LogicalType| {
+                let nominal = ty
+                    .nominal
+                    .as_ref()
+                    .map(|n| format!("\"{n}\""))
+                    .unwrap_or("null".into());
+                let bounds = if let Scalar::Integer(i) = ty.scalar {
+                    format!(
+                        "{{\"min\": \"{}\", \"max\": \"{}\", \"integral\": true}}",
+                        i.min(),
+                        i.max()
+                    )
+                } else {
+                    "null".into()
+                };
+                format!("\"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"postgres_oid\": {}, \"integer_bounds\": {bounds}",ty.name(),ty.scalar.logical_name(),ty.scalar.postgres_type(),ty.scalar.postgres_oid())
+            };
+            let params = q
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    format!(
+                        "{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": false}}",
+                        p.name,
+                        i + 1,
+                        ty_json(&p.ty)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let projection = q
+                .projection
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    format!(
+                        "{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": {}}}",
+                        f.name,
+                        i + 1,
+                        ty_json(&f.ty),
+                        f.nullable
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let predicates = q
+                .predicates
+                .iter()
+                .map(|(f, p)| format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = q.sql().replace('\\', "\\\\").replace('"', "\\\"");
+            format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"projection\": [{projection}], \"predicates\": [{predicates}], \"cardinality\": \"{}\", \"requires_transaction\": true, \"read_only_transaction_required\": true, \"required_capability\": \"Read\", \"execution_supported\": false}}",q.name,q.model,q.table,if q.at_most_one {"at_most_one"} else {"many"})
+        };
         if !self.queries.is_empty() {
             json = json.replacen("xeo-postgresql-schema-v1", "xeo-postgresql-schema-v2", 1);
             json.push_str(",\n  \"queries\": [\n");
-            let rows = self.queries.iter().map(|q| {
-                let ty_json = |ty: &LogicalType| {
-                    let nominal = ty.nominal.as_ref().map(|n|format!("\"{n}\"")).unwrap_or("null".into());
-                    let bounds = if let Scalar::Integer(i) = ty.scalar {format!("{{\"min\": \"{}\", \"max\": \"{}\", \"integral\": true}}",i.min(),i.max())} else {"null".into()};
-                    format!("\"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"postgres_oid\": {}, \"integer_bounds\": {bounds}",ty.name(),ty.scalar.logical_name(),ty.scalar.postgres_type(),ty.scalar.postgres_oid())
-                };
-                let params = q.parameters.iter().enumerate().map(|(i,p)|format!("{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": false}}",p.name,i+1,ty_json(&p.ty))).collect::<Vec<_>>().join(", ");
-                let projection = q.projection.iter().enumerate().map(|(i,f)|format!("{{\"name\": \"{}\", \"position\": {}, {}, \"nullable\": {}}}",f.name,i+1,ty_json(&f.ty),f.nullable)).collect::<Vec<_>>().join(", ");
-                let predicates = q.predicates.iter().map(|(f,p)|format!("{{\"field\": \"{f}\", \"parameter_position\": {p}}}")).collect::<Vec<_>>().join(", ");
-                let sql = q.sql().replace('\\', "\\\\").replace('"', "\\\"");
-                format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"projection\": [{projection}], \"predicates\": [{predicates}], \"cardinality\": \"{}\", \"requires_transaction\": true, \"read_only_transaction_required\": true, \"required_capability\": \"Read\", \"execution_supported\": false}}",q.name,q.model,q.table,if q.at_most_one {"at_most_one"} else {"many"})
-            }).collect::<Vec<_>>();
+            let rows = self.queries.iter().map(query_json).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
         }
@@ -1422,6 +1525,21 @@ impl Schema {
                 let sql=q.sql().replace('\\',"\\\\").replace('"',"\\\"");
                 format!("    {{\"name\": \"{}\", \"model\": \"{}\", \"table\": \"{}\", \"sql\": \"{sql}\", \"parameters\": [{params}], \"bindings\": [{bindings}], \"expected_affected_rows\": 1, \"requires_transaction\": true, \"read_write_transaction_required\": true, \"required_capability\": \"Insert\", \"execution_supported\": false}}",q.name,q.model,q.table)
             }).collect::<Vec<_>>();
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n  ]");
+        }
+        if !self.lookups.is_empty() {
+            for old in [
+                "xeo-postgresql-schema-v1",
+                "xeo-postgresql-schema-v2",
+                "xeo-postgresql-schema-v3",
+            ] {
+                json = json.replacen(old, "xeo-postgresql-schema-v4", 1);
+            }
+            json.push_str(",\n  \"lookups\": [\n");
+            let rows=self.lookups.iter().map(|p| query_json(&p.0)
+              .replace("\"read_only_transaction_required\": true","\"read_only_transaction_required\": false, \"read_write_transaction_required\": true")
+              .replace("\"required_capability\": \"Read\"","\"required_capability\": \"Lookup\"")).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
         }
