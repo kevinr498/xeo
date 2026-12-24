@@ -141,13 +141,17 @@ impl TenantPool {
             .secure_idle_identity(&self.0.approved.endpoint)
             .map_err(|e| PoolError::Transaction(PlanError::Connect(e)))?;
 
-        begin_serializable_on(lease.connection(), &self.0.approved.endpoint).map_err(|e| {
-            PoolError::Transaction(match e {
-                MixedError::Connect(e) => PlanError::Connect(e),
-                MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
-                _ => unreachable!("private begin error"),
-            })
-        })?;
+        begin_serializable_on(lease.connection(), &self.0.approved.endpoint, false).map_err(
+            |e| {
+                PoolError::Transaction(match e {
+                    MixedError::Connect(e) => PlanError::Connect(e),
+                    MixedError::Begin { cleanup_confirmed } => {
+                        PlanError::Begin { cleanup_confirmed }
+                    }
+                    _ => unreachable!("private begin error"),
+                })
+            },
+        )?;
         finish_tenant_begin(PlanConnection::Pooled(lease), &self.0.approved)
             .map_err(PoolError::Transaction)
     }

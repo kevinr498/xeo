@@ -37,6 +37,7 @@ db="xeo_plan_test_"+secrets.token_hex(6)
 assert re.fullmatch(r"xeo_plan_test_[0-9a-f]{12}",db)
 record("plan-disposable-db-created",pg("postgres","CREATE DATABASE "+db).returncode==0)
 try:
+    record("plan-ordinary-application-public-TEMP-revoked",pg(db,f"REVOKE TEMP ON DATABASE {db} FROM PUBLIC").returncode==0)
     with tempfile.TemporaryDirectory(prefix="xeo-plan-") as tmp:
         stage=pathlib.Path(tmp)
         source=stage/"ledger.xeo"

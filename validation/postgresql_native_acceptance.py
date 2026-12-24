@@ -53,6 +53,7 @@ db = "xeo_native_test_" + secrets.token_hex(6)
 assert re.fullmatch(r"xeo_native_test_[0-9a-f]{12}", db)
 record("disposable-db-created", pg("postgres", "CREATE DATABASE " + db).returncode == 0)
 try:
+    record("native-ordinary-application-public-TEMP-revoked",pg(db,f"REVOKE TEMP ON DATABASE {db} FROM PUBLIC").returncode==0)
     seed = """CREATE TABLE public.native_rows(id int PRIMARY KEY,rating smallint NOT NULL);
     INSERT INTO public.native_rows VALUES (7,42),(8,256);
     CREATE TABLE public.native_signed(id bigint PRIMARY KEY,rating smallint NOT NULL);

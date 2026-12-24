@@ -329,6 +329,13 @@ impl Connection {
         }
         Ok(())
     }
+    // Ordinary application roles have no DDL/ownership authority. This is
+    // not a complete grant inventory or proof of hostile-admin resistance;
+    // exact declared statements still come from sealed compiler plans.
+    fn application_role(&self, approved: &ApprovedLoopback) -> Result<()> {
+        self.restricted_role(approved)?;
+        application_role::verify(self, approved)
+    }
     fn insert(&self, bound: &BoundInsert) -> std::result::Result<(), WriteReason> {
         self.insert_mixed(bound).map_err(|e| match e {
             MixedFailure::InsertStatement(r) => r,
@@ -532,7 +539,7 @@ pub fn read(
             return Err(Error::Begin);
         }
         c.read_only()?;
-        c.restricted_role(approved)?;
+        c.application_role(approved)?;
         c.query(q, params)
     })();
     match work {
@@ -627,7 +634,7 @@ pub fn write_pair(
             return Err(WriteError::Begin);
         }
         c.transaction_mode(b"off").map_err(|_| WriteError::Begin)?;
-        c.restricted_role(&approved.endpoint)
+        c.application_role(&approved.endpoint)
             .map_err(|_| WriteError::Begin)?;
         stage = WriteStage::First;
         c.insert(&first)
@@ -716,7 +723,7 @@ pub fn begin_write(
             return Err(Error::Begin);
         }
         c.transaction_mode(b"off")?;
-        c.restricted_role(&approved.endpoint)?;
+        c.application_role(&approved.endpoint)?;
         Ok(())
     })();
     if result.is_err() {
@@ -948,13 +955,18 @@ fn begin_serializable(
     endpoint: &ApprovedLoopback,
     password: &Password,
     application_name: &str,
+    ordinary_application: bool,
 ) -> MixedResult<Connection> {
     let c = Connection::connect_mode(endpoint, password, application_name)
         .map_err(MixedError::Connect)?;
-    begin_serializable_on(&c, endpoint)?;
+    begin_serializable_on(&c, endpoint, ordinary_application)?;
     Ok(c)
 }
-fn begin_serializable_on(c: &Connection, endpoint: &ApprovedLoopback) -> MixedResult<()> {
+fn begin_serializable_on(
+    c: &Connection,
+    endpoint: &ApprovedLoopback,
+    ordinary_application: bool,
+) -> MixedResult<()> {
     let mut begun = false;
     let result = (|| {
         c.command(b"BEGIN ISOLATION LEVEL SERIALIZABLE READ WRITE\0", b"BEGIN")?;
@@ -964,7 +976,11 @@ fn begin_serializable_on(c: &Connection, endpoint: &ApprovedLoopback) -> MixedRe
         }
         c.transaction_mode(b"off")?;
         c.check_setting(b"SHOW transaction_isolation\0", b"serializable")?;
-        c.restricted_role(endpoint)
+        if ordinary_application {
+            c.application_role(endpoint)
+        } else {
+            c.restricted_role(endpoint)
+        }
     })();
     if result.is_err() {
         return Err(MixedError::Begin {
@@ -978,7 +994,12 @@ pub fn begin_read_insert(
     approved: &ApprovedReadInsert,
     password: &Password,
 ) -> MixedResult<ReadInsertTransaction> {
-    let c = begin_serializable(&approved.endpoint, password, "xeo-experimental-read-insert")?;
+    let c = begin_serializable(
+        &approved.endpoint,
+        password,
+        "xeo-experimental-read-insert",
+        true,
+    )?;
     Ok(ReadInsertTransaction {
         lookup: approved.lookup.clone(),
         insert: approved.insert.clone(),
@@ -1206,6 +1227,7 @@ pub fn begin_transaction_plan(
         &approved.endpoint,
         password,
         "xeo-experimental-transaction-plan",
+        true,
     )
     .map_err(|e| match e {
         MixedError::Connect(e) => PlanError::Connect(e),
@@ -1500,12 +1522,17 @@ pub fn begin_tenant_plan(
     approved: &ApprovedTenantPlan,
     password: &Password,
 ) -> PlanResult<TenantTransactionPlan> {
-    let c = begin_serializable(&approved.endpoint, password, "xeo-experimental-tenant-plan")
-        .map_err(|e| match e {
-            MixedError::Connect(e) => PlanError::Connect(e),
-            MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
-            _ => unreachable!(),
-        })?;
+    let c = begin_serializable(
+        &approved.endpoint,
+        password,
+        "xeo-experimental-tenant-plan",
+        false,
+    )
+    .map_err(|e| match e {
+        MixedError::Connect(e) => PlanError::Connect(e),
+        MixedError::Begin { cleanup_confirmed } => PlanError::Begin { cleanup_confirmed },
+        _ => unreachable!(),
+    })?;
     finish_tenant_begin(PlanConnection::Direct(c), approved)
 }
 fn finish_tenant_begin(
@@ -1724,3 +1751,6 @@ pub use migration::{
     migrate, migration_status, ApprovedMigration, MigrationError, MigrationFailure,
     MigrationReceipt,
 };
+
+#[path = "application_role.rs"]
+mod application_role;

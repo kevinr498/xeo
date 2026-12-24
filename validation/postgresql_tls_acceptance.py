@@ -57,6 +57,7 @@ db = "xeo_tls_test_" + secrets.token_hex(6)
 assert re.fullmatch(r"xeo_tls_test_[0-9a-f]{12}", db)
 record("fixture-database-created", pg("postgres", "CREATE DATABASE " + db).returncode == 0)
 try:
+    record("tls-ordinary-application-public-TEMP-revoked",pg(db,f"REVOKE TEMP ON DATABASE {db} FROM PUBLIC").returncode==0)
     with tempfile.TemporaryDirectory(prefix="xeo-tls-") as tmp:
         source = pathlib.Path(tmp) / "billing.xeo"
         source.write_bytes((root / "examples/postgresql_queries/billing.xeo").read_bytes())

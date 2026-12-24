@@ -38,6 +38,7 @@ db="xeo_native_plan_"+secrets.token_hex(6)
 assert re.fullmatch(r"xeo_native_plan_[0-9a-f]{12}",db)
 record("native-plan-disposable-db-created",pg("postgres","CREATE DATABASE "+db).returncode==0)
 try:
+    record("native_plan-ordinary-application-public-TEMP-revoked",pg(db,f"REVOKE TEMP ON DATABASE {db} FROM PUBLIC").returncode==0)
     with tempfile.TemporaryDirectory(prefix="xeo-native-plan-") as tmp:
         stage=pathlib.Path(tmp);schema=stage/"ledger.xeo"
         defs=(root/"examples/postgresql_transaction_plan/ledger.xeo").read_text()
