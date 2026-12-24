@@ -26,7 +26,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0,"prior_arm_arena_exact_artifacts":0,"exception_value_programs":0,"exception_trap_programs":0,"exception_rejections":0,"finally_value_programs":0,"finally_trap_programs":0,"finally_rejections":0,"prior_arm_exception_exact_artifacts":0,"prior_arm_finally_exact_artifacts":0,"unwind_value_programs":0,"unwind_trap_programs":0,"unwind_rejections":0,"listener_elf_regions_verified":0,"listener_value_programs":0,"listener_runtime_failures":0,"listener_rejections":0,"listener_live_mapping_checks":0,"prior_x86_listener_exact_artifacts":0,"prior_arm_unwind_exact_artifacts":0,"prior_arm_raw_listener_exact_artifacts":0,"prior_x86_http_exact_artifacts":0,"http_elf_regions_verified":0,"http_value_programs":0,"http_bad_requests":0,"http_runtime_failures":0,"http_source_rejections":0,"http_live_mapping_checks":0,"http_x86_request_oracles":0,"asset_elf_regions_verified":0,"asset_value_programs":0,"asset_bad_requests":0,"asset_source_rejections":0,"asset_live_mapping_checks":0,"asset_x86_request_oracles":0,"prior_x86_asset_exact_artifacts":0,"prior_arm_http_exact_artifacts":0,"many_elf_regions_verified":0,"many_programs":0,"many_accepted_clients":0,"many_valid_clients":0,"many_failed_clients":0,"many_source_rejections":0,"many_live_mapping_checks":0,"many_x86_request_oracles":0,"prior_x86_many_exact_artifacts":0,"prior_arm_asset_exact_artifacts":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -1342,11 +1342,11 @@ def unwind_corpus(f):
     f.program("fn main(){try{let a=allocate(1)}finally{drop(allocate(2))}}",stdout=False,arena=True,exceptions=True,finalizers=True,repeat=True)
     STATS["unwind_value_programs"]+=1
 
-def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
+def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None,budget=None):
     b=exe.read_bytes(); payload=payload.encode()
     original=payload
     if http:payload=b"HTTP/1.1 200 OK\r\nContent-Type: text/"+(b"html" if asset else b"plain")+b"; charset=utf-8\r\nContent-Length: "+str(len(original)).encode()+b"\r\nConnection: close\r\n\r\n"+original
-    state_size=6680 if http else 24
+    state_size=6688 if budget is not None else 6680 if http else 24
     assert b[:7]==b"\x7fELF\x02\x01\x01"
     typ,machine,ver,entry,phoff,_,flags,ehsize,phsize,phnum=struct.unpack_from("<HHIQQQIHHH",b,16)
     assert (typ,machine,ver,ehsize,phsize,phnum)==(2,183,1,64,56,3) and not entry%4
@@ -1373,15 +1373,17 @@ def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
         if fl&3==3:
             assert (k,fl,align)==(8,3,65536);rw.append((va,size))
     assert rw==[(state,state_size)]
-    magic=bytes([255,0,88,69,79,45,65,54,52,45,72,84,84,80,254,1] if http else [255,0,88,69,79,45,65,54,52,45,78,69,84,0,254,1])
+    magic=bytes([255,0,88,69,79,45,65,54,52,45,77,65,78,89,254,1] if budget is not None else [255,0,88,69,79,45,65,54,52,45,72,84,84,80,254,1] if http else [255,0,88,69,79,45,65,54,52,45,78,69,84,0,254,1])
     found=[]
     for va,seg in ro:
         pos=seg.find(magic)
         while pos>=0:
             assert (va+pos)%8==0
-            found.append(struct.unpack_from("<QQQ" if http else "<QQ",seg,pos+16));pos=seg.find(magic,pos+1)
+            found.append(struct.unpack_from("<QQQQ" if budget is not None else "<QQQ" if http else "<QQ",seg,pos+16));pos=seg.find(magic,pos+1)
     assert len(found)==1
     addr,ptr,*grammar=found[0]
+    if budget is not None:
+        assert grammar.pop()==budget
     def read(p,n):
         matches=[seg[p-va:p-va+n] for va,seg in ro if va<=p and p+n<=va+len(seg)]
         assert len(matches)==1;return matches[0]
@@ -1395,6 +1397,7 @@ def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
     code=[(0x20,0,0,4),(0x15,1,0,AUDIT_AARCH64),(0x06,0,0,KILL),(0x20,0,0,0)]
     calls=[(93,[]),(73,[state,1,state+8,0,0]),(242,[3,0,0,0x80800])]
     calls+=([(207,[4,state+4120,512,0,0,0]),(206,[4,state+4632,None,0x4000,0,0])] if http else [(206,[4,ptr,len(payload),0x4000,0,0])])
+    if budget is not None:calls.append((57,[4]))
     for nr,args in calls:
         code.append((0x15,0,sum(8 if arg is None else 6 for arg in args)+1,nr))
         for j,arg in enumerate(args):
@@ -1418,8 +1421,8 @@ def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
         doc=json.loads(Path(f"{exe}.{suffix}.json").read_text())
         assert doc["target"]=="linux-aarch64" and doc["executable_sha256"]==sha(b);results[suffix]=doc
     r=results["security"]
-    assert r["profile"]==("loopback-http-asset-v1" if asset else "loopback-http-literal-v1" if http else "loopback-listener-v1") and r["manifest_inbound_tcp_approved"]==r["inbound_tcp_ports"]==[port]
-    assert r["inbound_bind_address"]=="127.0.0.1" and r["connection_budget"]==1 and r["payload_bytes"]==len(original)
+    assert r["profile"]==("loopback-http-asset-sequential-v1" if budget is not None else "loopback-http-asset-v1" if asset else "loopback-http-literal-v1" if http else "loopback-listener-v1") and r["manifest_inbound_tcp_approved"]==r["inbound_tcp_ports"]==[port]
+    assert r["inbound_bind_address"]=="127.0.0.1" and r["connection_budget"]==(budget if budget is not None else 1) and r["payload_bytes"]==len(original)
     if http:
         assert r["http_response_bytes"]==len(payload) and r["http_request_bytes_max"]==4096
         assert r["http_recv_chunk_bytes"]==512 and r["http_send_chunk_bytes"]==2048
@@ -1437,9 +1440,13 @@ def inspect_listener(exe,source,manifest,port,payload,http=False,asset=None):
         assert expected in results["sbom"]["components"]
         evidence=b"XEO_EMBEDDED_ASSET_V1\0"+asset.encode()+b"\0"+str(len(original)).encode()+b"\0"+sha(original).encode()+b"\0"
         assert any(evidence in seg for _,seg in ro)
-        assert any(b"XEO_CAPABILITY_POLICY_V1\0" in seg and r["effective_manifest_sha256"].encode() in seg and b"network.inbound.protocol=http-asset-one-shot-v1" in seg for _,seg in ro)
+        protocol=b"network.inbound.protocol=http-asset-sequential-v1" if budget is not None else b"network.inbound.protocol=http-asset-one-shot-v1"
+        assert any(b"XEO_CAPABILITY_POLICY_V1\0" in seg and r["effective_manifest_sha256"].encode() in seg and protocol in seg for _,seg in ro)
+        if budget is not None:
+            assert r["listener_close_failure_exit"]==77 and r["client_scratch_bytes_zeroed_before_reaccept"]==6656
+            assert results["provenance"]["connection_budget"]==budget and "close(fd=4)" in r["post_startup_syscalls"]
         assert "stable trusted build tree" in " ".join(r["limitations"])
-    STATS["arm_elf_built_and_inspected"]+=1;STATS["asset_elf_regions_verified" if asset else "http_elf_regions_verified" if http else "listener_elf_regions_verified"]+=1
+    STATS["arm_elf_built_and_inspected"]+=1;STATS["many_elf_regions_verified" if budget is not None else "asset_elf_regions_verified" if asset else "http_elf_regions_verified" if http else "listener_elf_regions_verified"]+=1
     return state
 
 def listener_corpus(f):
@@ -1648,7 +1655,6 @@ def http_corpus(f):
         ('import std.web fn main(){web.serve(18082,"x")}',mf),
         ('import std.web fn main(){web.serve(18081,"")}',mf),
         ('import std.web fn main(){web.serve(18081,"'+("a"*1025)+'")}',mf),
-        ('import std.web fn main(){web.serveAssetMany(18081,"index.html",2)}',mf),
         ('import std.web fn main(){web.serveSite(18081,2,"a.html","b.css","c.js")}',mf),
         ('import std.web import std.net fn main(){web.serve(18081,"x")}',mf),
         ('import std.web import std.io fn main(){web.serve(18081,"x")}',mf),
@@ -1736,7 +1742,7 @@ def asset_corpus(f):
             STATS["asset_x86_request_oracles"]+=1
     # Both build and check reject unsafe/missing sources before output
     # replacement. Test regular single-link, symlink, hardlink and FIFO.
-    for mode in ["missing","symlink","hardlink","fifo","directory","empty","invalid_utf8","oversize","traversal","absolute","nested","extension","empty_stem","long_name","port_mismatch","many","site"]:
+    for mode in ["missing","symlink","hardlink","fifo","directory","empty","invalid_utf8","oversize","traversal","absolute","nested","extension","empty_stem","long_name","port_mismatch","site"]:
         d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";asset=d/"index.html";old=d/"old"
         name={"traversal":"../index.html","absolute":"/index.html","nested":"dir/index.html","extension":"index.htm","empty_stem":".html","long_name":"x"*60+".html"}.get(mode,"index.html")
         p=18082
@@ -1763,6 +1769,117 @@ def asset_corpus(f):
     assert proc([f.xeo,"build","--target","linux-aarch64",src,"-o",asset]).returncode!=0
     assert asset.read_text()=="<p>unchanged</p>"
     STATS["asset_source_rejections"]+=1;STATS["rejections"]+=1
+
+def many_corpus(f):
+    good=b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    bad=b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    idle=b"GET / HTTP/1.1\r\n"
+    cl=b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+    max_body="é\0abc\r\n"*2048
+    cases=[
+        ("one",1,"<p>one</p>",[(good,0)],0),
+        ("bad_then_good",2,"<p>two</p>",[(bad,76),(good,0)],76),
+        ("good_then_bad",2,"<p>two</p>",[(good,0),(bad,76)],76),
+        ("idle_then_good",2,"<p>timeout</p>",[(idle,75),(good,0)],75),
+        ("bad_idle_good",3,"<p>first</p>",[(bad,76),(idle,75),(good,0)],76),
+        ("idle_bad_good",3,"<p>first</p>",[(idle,75),(bad,76),(good,0)],75),
+        ("sixteen",16,"<p>budget</p>",[(good,0),(cl,76)]*8,76),
+        ("max_body",2,max_body,[(good,0),(good,0)],0),
+        ("preaccept_timeout",2,"<p>accept wait</p>",[(bad,76)],75),
+        ("all_bad",2,"<p>never</p>",[(cl,76),(bad,76)],76),
+    ]
+    oracle=getattr(f,"http_x86_oracle",None)
+    def port():
+        if not(f.native or oracle):return 18083
+        with socket.socket() as s:s.bind(("127.0.0.1",0));return s.getsockname()[1]
+    def exchange(exe,p,budget,body,clients,code,state=None):
+        child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+3
+            while True:
+                assert child.poll() is None,"sequential listener prematurely exited"
+                try:
+                    link=os.readlink(f"/proc/{child.pid}/fd/3");inode=link.removeprefix("socket:[").removesuffix("]")
+                    rows=Path("/proc/net/tcp").read_text().splitlines()[1:]
+                    ready=[r.split() for r in rows if r.split()[9]==inode and r.split()[3]=="0A"]
+                    if ready:
+                        assert len(ready)==1 and ready[0][1]==f"0100007F:{p:04X}"
+                        st=Path(f"/proc/{child.pid}/status").read_text()
+                        if "NoNewPrivs:\t1" in st and "Seccomp:\t2" in st:break
+                except FileNotFoundError:pass
+                assert time.monotonic()<deadline;time.sleep(.01)
+            if state is not None:
+                wanted=[]
+                for line in Path(f"/proc/{child.pid}/maps").read_text().splitlines():
+                    region,perms,*_=line.split();lo,hi=(int(x,16) for x in region.split("-"))
+                    if lo<=state and hi>=state+6688:wanted.append(perms)
+                assert wanted==["rw-p"];STATS["many_live_mapping_checks"]+=1
+            body_bytes=body.encode()
+            response=b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "+str(len(body_bytes)).encode()+b"\r\nConnection: close\r\n\r\n"+body_bytes
+            for i,(q,status) in enumerate(clients):
+                chunks=[]
+                with socket.create_connection(("127.0.0.1",p),timeout=3) as c:
+                    c.sendall(q)
+                    if status!=75:c.shutdown(socket.SHUT_WR)
+                    c.settimeout(5)
+                    try:
+                        while True:
+                            data=c.recv(8192)
+                            if not data:break
+                            chunks.append(data)
+                    except ConnectionResetError:assert status!=0
+                assert b"".join(chunks)==(response if status==0 else b""),(i,status,chunks)
+                # Exactly one listener fd remains before the next client.
+                if i+1<budget:
+                    deadline=time.monotonic()+2
+                    while True:
+                        assert child.poll() is None,"budget ended early"
+                        if sorted(os.listdir(f"/proc/{child.pid}/fd"))==["0","1","2","3"]:
+                            assert os.readlink(f"/proc/{child.pid}/fd/3")==link
+                            break
+                        assert time.monotonic()<deadline,"accepted fd4 was not closed";time.sleep(.005)
+            out,err=child.communicate(timeout=8)
+            assert (child.returncode,out,err)==(code,b"",b""),(code,child.returncode,out,err)
+            with socket.socket() as probe:
+                probe.settimeout(.5);assert probe.connect_ex(("127.0.0.1",p))!=0
+        finally:
+            if child.poll() is None:child.kill();child.communicate()
+    for label,budget,body,clients,code in cases:
+        p=port();d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";asset=d/"index.html"
+        src.write_text(f'import std.web fn main(){{web.serveAssetMany({p},"index.html",{budget})}}')
+        mf.write_text(f'[security]\ndefault="deny"\n[network.inbound]\ntcp=[{p}]\n');asset.write_bytes(body.encode())
+        ok([f.xeo,"check","--target","linux-aarch64",src])
+        ok([f.xeoc,"--target","linux-aarch64",src] if label=="one" else [f.xeo,"build","--target","linux-aarch64",src])
+        exe=d/"build/linux-aarch64/serve";state=inspect_listener(exe,src,mf,p,body,http=True,asset="index.html",budget=budget)
+        if oracle:
+            old=d/"old";ok([oracle,"build",src,"-o",old])
+        if label=="max_body":asset.unlink()
+        STATS["many_programs"]+=1
+        STATS["many_accepted_clients"]+=len(clients)
+        STATS["many_valid_clients"]+=sum(status==0 for _,status in clients)
+        STATS["many_failed_clients"]+=sum(status!=0 for _,status in clients)
+        if f.native:
+            exchange(exe,p,budget,body,clients,code,state if label=="sixteen" else None)
+            STATS["native_programs_executed"]+=1
+        elif oracle:
+            exchange(old,p,budget,body,clients,code)
+            STATS["many_x86_request_oracles"]+=1
+    for source in [
+        'import std.web fn main(){web.serveAssetMany(18083,"index.html",0)}',
+        'import std.web fn main(){web.serveAssetMany(18083,"index.html",17)}',
+        'import std.web fn main(){web.serveAssetMany(18083,"index.html",1+1)}',
+        'import std.web fn main(){web.serveAssetMany(18083,"../index.html",2)}',
+        'import std.web fn main(){web.serveAssetMany(18084,"index.html",2)}',
+        'import std.web fn main(){web.serveSite(18083,2,"index.html","b.css","c.js")}',
+        'import std.web fn main(){let n=2 web.serveAssetMany(18083,"index.html",n)}',
+    ]:
+        d=f.folder();src=d/"serve.xeo";mf=d/"xeo.toml";old=d/"old";asset=d/"index.html"
+        src.write_text(source);mf.write_text('[security]\ndefault="deny"\n[network.inbound]\ntcp=[18083]\n')
+        asset.write_text("<p>test</p>");old.write_bytes(b"previous")
+        for args in [[f.xeo,"check","--target","linux-aarch64",src],[f.xeo,"build","--target","linux-aarch64",src,"-o",old]]:
+            assert proc(args).returncode!=0
+            assert old.read_bytes()==b"previous"
+        STATS["many_source_rejections"]+=1;STATS["rejections"]+=1
 
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
@@ -1813,6 +1930,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     listener_corpus(f)
     http_corpus(f)
     asset_corpus(f)
+    many_corpus(f)
     for name in ("finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
@@ -1864,7 +1982,7 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
         STATS["rejections"]+=1
 
 def x86_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","enum.xeo","nominal.xeo","arena.xeo","exceptions.xeo","manifest_console/hello.xeo","finite_requires/verified.xeo","fixed_arrays.xeo","owned_heap/main.xeo","optional_result.xeo","generic_aggregates.xeo","borrowing.xeo","ownership.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo","sequential_html/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file():shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
@@ -1880,12 +1998,14 @@ def x86_compare(f,baseline):
         if name=="loopback/serve.xeo":STATS["prior_x86_listener_exact_artifacts"]+=1
         if name=="http_loopback/serve.xeo":STATS["prior_x86_http_exact_artifacts"]+=1
         if name=="embedded_html/serve.xeo":STATS["prior_x86_asset_exact_artifacts"]+=1
+        if name=="sequential_html/serve.xeo":STATS["prior_x86_many_exact_artifacts"]+=1
 
 def prior_arm_pure_compare(f,baseline):
-    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo"):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","arena.xeo","exceptions.xeo","finally.xeo","exception_cleanup.xeo","manifest_console/hello.xeo","loopback/serve.xeo","http_loopback/serve.xeo","embedded_html/serve.xeo"):
         source=ROOT/"examples"/name
         d=f.folder();src=d/source.name;shutil.copyfile(source,src)
         if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
+        if (source.parent/"index.html").is_file():shutil.copyfile(source.parent/"index.html",d/"index.html")
         old=d/"old-arm";new=d/"new-arm"
         ok([baseline,"build","--target","linux-aarch64",src,"-o",old])
         ok([f.xeo,"build","--target","linux-aarch64",src,"-o",new])
@@ -1893,7 +2013,7 @@ def prior_arm_pure_compare(f,baseline):
         # bytes and sidecars, not merely the same stdout.
         for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
             assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
-        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
+        STATS["prior_arm_arena_exact_artifacts" if name=="arena.xeo" else "prior_arm_exception_exact_artifacts" if name=="exceptions.xeo" else "prior_arm_finally_exact_artifacts" if name=="finally.xeo" else "prior_arm_unwind_exact_artifacts" if name=="exception_cleanup.xeo" else "prior_arm_raw_listener_exact_artifacts" if name=="loopback/serve.xeo" else "prior_arm_http_exact_artifacts" if name=="http_loopback/serve.xeo" else "prior_arm_asset_exact_artifacts" if name=="embedded_html/serve.xeo" else "prior_arm_pure_exact_artifacts"]+=1
 
 def main():
     p=argparse.ArgumentParser()

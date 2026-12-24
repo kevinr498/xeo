@@ -1,5 +1,24 @@
 .Llistener_sealed:
-  // Accept exactly once; initial wait is 5 seconds as in raw profile.
+  .if .Lhttp_many
+  adrp x9,.Lhttp_remaining
+  add x9,x9,:lo12:.Lhttp_remaining
+  mov w10,#.Lhttp_budget
+  str w10,[x9]
+  str wzr,[x9,#4]
+.Lhttp_accept_next:
+  // Reset poll record and mutable timespec before each new accept.
+  adrp x9,.Llistener_state
+  add x9,x9,:lo12:.Llistener_state
+  mov w10,#3
+  str w10,[x9]
+  mov w10,#1
+  strh w10,[x9,#4]
+  strh wzr,[x9,#6]
+  mov x10,#5
+  str x10,[x9,#8]
+  str xzr,[x9,#16]
+  .endif
+  // One 5-second poll per accepted connection opportunity.
   adrp x0, .Llistener_state
   add x0, x0, :lo12:.Llistener_state
   mov x1, #1
@@ -28,11 +47,11 @@
   mov x20, xzr
   mov x21, #16
 .Lhttp_read:
-  cbz x21, .Lwait_fail
+  cbz x21, .Lhttp_read_fail
   sub x21, x21, #1
   mov x0, #1
   bl .Lhttp_poll
-  cbz x0, .Lwait_fail
+  cbz x0, .Lhttp_read_fail
   mov x0, #4
   adrp x1, .Lhttp_recv
   add x1, x1, :lo12:.Lhttp_recv
@@ -330,10 +349,18 @@
   b .Lhttp_send
 .Lhttp_success:
   mov x0,xzr
+  .if .Lhttp_many
+  b .Lhttp_connection_done
+  .else
   b .Lexit
+  .endif
 .Lhttp_bad:
   mov x0,#76
+  .if .Lhttp_many
+  b .Lhttp_connection_done
+  .else
   b .Lexit
+  .endif
 .Lstartup_fail:
   mov x0,#125
   b .Lexit
@@ -342,6 +369,63 @@
   b .Lexit
 .Lsend_fail:
   mov x0,#74
+  .if .Lhttp_many
+  b .Lhttp_connection_done
+.Lhttp_read_fail:
+  mov x0,#75
+.Lhttp_connection_done:
+  // The first nonzero accepted-client outcome is preserved, including
+  // through later successful clients. A failed accept is not counted.
+  cbz w0,.Lhttp_close_peer
+  adrp x9,.Lhttp_first_failure
+  add x9,x9,:lo12:.Lhttp_first_failure
+  ldr w10,[x9]
+  cbnz w10,.Lhttp_close_peer
+  str w0,[x9]
+.Lhttp_close_peer:
+  mov x0,#4
+  mov x8,#57
+  svc #0
+  cbnz x0,.Lhttp_close_fail
+  adrp x9,.Lhttp_remaining
+  add x9,x9,:lo12:.Lhttp_remaining
+  ldr w10,[x9]
+  cbz w10,.Lhttp_close_fail
+  cmp w10,#.Lhttp_budget
+  b.hi .Lhttp_close_fail
+  sub w10,w10,#1
+  str w10,[x9]
+  cbz w10,.Lhttp_service_done
+  // Exactly the request, receive and send regions, never the counters.
+  adrp x9,.Lhttp_request
+  add x9,x9,:lo12:.Lhttp_request
+  mov x10,#832
+.Lhttp_clear_client:
+  str xzr,[x9],#8
+  subs x10,x10,#1
+  b.ne .Lhttp_clear_client
+  mov x19,xzr
+  mov x20,xzr
+  mov x21,xzr
+  mov x22,xzr
+  mov x23,xzr
+  mov x24,xzr
+  mov x25,xzr
+  mov x26,xzr
+  mov x27,xzr
+  mov x28,xzr
+  b .Lhttp_accept_next
+.Lhttp_service_done:
+  adrp x9,.Lhttp_first_failure
+  add x9,x9,:lo12:.Lhttp_first_failure
+  ldr w0,[x9]
+  b .Lexit
+.Lhttp_close_fail:
+  mov x0,#77
+  b .Lexit
+  .else
+  .set .Lhttp_read_fail,.Lwait_fail
+  .endif
 .Lexit:
   mov x8,#93
   svc #0

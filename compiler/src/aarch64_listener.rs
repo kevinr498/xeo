@@ -17,7 +17,7 @@ pub fn validate(p: &Program) -> Result<()> {
         || (if let Some(name)=&l.asset_name {
             !l.http || !crate::valid_asset_name(name) || l.payload.len()>crate::MAX_ASSET_BYTES
         } else {l.payload.len()>1024})
-        || l.connection_budget.is_some() || !l.site_assets.is_empty() {
+        || l.connection_budget.is_some_and(|n| !l.http || l.asset_name.is_none() || !(1..=16).contains(&n)) || !l.site_assets.is_empty() {
         return Err(bad());
     }
     let f=&p.functions[0];

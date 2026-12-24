@@ -63,7 +63,7 @@ pub(crate) fn link(
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
     if let Some(l)=listener {
         if arena || stdout { return Err("error[BUILD-004]: mixed ARM raw listener state".into()); }
-        let state=validate_elf_region(&bytes,Some(if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
+        let state=validate_elf_region(&bytes,Some(if l.connection_budget.is_some(){xeo_compiler::aarch64_http::MANY_STATE_BYTES} else if l.http {xeo_compiler::aarch64_http::STATE_BYTES} else {xeo_compiler::aarch64_listener::STATE_BYTES}))?
             .ok_or("error[BUILD-004]: missing ARM listener state")?;
         validate_listener_evidence(&bytes,l,state)?;
         if l.asset_name.is_some() {
@@ -292,8 +292,9 @@ fn validate_filter_bytes(b: &[u8], filter:&[u8]) -> Result<(), String> {
 
 fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)->Result<(),String>{
     use xeo_compiler::{aarch64_listener as net,aarch64_http as http};
-    let magic=if l.http {http::METADATA_MAGIC}else{net::METADATA_MAGIC};
-    let width=if l.http{40}else{32};
+    let many=l.connection_budget.is_some();
+    let magic=if many {http::MANY_METADATA_MAGIC}else if l.http {http::METADATA_MAGIC}else{net::METADATA_MAGIC};
+    let width=if many{48}else if l.http{40}else{32};
     let bad=||"error[BUILD-004]: exact ARM listener metadata, endpoint, payload, grammar or filter is invalid".to_owned();
     let get64=|off:usize|u64::from_le_bytes(b[off..off+8].try_into().unwrap());
     let phoff=get64(32) as usize;
@@ -314,6 +315,9 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
             let address=u64::from_le_bytes(candidate[16..24].try_into().unwrap());
             let payload=u64::from_le_bytes(candidate[24..32].try_into().unwrap());
             let grammar=if l.http{Some(u64::from_le_bytes(candidate[32..40].try_into().unwrap()))}else{None};
+            if let Some(budget)=l.connection_budget {
+                if u64::from_le_bytes(candidate[40..48].try_into().unwrap())!=u64::from(budget) || !(1..=16).contains(&budget){return Err(bad());}
+            }
             metadata=Some((address,payload,grammar));
         }
     }
@@ -337,7 +341,7 @@ fn validate_listener_evidence(b:&[u8], l:&xeo_compiler::ir::Listener,state:u64)-
         let grammar=grammar.ok_or_else(bad)?;
         if grammar&7!=0 || read(grammar,expected.len())!=Some(expected.as_slice())
             || read(payload,response.len())!=Some(response.as_bytes()) {return Err(bad());}
-        http::expected_filter_bytes(state).ok_or_else(bad)?
+        http::expected_filter_bytes_for(state,many).ok_or_else(bad)?
     }else{
         if read(payload,l.payload.len())!=Some(l.payload.as_bytes()) {return Err(bad());}
         net::expected_filter_bytes(l.payload.len(),state,payload).ok_or_else(bad)?
@@ -399,6 +403,29 @@ pub(crate) fn asset_sbom(sha:&str,name:&str,asset_sha:&str,len:usize)->String{
 pub(crate) fn asset_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,name:&str,asset_sha:&str,len:usize)->String{
     provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json)
         .replace("  \"compiler_version\":",&format!("  \"embedded_asset\": {{\"name\": \"{name}\", \"sha256\": \"{asset_sha}\", \"bytes\": {len}, \"mime\": \"text/html; charset=utf-8\"}},\n  \"compiler_version\":"))
+}
+pub(crate) fn many_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,name:&str,asset_sha:&str,len:usize,response_len:usize,budget:u8)->String{
+    asset_security(sha,mode,approved_json,raw_hash_json,canonical_hash_json,embedded,port,name,asset_sha,len,response_len)
+        .replace("\"profile\": \"loopback-http-asset-v1\"","\"profile\": \"loopback-http-asset-sequential-v1\"")
+        .replace("\"connection_budget\": 1,",&format!("\"connection_budget\": {budget},"))
+        .replace("\"listener_state_bytes\": 6680","\"listener_state_bytes\": 6688")
+        .replace("  \"http_bad_request_exit\": 76,","  \"http_bad_request_exit\": 76,\n  \"listener_close_failure_exit\": 77,\n  \"client_scratch_bytes_zeroed_before_reaccept\": 6656,\n  \"accepted_client_failure_policy\": \"first nonzero accepted outcome, accept or close failure terminates\",")
+        .replace("\"exit\"],","\"close(fd=4)\", \"exit\"],")
+        .replace("Trusted one-shot loopback GET / HTTP/1.1 compile-time HTML snapshot only","Trusted bounded sequential loopback GET / HTTP/1.1 compile-time HTML snapshot only")
+        .replace("One 5-second accept readiness request","One 5-second accept readiness request per opportunity")
+        .replace("Only observed trailing bytes rejected, one response then exit","Only observed trailing bytes rejected; one response or failure per accepted connection, close fd4 and clear scratch before reuse; no keepalive or concurrency")
+}
+pub(crate) fn many_verification(sha:&str,budget:u8)->String{
+    asset_verification(sha)
+        .replace("exact approved port and single literal HTML basename","exact approved port, single literal HTML basename and exact literal sequential budget 1..16")
+        .replace("complete bounded response advancement\"]",&format!("complete bounded response advancement\", \"exact close fd4 after each accepted outcome\", \"first client failure retained and checked accepted budget {budget}\", \"clear 6656 byte client scratch and reset poll/cursors before reaccept\"]"))
+}
+pub(crate) fn many_sbom(sha:&str,name:&str,asset_sha:&str,len:usize)->String{
+    asset_sbom(sha,name,asset_sha,len).replace("one-shot embedded HTML runtime","bounded sequential embedded HTML runtime")
+}
+pub(crate) fn many_provenance(sha:&str,source_hash:&str,mode:&str,raw_hash_json:&str,canonical_hash_json:&str,name:&str,asset_sha:&str,len:usize,budget:u8)->String{
+    asset_provenance(sha,source_hash,mode,raw_hash_json,canonical_hash_json,name,asset_sha,len)
+      .replace("  \"compiler_version\":",&format!("  \"connection_budget\": {budget},\n  \"compiler_version\":"))
 }
 pub(crate) fn http_security(sha:&str,mode:&str,approved_json:&str,raw_hash_json:&str,canonical_hash_json:&str,embedded:bool,port:u16,len:usize,response_len:usize)->String {
     format!(r#"{{
@@ -775,6 +802,35 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn sequential_asset_metadata_budget_and_exact_region_filter(){
+        use xeo_compiler::{aarch64_http as http,aarch64_listener as net};
+        let mut b=sample();b.resize(4352,0);
+        put16(&mut b,56,3);put64(&mut b,96,4096);put64(&mut b,104,4096);put64(&mut b,112,65536);
+        put32(&mut b,120,1);put32(&mut b,124,6);put64(&mut b,136,0x420000);put64(&mut b,144,0x420000);
+        put64(&mut b,160,6688);put64(&mut b,168,65536);put32(&mut b,176,0x6474e551);put32(&mut b,180,6);
+        put64(&mut b,40,4096);put16(&mut b,58,64);put16(&mut b,60,2);
+        let sh=4160;put32(&mut b,sh+4,8);put64(&mut b,sh+8,3);put64(&mut b,sh+16,0x420000);
+        put64(&mut b,sh+32,6688);put64(&mut b,sh+48,65536);
+        let l=xeo_compiler::ir::Listener{port:18083,payload:"root".into(),http:true,asset_name:Some("index.html".into()),connection_budget:Some(3),site_assets:vec![]};
+        let response=http::response(&l);let grammar=http::grammar(l.port);
+        b[256..272].copy_from_slice(&net::sockaddr(l.port));b[272..272+response.len()].copy_from_slice(response.as_bytes());b[512..512+grammar.len()].copy_from_slice(&grammar);
+        b[704..720].copy_from_slice(&http::MANY_METADATA_MAGIC);put64(&mut b,720,0x400100);put64(&mut b,728,0x400110);put64(&mut b,736,0x400200);put64(&mut b,744,3);
+        let filter=http::expected_filter_bytes_for(0x420000,true).unwrap();let desc=752+filter.len();
+        b[752..desc].copy_from_slice(&filter);put16(&mut b,desc,(filter.len()/8) as u16);put64(&mut b,desc+8,0x4002f0);
+        assert_eq!(validate_elf_region(&b,Some(6688)),Ok(Some(0x420000)));
+        assert!(validate_listener_evidence(&b,&l,0x420000).is_ok());
+        assert!(validate_elf_region(&b,Some(6680)).is_err());
+        let mut broken=b.clone();put64(&mut broken,744,4);
+        assert!(validate_listener_evidence(&broken,&l,0x420000).is_err());
+        let mut old=l.clone();old.connection_budget=None;
+        assert!(validate_listener_evidence(&b,&old,0x420000).is_err());
+        for off in [704,720,728,736,752,desc,desc+8]{
+            let mut broken=b.clone();broken[off]^=1;
+            assert!(validate_listener_evidence(&broken,&l,0x420000).is_err());
+        }
+    }
+
     #[test]
     fn html_asset_exact_loaded_immutable_evidence_and_response(){
         use xeo_compiler::{aarch64_http as http,aarch64_listener as net};

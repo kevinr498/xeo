@@ -55,8 +55,8 @@ pub fn check(
     let many = p.web && name == "web.serveAssetMany";
     let site = p.web && name == "web.serveSite";
     let asset = p.web && (name == "web.serveAsset" || many);
-    if arm_limited && (many || site) {
-        return Err(Diagnostic::new("TARGET-002","Linux AArch64 supports only one literal HTML asset; sequential and site profiles are unsupported",0..0));
+    if arm_limited && site {
+        return Err(Diagnostic::new("TARGET-002","Linux AArch64 supports only literal HTML asset profiles; site profiles are unsupported",0..0));
     }
     if (name != expected && !asset && !site)
         || args.len()

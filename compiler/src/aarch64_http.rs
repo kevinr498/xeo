@@ -2,6 +2,8 @@
 use crate::{aarch64_listener as raw,ir::Listener};
 use std::fmt::Write;
 pub const STATE_BYTES:u64=6680;
+pub const MANY_STATE_BYTES:u64=6688;
+pub const MANY_METADATA_MAGIC:[u8;16]=[255,0,88,69,79,45,65,54,52,45,77,65,78,89,254,1];
 pub const RECV_OFFSET:u64=4120;
 pub const SEND_OFFSET:u64=4632;
 pub const METADATA_MAGIC:[u8;16]=[255,0,88,69,79,45,65,54,52,45,72,84,84,80,254,1];
@@ -21,7 +23,7 @@ pub fn grammar(port:u16)->Vec<u8>{
 #[derive(Clone)]
 enum Word { C(u32),State,Timeout,Recv,Send }
 type Rule=(u16,u8,u8,Word);
-fn rules()->Vec<Rule>{
+fn rules(many:bool)->Vec<Rule>{
     use Word::*;
     const K:u32=0x80000000;const A:u32=0x7fff0000;
     let mut b=vec![(0x20,0,0,C(4)),(0x15,1,0,C(0xc00000b7)),(0x06,0,0,C(K)),(0x20,0,0,C(0))];
@@ -41,14 +43,18 @@ fn rules()->Vec<Rule>{
     allow(242,&[(0,Some(C(3))),(1,Some(C(0))),(2,Some(C(0))),(3,Some(C(0x80800)))]);
     allow(207,&[(0,Some(C(4))),(1,Some(Recv)),(2,Some(C(512))),(3,Some(C(0))),(4,Some(C(0))),(5,Some(C(0)))]);
     allow(206,&[(0,Some(C(4))),(1,Some(Send)),(2,None),(3,Some(C(0x4000))),(4,Some(C(0))),(5,Some(C(0)))]);
+    if many {allow(57,&[(0,Some(C(4)))]);}
     b.push((0x06,0,0,C(K)));b
 }
 pub fn expected_filter_bytes(state:u64)->Option<Vec<u8>>{
+    expected_filter_bytes_for(state,false)
+}
+pub fn expected_filter_bytes_for(state:u64,many:bool)->Option<Vec<u8>>{
     let word=|off:u64|u32::try_from(state.checked_add(off)?).ok();
     let states=[word(0)?,word(8)?,word(RECV_OFFSET)?,word(SEND_OFFSET)?];
-    let _=word(STATE_BYTES-1)?;
+    let _=word((if many {MANY_STATE_BYTES}else{STATE_BYTES})-1)?;
     let mut out=vec![];
-    for (code,jt,jf,k) in rules(){
+    for (code,jt,jf,k) in rules(many){
         let k=match k{Word::C(n)=>n,Word::State=>states[0],Word::Timeout=>states[1],Word::Recv=>states[2],Word::Send=>states[3]};
         out.extend_from_slice(&code.to_le_bytes());out.extend_from_slice(&[jt,jf]);out.extend_from_slice(&k.to_le_bytes());
     }
@@ -66,6 +72,9 @@ pub fn generate(l:&Listener)->String{
     let response=response(l);
     writeln!(out,".set .Lhttp_response_len, {}",response.len()).unwrap();
     writeln!(out,".set .Lhttp_asset, {}",usize::from(l.asset_name.is_some())).unwrap();
+    let many=l.connection_budget.is_some();
+    writeln!(out,".set .Lhttp_many, {}",usize::from(many)).unwrap();
+    if let Some(budget)=l.connection_budget {writeln!(out,".set .Lhttp_budget, {budget}").unwrap();}
     out.push_str(include_str!("aarch64_http.S"));
     out.push_str(".section .rodata\n.balign 8\n.Laddress:\n");
     bytes(&mut out,&raw::sockaddr(l.port));
@@ -73,15 +82,19 @@ pub fn generate(l:&Listener)->String{
     out.push_str(".balign 8\n.Lhttp_grammar:\n");
     for (label,v) in LABELS.iter().zip(NAMES){writeln!(out,"{label}:").unwrap();bytes(&mut out,v);}
     out.push_str(".balign 8\n.Lhttp_host_table:\n");bytes(&mut out,&grammar(l.port)[56..]);
-    out.push_str(".balign 8\n.Lhttp_metadata:\n");bytes(&mut out,&METADATA_MAGIC);
-    out.push_str("  .quad .Laddress, .Lpayload, .Lhttp_grammar\n.balign 8\n.Lseccomp_filter:\n");
-    let filter=rules();
+    out.push_str(".balign 8\n.Lhttp_metadata:\n");bytes(&mut out,if many{&MANY_METADATA_MAGIC}else{&METADATA_MAGIC});
+    out.push_str("  .quad .Laddress, .Lpayload, .Lhttp_grammar\n");
+    if let Some(budget)=l.connection_budget {writeln!(out,"  .quad {budget}").unwrap();}
+    out.push_str(".balign 8\n.Lseccomp_filter:\n");
+    let filter=rules(many);
     for (code,jt,jf,k) in &filter{
         let k=match k{Word::C(n)=>n.to_string(),Word::State=>".Llistener_state".into(),Word::Timeout=>".Llistener_state + 8".into(),Word::Recv=>".Lhttp_recv".into(),Word::Send=>".Lhttp_send_chunk".into()};
         writeln!(out,"  .short {code}\n  .byte {jt}, {jf}\n  .long {k}").unwrap();
     }
     writeln!(out,".balign 8\n.Lseccomp_program:\n  .short {}\n  .zero 6\n  .quad .Lseccomp_filter",filter.len()).unwrap();
-    out.push_str(".section .bss\n.balign 65536\n.Llistener_state:\n  .zero 24\n.Lhttp_request:\n  .zero 4096\n.Lhttp_recv:\n  .zero 512\n.Lhttp_send_chunk:\n  .zero 2048\n.section .note.GNU-stack, \"\", %progbits\n");
+    out.push_str(".section .bss\n.balign 65536\n.Llistener_state:\n  .zero 24\n.Lhttp_request:\n  .zero 4096\n.Lhttp_recv:\n  .zero 512\n.Lhttp_send_chunk:\n  .zero 2048\n");
+    if many {out.push_str(".Lhttp_remaining:\n  .zero 4\n.Lhttp_first_failure:\n  .zero 4\n");}
+    out.push_str(".section .note.GNU-stack, \"\", %progbits\n");
     out
 }
 
@@ -110,13 +123,12 @@ mod tests{
 mod asset_tests{
     use super::*;
     #[test]
-    fn single_asset_loader_is_bounded_and_never_called_for_many_or_site(){
+    fn single_asset_loader_is_bounded_and_never_called_for_site_or_invalid_inputs(){
         use std::cell::Cell;
         let m=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[18082]\n").unwrap();
         let called=Cell::new(0);
         let loader=|name:&str|{called.set(called.get()+1);assert_eq!(name,"index.html");Ok("é\0".to_owned())};
         for src in [
-            "import std.web fn main(){web.serveAssetMany(18082,\"index.html\",2)}",
             "import std.web fn main(){web.serveSite(18082,1,\"index.html\",\"b.css\",\"c.js\")}",
             "import std.web fn main(){web.serveAsset(18083,\"index.html\")}",
             "import std.web fn main(){web.serveAsset(18082,\"../index.html\")}",
@@ -134,5 +146,36 @@ mod asset_tests{
             match i {0=>l.http=false,1=>l.asset_name=Some("../index.html".into()),2=>l.payload="x".repeat(16385),3=>l.payload.clear(),_=>unreachable!()}
             assert!(crate::aarch64::generate(&q).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod sequential_tests {
+    use super::*;
+    #[test]
+    fn sequential_asset_exact_budget_and_preloader_denial() {
+        use std::cell::Cell;
+        let m=crate::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[18083]\n").unwrap();
+        let calls=Cell::new(0);
+        let loader=|name:&str|{calls.set(calls.get()+1);assert_eq!(name,"index.html");Ok("asset".to_owned())};
+        for source in [
+            "import std.web fn main(){web.serveAssetMany(18083,\"index.html\",0)}",
+            "import std.web fn main(){web.serveAssetMany(18083,\"index.html\",17)}",
+            "import std.web fn main(){web.serveAssetMany(18083,\"index.html\",1+1)}",
+            "import std.web fn main(){web.serveSite(18083,2,\"index.html\",\"a.css\",\"b.js\")}",
+        ] {
+            assert!(crate::check_aarch64_with_asset_loader(source,Some(&m),loader).is_err());
+            assert_eq!(calls.get(),0);
+        }
+        for budget in [1,16]{
+            let p=crate::check_aarch64_with_asset_loader(&format!("import std.web fn main(){{web.serveAssetMany(18083,\"index.html\",{budget})}}"),Some(&m),loader).unwrap();
+            assert_eq!(p.listener.as_ref().unwrap().connection_budget,Some(budget));
+            assert!(crate::aarch64::generate(&p).is_ok());
+            for invalid in [0,17]{
+                let mut q=p.clone();q.listener.as_mut().unwrap().connection_budget=Some(invalid);
+                assert!(crate::aarch64::generate(&q).is_err());
+            }
+        }
+        assert_eq!(calls.get(),2);
     }
 }

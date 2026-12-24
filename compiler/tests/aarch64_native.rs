@@ -666,3 +666,115 @@ fn real_kernel_embedded_html_full_snapshot_partial_send_and_cap() {
         assert_eq!(run_asm(&asm.replace(sealed,&injection)).status.signal(),Some(31));
     }
 }
+
+fn sequential_probe_fixture(port:u16,budget:u8)->String{
+    let m=xeo_compiler::manifest::Manifest::parse(&format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]\n")).unwrap();
+    let p=xeo_compiler::check_aarch64_with_asset_loader(&format!("import std.web fn main(){{web.serveAssetMany({port},\"index.html\",{budget})}}"),Some(&m), |_|Ok("<p>root</p>".into())).unwrap();
+    aarch64::generate(&p).unwrap()
+}
+fn sequential_clear_probe(asm:&str,first:u32)->String{
+    let marker="  b .Lhttp_accept_next";
+    assert!(asm.contains(".set .Lhttp_many, 1") && asm.contains(".set .Lhttp_budget, 2"));
+    assert_eq!(asm.matches(marker).count(),1);
+    let check=format!(r#"  adrp x9,.Lhttp_request
+  add x9,x9,:lo12:.Lhttp_request
+  mov x10,#832
+.Ltest_check_clear:
+  ldr x11,[x9],#8
+  cbnz x11,.Ltest_cleanup_failed
+  subs x10,x10,#1
+  b.ne .Ltest_check_clear
+  ldr w11,[x9]
+  cmp w11,#1
+  b.ne .Ltest_cleanup_failed
+  ldr w11,[x9,#4]
+  cmp w11,#{first}
+  b.ne .Ltest_cleanup_failed
+  orr x11,x19,x20
+  orr x11,x11,x21
+  orr x11,x11,x22
+  orr x11,x11,x23
+  orr x11,x11,x24
+  orr x11,x11,x25
+  orr x11,x11,x26
+  orr x11,x11,x27
+  orr x11,x11,x28
+  cbnz x11,.Ltest_cleanup_failed
+{marker}
+.Ltest_cleanup_failed:
+  mov x0,#99
+  b .Lexit"#);
+    asm.replace(marker,&check)
+}
+fn sequential_close_failure_probe(asm:&str)->String{
+    let marker="  mov x8,#57\n  svc #0\n  cbnz x0,.Lhttp_close_fail";
+    assert_eq!(asm.matches(marker).count(),1);
+    asm.replace(marker,"  mov x8,#57\n  svc #0\n  mov x0,#1\n  cbnz x0,.Lhttp_close_fail")
+}
+#[test]
+fn sequential_native_probe_instrumentation_preflight(){
+    let asm=sequential_probe_fixture(18083,2);
+    assert_eq!(asm.matches(".Llistener_sealed:\n").count(),1);
+    assert_eq!(asm.matches("  str xzr,[x9],#8").count(),1);
+    let clean=sequential_clear_probe(&asm,76);
+    assert_eq!(clean.matches(".Ltest_check_clear:").count(),1);
+    assert_eq!(clean.matches(".Ltest_cleanup_failed:").count(),1);
+    let failed=sequential_close_failure_probe(&asm);
+    assert_eq!(failed.matches("  mov x8,#57\n  svc #0\n  mov x0,#1").count(),1);
+}
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux",target_arch = "aarch64",target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_sequential_client_clear_budget_and_close_guard(){
+    use std::{net::{TcpListener,TcpStream},io::{Read,Write},time::{Instant,Duration}};
+    fn fixture(budget:u8)->(u16,String){
+        let s=TcpListener::bind(("127.0.0.1",0)).unwrap();let p=s.local_addr().unwrap().port();drop(s);
+        (p,sequential_probe_fixture(p,budget))
+    }
+    fn exchange(port:u16,asm:&str,requests:Vec<&'static [u8]>)->(Output,Vec<Vec<u8>>){
+        let client=std::thread::spawn(move||{
+            let mut out=vec![];
+            for req in requests{
+                let deadline=Instant::now()+Duration::from_secs(5);
+                loop{
+                    match TcpStream::connect(("127.0.0.1",port)){
+                        Ok(mut c)=>{
+                            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                            c.write_all(req).unwrap();let mut b=vec![];
+                            if let Err(e)=c.read_to_end(&mut b){assert_eq!(e.kind(),std::io::ErrorKind::ConnectionReset);}
+                            out.push(b);break;
+                        }
+                        Err(_)=>{assert!(Instant::now()<deadline,"sequential listener not ready");std::thread::sleep(Duration::from_millis(10));}
+                    }
+                }
+            }
+            out
+        });
+        let r=run_asm(asm);(r,client.join().unwrap())
+    }
+    let good=b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice();
+    let bad=b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".as_slice();
+    let response=b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<p>root</p>".to_vec();
+    for (first,req) in [(0,good),(76,bad)]{
+        let (port,asm)=fixture(2);let checked=sequential_clear_probe(&asm,first);
+        let (r,b)=exchange(port,&checked,vec![req,good]);
+        assert_eq!(r.status.code(),Some(first as i32));
+        assert_eq!(b[0],if first==0{response.clone()}else{vec![]});
+        assert_eq!(b[1],response);
+    }
+    let (port,asm)=fixture(2);let (r,b)=exchange(port,&sequential_close_failure_probe(&asm),vec![good]);
+    assert_eq!(r.status.code(),Some(77));assert_eq!(b,vec![response]);
+    let seal=".Llistener_sealed:\n";
+    for wrong in ["mov x0,#3","mov x0,#0","mov x0,#4\n  movk x0,#1,lsl #32"]{
+        let (_,asm)=fixture(2);
+        let injected=asm.replace(seal,&format!("{seal}  {wrong}\n  mov x8,#57\n  svc #0\n  b .Lexit\n"));
+        assert_eq!(run_asm(&injected).status.signal(),Some(31));
+    }
+    for nr in [25,56,61,63,64,92,198,203,221,222,436,437]{
+        let (_,asm)=fixture(2);
+        let injected=asm.replace(seal,&format!("{seal}  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  b .Lexit\n"));
+        assert_eq!(run_asm(&injected).status.signal(),Some(31),"syscall {nr}");
+    }
+}
