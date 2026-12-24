@@ -31,7 +31,7 @@ for source in "${sources[@]}"; do
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
   mkdir -p "$prebuilt/examples$rel_dir"
-  if [[ "$source" == examples/postgresql_schema/* || "$source" == examples/postgresql_queries/* || "$source" == examples/postgresql_atomic_writes/* || "$source" == examples/postgresql_mixed_transaction/* || "$source" == examples/postgresql_transaction_plan/* ]]; then
+  if [[ "$source" == examples/postgresql_schema/* || "$source" == examples/postgresql_queries/* || "$source" == examples/postgresql_atomic_writes/* || "$source" == examples/postgresql_mixed_transaction/* || "$source" == examples/postgresql_transaction_plan/* || "$source" == examples/postgresql_tenant_schema/* ]]; then
     target/release/xeo db generate "$source"
     cp "$source_dir/build/$stem"{.schema.sql,.schema.json,.database.json} "$prebuilt/examples$rel_dir/"
     continue
@@ -60,7 +60,7 @@ for source in "${sources[@]}"; do
   stem="$(basename "$source" .xeo)"
   source_dir="$(dirname "$source")"
   rel_dir="${source_dir#examples}"
-  if [[ "$source" == examples/postgresql_schema/* || "$source" == examples/postgresql_queries/* || "$source" == examples/postgresql_atomic_writes/* || "$source" == examples/postgresql_mixed_transaction/* || "$source" == examples/postgresql_transaction_plan/* ]]; then
+  if [[ "$source" == examples/postgresql_schema/* || "$source" == examples/postgresql_queries/* || "$source" == examples/postgresql_atomic_writes/* || "$source" == examples/postgresql_mixed_transaction/* || "$source" == examples/postgresql_transaction_plan/* || "$source" == examples/postgresql_tenant_schema/* ]]; then
     target/release/xeo db generate "$source"
     for suffix in .schema.sql .schema.json .database.json; do
       cmp "$source_dir/build/$stem$suffix" "prebuilt-linux-x86_64/examples$rel_dir/$stem$suffix"

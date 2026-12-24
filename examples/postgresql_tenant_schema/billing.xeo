@@ -1,0 +1,19 @@
+import std.db
+type TenantId = distinct UUID
+type CustomerId = distinct UUID
+type InvoiceId = distinct UUID
+
+@tenantScoped @table("customers")
+model Customer {
+    @tenantKey tenant_id: TenantId
+    @primary id: CustomerId
+    @unique email: String
+}
+
+@tenantScoped @table("invoices")
+model Invoice {
+    @tenantKey tenant_id: TenantId
+    @primary id: InvoiceId
+    @references(Customer.id) @index customer_id: CustomerId
+    cents: UInt64
+}

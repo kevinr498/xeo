@@ -195,6 +195,9 @@ impl ApprovedWritePair {
         first: &str,
         second: &str,
     ) -> std::result::Result<Self, WriteError> {
+        if schema.is_tenant_scoped() {
+            return Err(WriteError::Approval);
+        }
         if first == second {
             return Err(WriteError::Approval);
         }
@@ -236,6 +239,9 @@ impl ApprovedReadInsert {
         lookup: &str,
         insert: &str,
     ) -> Result<Self> {
+        if schema.is_tenant_scoped() {
+            return Err(Error::Configuration);
+        }
         let lookup = schema
             .lookups()
             .iter()
@@ -351,6 +357,9 @@ impl ApprovedTransactionPlan {
         schema: &xeo_compiler::db::Schema,
         specs: &[StepSpec<'_>],
     ) -> std::result::Result<Self, PlanApprovalError> {
+        if schema.is_tenant_scoped() {
+            return Err(PlanApprovalError::Configuration);
+        }
         if !(2..=MAX_TRANSACTION_STEPS).contains(&specs.len()) {
             return Err(PlanApprovalError::Length);
         }
@@ -757,6 +766,55 @@ mod tests {
         drop(schema);
         assert_eq!(p.step_kind(15), Some(StepKind::Insert));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn tenant_schema_denied_by_all_generic_mutation_approvals() {
+        let s = parse_schema(include_str!(
+            "../../../examples/postgresql_tenant_schema/billing.xeo"
+        ))
+        .unwrap();
+        // Fail before opening CA or network; schema-only tenant definitions
+        // cannot be converted into an ordinary generic transaction approval.
+        let unusable = Path::new("/nonexistent-xeo-tenant-ca");
+        assert!(matches!(
+            ApprovedWritePair::new(55433, "fixture", "writer", unusable, &s, "first", "second"),
+            Err(WriteError::Approval)
+        ));
+        assert!(matches!(
+            ApprovedReadInsert::new(55433, "fixture", "writer", unusable, &s, "lookup", "insert"),
+            Err(Error::Configuration)
+        ));
+        assert!(matches!(
+            ApprovedTransactionPlan::new(
+                55433,
+                "fixture",
+                "writer",
+                unusable,
+                &s,
+                &[StepSpec::Lookup("lookup"), StepSpec::Insert("insert")]
+            ),
+            Err(PlanApprovalError::Configuration)
+        ));
+    }
+    #[cfg(feature = "libpq")]
+    #[test]
+    fn tenant_schema_generic_read_denied_before_connection() {
+        let s = parse_schema(include_str!(
+            "../../../examples/postgresql_tenant_schema/billing.xeo"
+        ))
+        .unwrap();
+        // The generic endpoint approval alone confers no tenant privileges;
+        // no network can be reached because schema is rejected first.
+        let ca = std::env::temp_dir().join(format!("xeo-tenant-no-ca-{}", std::process::id()));
+        std::fs::write(&ca, b"not a CA; before-connect rejection").unwrap();
+        let ca = ca.canonicalize().unwrap();
+        let approved = ApprovedLoopback::new(1, "fixture", "writer", &ca).unwrap();
+        let pass = Password::new(b"fixture").unwrap();
+        assert!(matches!(
+            read(&approved, &pass, &s, "lookup", &[]),
+            Err(Error::Configuration)
+        ));
+        std::fs::remove_file(ca).unwrap();
     }
     #[cfg(feature = "libpq")]
     #[test]

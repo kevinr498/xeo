@@ -464,6 +464,9 @@ pub fn read(
     query_name: &str,
     params: &[TypedValue],
 ) -> Result<Vec<Row>> {
+    if schema.is_tenant_scoped() {
+        return Err(Error::Configuration);
+    }
     let q = schema
         .queries()
         .iter()

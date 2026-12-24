@@ -1674,3 +1674,58 @@ fn lookup_schema_artifact_v4_transition() {
     assert!(generate().status.success());
     assert_eq!(fs::read(&schema).unwrap(), v1);
 }
+
+#[test]
+fn tenant_schema_v5_artifacts_transition_and_fail_closed() {
+    let d = Dir::new();
+    let src = d.0.join("tenant.xeo");
+    let source = include_str!("../../examples/postgresql_tenant_schema/billing.xeo");
+    let global = source
+        .replace("@tenantScoped ", "")
+        .replace("@tenantKey ", "");
+    let generate = || cmd().args(["db", "generate"]).arg(&src).output().unwrap();
+    let schema = d.0.join("build/tenant.schema.json");
+    let ddl = d.0.join("build/tenant.schema.sql");
+    let report = d.0.join("build/tenant.database.json");
+    fs::write(&src, &global).unwrap();
+    assert!(generate().status.success());
+    let v1 = fs::read(&schema).unwrap();
+    let sql1 = fs::read(&ddl).unwrap();
+    fs::write(&src, source).unwrap();
+    assert!(generate().status.success());
+    let v5 = fs::read(&schema).unwrap();
+    let sql5 = fs::read(&ddl).unwrap();
+    let evidence = fs::read_to_string(&report).unwrap();
+    assert!(String::from_utf8_lossy(&v5).contains("xeo-postgresql-schema-v5"));
+    assert_ne!(v1, v5);
+    assert_ne!(sql1, sql5);
+    assert_eq!(field(&evidence, "schema_sha256"), hash(&schema));
+    assert_eq!(field(&evidence, "ddl_sha256"), hash(&ddl));
+    assert!(cmd()
+        .arg("check")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    for command in ["build", "run", "verify"] {
+        assert!(!cmd()
+            .arg(command)
+            .arg(&src)
+            .output()
+            .unwrap()
+            .status
+            .success())
+    }
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v5);
+    assert_eq!(fs::read(&ddl).unwrap(), sql5);
+    fs::write(&src, source.replace("@tenantKey tenant_id", "tenant_id")).unwrap();
+    assert!(!generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v5);
+    assert_eq!(fs::read_to_string(&report).unwrap(), evidence);
+    fs::write(&src, &global).unwrap();
+    assert!(generate().status.success());
+    assert_eq!(fs::read(&schema).unwrap(), v1);
+    assert_eq!(fs::read(&ddl).unwrap(), sql1);
+}

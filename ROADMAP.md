@@ -44,6 +44,7 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.33: Native typed read-to-write calculation | **Complete (experimental)** | Real compiled nominal arithmetic from actual lookup, checked dynamic INSERT value in same owned transaction, rollback on trap, actual SSI and lost-receipt tests |
 | 0.34: General bounded ordered owned transaction plan | **Complete (experimental)** | Real 2–16 exact sealed operations and repeated lookup, read-your-own-write, per-step sticky failures and exact all-steps commit |
 | 0.35: Generalized native typed ordered transaction plan | **Complete (experimental)** | 2–16 exact approved DB operations, immutable prior typed slots, multiple native computations, dynamic argument positions and lookup keys, late trap rolls all writes back |
+| 0.36: Tenant-aware schema and actual PostgreSQL RLS | **Complete (experimental schema-only)** | Composite tenant keys/uniqueness/FKs, enforced FORCE RLS and exact role-bound restrictive policy, actual isolated tenant tests, generic runtime denial |
 | Native Xeo PostgreSQL | Next / planned | General typed reads/writes, query expressions and calls, application capabilities, mandatory owned transaction scopes and broader DML, migrations, bounded pooling, actual RLS and transactional outbox tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

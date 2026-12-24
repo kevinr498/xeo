@@ -440,3 +440,169 @@ fn sealed_lookup_snapshot_and_rejections() {
     assert!(parse_application(source).is_err());
     assert!(parse_write_application(source).is_err());
 }
+
+#[test]
+fn tenant_schema_composite_keys_forced_paired_rls_and_metadata() {
+    use xeo_compiler::db::parse_schema;
+    let source = include_str!("../../examples/postgresql_tenant_schema/billing.xeo");
+    let schema = parse_schema(source).unwrap();
+    assert!(schema.is_tenant_scoped());
+    assert_eq!(schema.tenant_nominal(), Some("TenantId"));
+    assert!(schema
+        .models()
+        .iter()
+        .all(|m| m.tenant_key.as_deref() == Some("tenant_id")));
+    let ddl = schema.ddl();
+    for expected in [
+        r#"PRIMARY KEY ("tenant_id", "id")"#,
+        r#"UNIQUE ("tenant_id", "email")"#,
+        r#"CREATE INDEX "__xeo_ix_1_2" ON "public"."invoices" ("tenant_id", "customer_id");"#,
+        r#"FOREIGN KEY ("tenant_id", "customer_id") REFERENCES "public"."customers" ("tenant_id", "id") ON UPDATE RESTRICT ON DELETE RESTRICT NOT DEFERRABLE"#,
+        r#"ALTER TABLE "public"."customers" ENABLE ROW LEVEL SECURITY;"#,
+        r#"ALTER TABLE "public"."invoices" FORCE ROW LEVEL SECURITY;"#,
+        r#"CREATE POLICY "__xeo_tenant_allow_0_0" ON "public"."customers" AS PERMISSIVE FOR ALL TO PUBLIC"#,
+        r#"CREATE POLICY "__xeo_tenant_guard_1_0" ON "public"."invoices" AS RESTRICTIVE FOR ALL TO PUBLIC"#,
+        r#"pg_catalog.replace(("tenant_id"::pg_catalog.text COLLATE pg_catalog."C"), '-'::pg_catalog.text, ''::pg_catalog.text)"#,
+        r#"CURRENT_USER::pg_catalog.text COLLATE pg_catalog."C""#,
+    ] {
+        assert!(ddl.contains(expected), "{expected}")
+    }
+    assert_eq!(ddl.matches(" ENABLE ROW LEVEL SECURITY").count(), 2);
+    assert_eq!(ddl.matches(" FORCE ROW LEVEL SECURITY").count(), 2);
+    assert_eq!(
+        ddl.matches(" AS PERMISSIVE FOR ALL TO PUBLIC USING")
+            .count(),
+        2
+    );
+    assert_eq!(
+        ddl.matches(" AS RESTRICTIVE FOR ALL TO PUBLIC USING")
+            .count(),
+        2
+    );
+    assert_eq!(ddl.matches(" WITH CHECK ").count(), 4);
+    assert!(!ddl.contains("current_setting"));
+    assert!(!ddl.contains("CREATE ROLE"));
+    assert!(!ddl.contains("GRANT "));
+    let snapshot = schema.snapshot_json();
+    assert!(snapshot.contains("xeo-postgresql-schema-v5"));
+    for expected in [
+        "tenant_security",
+        "tenant_nominal",
+        "tenant_scoped",
+        "tenant_key",
+        "primary_key",
+        "unique_keys",
+        "target_columns",
+        "policies",
+        "RESTRICTIVE",
+        "PERMISSIVE",
+        "current_user".to_uppercase().as_str(),
+    ] {
+        assert!(snapshot.contains(expected), "{expected}")
+    }
+    assert!(
+        schema.queries().is_empty() && schema.lookups().is_empty() && schema.inserts().is_empty()
+    );
+    let global = source
+        .replace("@tenantScoped ", "")
+        .replace("@tenantKey ", "");
+    let global = parse_schema(&global).unwrap();
+    assert!(!global.is_tenant_scoped());
+    assert!(!global.ddl().contains("ROW LEVEL SECURITY"));
+    assert!(global.snapshot_json().contains("xeo-postgresql-schema-v1"));
+    assert!(!global.snapshot_json().contains("tenant_security"));
+    // Different physical tenant column names retain exact nominal identity and
+    // composite foreign key includes the correct source and target names.
+    let other = source.replace(
+        "@tenantKey tenant_id: TenantId\n    @primary id: InvoiceId",
+        "@tenantKey owner_id: TenantId\n    @primary id: InvoiceId",
+    );
+    let other = parse_schema(&other).unwrap();
+    assert!(other.ddl().contains(r#"FOREIGN KEY ("owner_id", "customer_id") REFERENCES "public"."customers" ("tenant_id", "id")"#));
+}
+
+#[test]
+fn tenant_schema_fail_closed_unsupported_mixed_scopes_and_plans() {
+    use xeo_compiler::db::{
+        parse_application, parse_mixed_application, parse_ordered_application, parse_schema,
+        parse_write_application,
+    };
+    let s = include_str!("../../examples/postgresql_tenant_schema/billing.xeo");
+    for (from, to) in [
+        (
+            "@tenantScoped @table(\"customers\")",
+            "@table(\"customers\")",
+        ),
+        ("@tenantScoped @table(\"invoices\")", "@table(\"invoices\")"),
+        ("@tenantKey tenant_id: TenantId", "tenant_id: TenantId"),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey tenant_id: UUID",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey tenant_id: Optional<TenantId>",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey tenant_id: CustomerId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId\n    @primary id: InvoiceId",
+            "@tenantKey tenant_id: CustomerId\n    @primary id: InvoiceId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey @index tenant_id: TenantId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey @unique tenant_id: TenantId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey @primary tenant_id: TenantId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey @references(Customer.id) tenant_id: TenantId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey @tenantKey tenant_id: TenantId",
+        ),
+        (
+            "@tenantKey tenant_id: TenantId",
+            "@tenantKey tenant_id: TenantId @tenantKey other_tenant: TenantId",
+        ),
+        (
+            "@tenantScoped @table(\"customers\")",
+            "@tenantScoped @tenantScoped @table(\"customers\")",
+        ),
+        (
+            "@references(Customer.id) @index customer_id: CustomerId",
+            "@references(Customer.tenant_id) @index customer_id: TenantId",
+        ),
+        (
+            "@references(Customer.id) @index customer_id: CustomerId",
+            "@references(Customer.id) @index customer_id: InvoiceId",
+        ),
+        ("@unique email: String", "@unique email: TenantId"),
+        ("@primary id: InvoiceId", "@primary id: TenantId"),
+        ("@tenantScoped", ""),
+    ] {
+        let changed = s.replace(from, to);
+        assert_ne!(changed, s);
+        assert!(parse_schema(&changed).is_err(), "accepted {from}->{to}");
+    }
+    for append in [
+      "query q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
+      "lookup q(id:CustomerId){SELECT email FROM Customer WHERE id=:id}",
+      "insert add(t:TenantId,id:CustomerId,email:String){INSERT INTO Customer(tenant_id,id,email) VALUES(:t,:id,:email)}",
+      "fn main(){}",
+    ]{assert!(parse_schema(&format!("{s} {append}")).is_err())}
+    assert!(parse_application(s).is_err());
+    assert!(parse_write_application(s).is_err());
+    assert!(parse_mixed_application(s).is_err());
+    assert!(parse_ordered_application(s).is_err());
+}

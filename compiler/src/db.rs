@@ -142,6 +142,8 @@ pub struct Model {
     pub name: String,
     pub table: String,
     pub fields: Vec<Field>,
+    /// Present only in compiler-checked tenant-scoped schema units.
+    pub tenant_key: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct Schema {
@@ -150,6 +152,7 @@ pub struct Schema {
     queries: Vec<Query>,
     inserts: Vec<Insert>,
     lookups: Vec<Lookup>,
+    tenant_nominal: Option<String>,
 }
 /// Immutable, compiler-validated INSERT plan. No public constructor or
 /// mutation of approved names, fields, parameters or SQL.
@@ -281,6 +284,7 @@ struct RawQuery {
 }
 #[derive(Debug)]
 struct RawField {
+    tenant_key: bool,
     name: String,
     ty: String,
     nullable: bool,
@@ -292,6 +296,7 @@ struct RawField {
 }
 #[derive(Debug)]
 struct RawModel {
+    tenant_scoped: bool,
     name: String,
     table: String,
     fields: Vec<RawField>,
@@ -443,6 +448,18 @@ impl Parser {
                 }
                 self.eat(&T::Semi);
             } else if self.eat(&T::At) {
+                let tenant_scoped = matches!(&self.current().kind,T::Ident(n) if n=="tenantScoped");
+                if tenant_scoped {
+                    self.keyword("tenantScoped")?;
+                    self.expect(&T::At, "'@table' after @tenantScoped")?;
+                    if application || write {
+                        return Err(err(
+                            "DB-018",
+                            "tenant schemas are offline only; no native application execution",
+                            self.current().span.clone(),
+                        ));
+                    }
+                }
                 let span = self.keyword("table")?;
                 self.expect(&T::LParen, "'('")?;
                 let token = self.current().clone();
@@ -473,6 +490,7 @@ impl Parser {
                     }
                 }
                 models.push(RawModel {
+                    tenant_scoped,
                     name,
                     table,
                     fields,
@@ -918,7 +936,7 @@ impl Parser {
                 ));
             }
             match a.as_str() {
-                "primary" | "unique" | "index" => {}
+                "primary" | "unique" | "index" | "tenantKey" => {}
                 "references" => {
                     self.expect(&T::LParen, "'('")?;
                     let (target, _) = self.ident()?;
@@ -946,6 +964,7 @@ impl Parser {
             self.expect(&T::Gt, "'>'")?;
         }
         Ok(RawField {
+            tenant_key: annotations.contains("tenantKey"),
             name,
             ty,
             nullable,
@@ -1005,11 +1024,30 @@ fn resolve(
             ));
         }
     }
+    let tenant_scoped = raw.iter().any(|m| m.tenant_scoped);
+    if tenant_scoped {
+        if raw.iter().any(|m| !m.tenant_scoped) {
+            return Err(err(
+                "DB-018",
+                "cannot mix tenant-scoped and global models",
+                0..0,
+            ));
+        }
+        if !raw_queries.is_empty() || !raw_inserts.is_empty() {
+            return Err(err(
+                "DB-018",
+                "tenant schema is DDL-only: query, lookup and INSERT declarations are forbidden",
+                0..0,
+            ));
+        }
+    }
+    let mut tenant_nominal: Option<String> = None;
     let mut models = Vec::new();
     for m in &raw {
         let mut seen = BTreeSet::new();
         let mut fields = Vec::new();
         let mut pk = 0;
+        let mut tenant_key = None;
         for f in &m.fields {
             if !physical_name(&f.name)
                 || matches!(
@@ -1041,6 +1079,35 @@ fn resolve(
                     f.span.clone(),
                 ));
             };
+            if f.tenant_key {
+                if !tenant_scoped
+                    || tenant_key.is_some()
+                    || f.nullable
+                    || f.primary
+                    || f.unique
+                    || f.index
+                    || f.reference.is_some()
+                {
+                    return Err(err("DB-018","tenant key requires exactly one unannotated nonnullable nominal UUID field in each scoped model",f.span.clone()));
+                }
+                let Some(nominal) = ty.nominal.as_ref().filter(|_| ty.scalar == Scalar::Uuid)
+                else {
+                    return Err(err(
+                        "DB-018",
+                        "tenant key must be a declared distinct UUID nominal",
+                        f.span.clone(),
+                    ));
+                };
+                if tenant_nominal.as_ref().is_some_and(|n| n != nominal) {
+                    return Err(err(
+                        "DB-018",
+                        "all tenant keys must use the same exact nominal UUID type",
+                        f.span.clone(),
+                    ));
+                }
+                tenant_nominal = Some(nominal.clone());
+                tenant_key = Some(f.name.clone());
+            }
             if f.primary {
                 pk += 1;
                 if f.nullable {
@@ -1082,11 +1149,30 @@ fn resolve(
                 m.span.clone(),
             ));
         }
+        if tenant_scoped && tenant_key.is_none() {
+            return Err(err(
+                "DB-018",
+                "each tenant-scoped model requires exactly one @tenantKey",
+                m.span.clone(),
+            ));
+        }
         models.push(Model {
             name: m.name.clone(),
             table: m.table.clone(),
             fields,
+            tenant_key,
         });
+    }
+    if let Some(nominal) = tenant_nominal.as_ref() {
+        for (model, decl) in models.iter().zip(&raw) {
+            for (field, raw_field) in model.fields.iter().zip(&decl.fields) {
+                if field.ty.nominal.as_ref() == Some(nominal)
+                    && model.tenant_key.as_deref() != Some(field.name.as_str())
+                {
+                    return Err(err("DB-018","tenant-key nominal is reserved for @tenantKey fields, not entity or reference fields",raw_field.span.clone()));
+                }
+            }
+        }
     }
     // Resolve all references against the complete closed schema, then emit
     // foreign keys after table creation so self/cyclic references are sound.
@@ -1336,6 +1422,7 @@ fn resolve(
         queries,
         inserts,
         lookups,
+        tenant_nominal,
     })
 }
 fn quote(name: &str) -> String {
@@ -1347,7 +1434,25 @@ fn qtable(table: &str) -> String {
 fn generated(kind: &str, t: usize, f: usize) -> String {
     quote(&format!("__xeo_{kind}_{t}_{f}"))
 }
+fn scoped_columns(key: Option<&str>, field: &str) -> String {
+    match key {
+        Some(k) => format!("{}, {}", quote(k), quote(field)),
+        None => quote(field),
+    }
+}
+fn tenant_predicate(key: &str) -> String {
+    // Text equality is explicitly C-collated, independent of the database's
+    // default collation. The role name is based on the canonical UUID text,
+    // not a caller-changeable custom GUC or query parameter.
+    format!("(CURRENT_USER::pg_catalog.text COLLATE pg_catalog.\"C\") OPERATOR(pg_catalog.=) (('xeo_tenant_'::pg_catalog.text OPERATOR(pg_catalog.||) pg_catalog.replace(({}::pg_catalog.text COLLATE pg_catalog.\"C\"), '-'::pg_catalog.text, ''::pg_catalog.text)) COLLATE pg_catalog.\"C\")",quote(key))
+}
 impl Schema {
+    pub fn tenant_nominal(&self) -> Option<&str> {
+        self.tenant_nominal.as_deref()
+    }
+    pub fn is_tenant_scoped(&self) -> bool {
+        self.tenant_nominal.is_some()
+    }
     pub fn models(&self) -> &[Model] {
         &self.models
     }
@@ -1379,14 +1484,16 @@ impl Schema {
                 ));
                 if col.primary {
                     parts.push(format!(
-                        "  CONSTRAINT {} PRIMARY KEY ({name})",
-                        generated("pk", t, f)
+                        "  CONSTRAINT {} PRIMARY KEY ({})",
+                        generated("pk", t, f),
+                        scoped_columns(m.tenant_key.as_deref(), &col.name)
                     ));
                 }
                 if col.unique {
                     parts.push(format!(
-                        "  CONSTRAINT {} UNIQUE ({name})",
-                        generated("uq", t, f)
+                        "  CONSTRAINT {} UNIQUE ({})",
+                        generated("uq", t, f),
+                        scoped_columns(m.tenant_key.as_deref(), &col.name)
                     ));
                 }
                 if let Some(check) = col.ty.scalar.constraint(&name) {
@@ -1407,7 +1514,7 @@ impl Schema {
                         "CREATE INDEX {} ON {} ({});",
                         generated("ix", t, f),
                         qtable(&m.table),
-                        quote(&col.name)
+                        scoped_columns(m.tenant_key.as_deref(), &col.name)
                     )
                     .unwrap();
                 }
@@ -1416,7 +1523,27 @@ impl Schema {
         for (t, m) in self.models.iter().enumerate() {
             for (f, col) in m.fields.iter().enumerate() {
                 if let Some(r) = &col.reference {
-                    writeln!(sql,"ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON UPDATE RESTRICT ON DELETE RESTRICT NOT DEFERRABLE;",qtable(&m.table),generated("fk",t,f),quote(&col.name),qtable(&r.table),quote(&r.field)).unwrap();
+                    let target = self
+                        .models
+                        .iter()
+                        .find(|m| m.table == r.table)
+                        .expect("checked reference");
+                    writeln!(sql,"ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON UPDATE RESTRICT ON DELETE RESTRICT NOT DEFERRABLE;",qtable(&m.table),generated("fk",t,f),scoped_columns(m.tenant_key.as_deref(),&col.name),qtable(&r.table),scoped_columns(target.tenant_key.as_deref(),&r.field)).unwrap();
+                }
+            }
+        }
+        if self.is_tenant_scoped() {
+            for (t, m) in self.models.iter().enumerate() {
+                let key = m.tenant_key.as_deref().expect("checked tenant key");
+                let table = qtable(&m.table);
+                let predicate = tenant_predicate(key);
+                writeln!(sql, "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;").unwrap();
+                writeln!(sql, "ALTER TABLE {table} FORCE ROW LEVEL SECURITY;").unwrap();
+                for (name, mode) in [
+                    ("tenant_allow", "PERMISSIVE"),
+                    ("tenant_guard", "RESTRICTIVE"),
+                ] {
+                    writeln!(sql,"CREATE POLICY {} ON {table} AS {mode} FOR ALL TO PUBLIC USING ({predicate}) WITH CHECK ({predicate});",generated(name,t,0)).unwrap();
                 }
             }
         }
@@ -1459,8 +1586,13 @@ impl Schema {
                 };
                 fields.push(format!("      {{\"name\": \"{}\", \"type\": \"{}\", \"nominal\": {nominal}, \"underlying\": \"{}\", \"postgres_type\": \"{}\", \"integer_bounds\": {bounds}, \"nullable\": {}, \"primary\": {}, \"unique\": {}, \"index\": {}, \"reference\": {r}}}",f.name,f.ty.name(),f.ty.scalar.logical_name(),f.ty.scalar.postgres_type(),f.nullable,f.primary,f.unique,f.index));
             }
+            let tenant_metadata = if let Some(key) = &m.tenant_key {
+                format!(", \"tenant_scoped\": true, \"tenant_key\": \"{key}\"")
+            } else {
+                String::new()
+            };
             model_rows.push(format!(
-                "    {{\"name\": \"{}\", \"table\": \"{}\", \"fields\": [\n{}\n    ]}}",
+                "    {{\"name\": \"{}\", \"table\": \"{}\"{tenant_metadata}, \"fields\": [\n{}\n    ]}}",
                 m.name,
                 m.table,
                 fields.join(",\n")
@@ -1569,6 +1701,55 @@ impl Schema {
               .replace("\"required_capability\": \"Read\"","\"required_capability\": \"Lookup\"")).collect::<Vec<_>>();
             json.push_str(&rows.join(",\n"));
             json.push_str("\n  ]");
+        }
+        if let Some(nominal) = self.tenant_nominal() {
+            json = json.replacen("xeo-postgresql-schema-v1", "xeo-postgresql-schema-v5", 1);
+            json.push_str(",\n  \"tenant_security\": {\n");
+            writeln!(json,"    \"tenant_nominal\": \"{nominal}\", \"role_prefix\": \"xeo_tenant_\", \"role_encoding\": \"canonical_lowercase_uuid_hex_no_hyphens\", \"identity\": \"CURRENT_USER\", \"rls_enabled\": true, \"rls_forced\": true, \"execution_supported\": false, \"roles_and_grants_generated\": false,").unwrap();
+            json.push_str("    \"models\": [\n");
+            let mut rows = Vec::new();
+            for (t, m) in self.models.iter().enumerate() {
+                let key = m.tenant_key.as_deref().expect("checked tenant key");
+                let mut primary = String::new();
+                let mut unique = Vec::new();
+                let mut indexes = Vec::new();
+                let mut refs = Vec::new();
+                for (f, col) in m.fields.iter().enumerate() {
+                    let columns = format!("[\"{key}\", \"{}\"]", col.name);
+                    if col.primary {
+                        primary =
+                            format!("{{\"name\": \"__xeo_pk_{t}_{f}\", \"columns\": {columns}}}")
+                    }
+                    if col.unique {
+                        unique.push(format!(
+                            "{{\"name\": \"__xeo_uq_{t}_{f}\", \"columns\": {columns}}}"
+                        ))
+                    }
+                    if col.index {
+                        indexes.push(format!(
+                            "{{\"name\": \"__xeo_ix_{t}_{f}\", \"columns\": {columns}}}"
+                        ))
+                    }
+                    if let Some(r) = &col.reference {
+                        let target = self
+                            .models
+                            .iter()
+                            .find(|m| m.table == r.table)
+                            .expect("checked reference");
+                        let target_key = target
+                            .tenant_key
+                            .as_deref()
+                            .expect("checked target tenant key");
+                        refs.push(format!("{{\"name\": \"__xeo_fk_{t}_{f}\", \"columns\": {columns}, \"target_table\": \"{}\", \"target_columns\": [\"{target_key}\", \"{}\"], \"on_update\": \"RESTRICT\", \"on_delete\": \"RESTRICT\", \"deferrable\": false}}",r.table,r.field));
+                    }
+                }
+                let predicate = tenant_predicate(key)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                rows.push(format!("      {{\"model\": \"{}\", \"table\": \"{}\", \"tenant_scoped\": true, \"tenant_key\": \"{key}\", \"primary_key\": {primary}, \"unique_keys\": [{}], \"indexes\": [{}], \"foreign_keys\": [{}], \"policies\": [{{\"name\": \"__xeo_tenant_allow_{t}_0\", \"mode\": \"PERMISSIVE\", \"command\": \"ALL\", \"role\": \"PUBLIC\", \"using\": \"{predicate}\", \"with_check\": \"{predicate}\"}}, {{\"name\": \"__xeo_tenant_guard_{t}_0\", \"mode\": \"RESTRICTIVE\", \"command\": \"ALL\", \"role\": \"PUBLIC\", \"using\": \"{predicate}\", \"with_check\": \"{predicate}\"}}]}}",m.name,m.table,unique.join(", "),indexes.join(", "),refs.join(", ")));
+            }
+            json.push_str(&rows.join(",\n"));
+            json.push_str("\n    ]\n  }");
         }
         json.push_str("\n}\n");
         json
@@ -2417,6 +2598,9 @@ pub fn parse_mixed_application(source: &str) -> Result<MixedApplication> {
         i: 4,
     }
     .parse(false, false)?;
+    if schema.is_tenant_scoped() {
+        return Err(bad("tenant-aware native execution is not supported"));
+    }
     if schema.lookups.len() != 1 || schema.inserts.len() != 1 || !schema.queries.is_empty() {
         return Err(bad(
             "exactly one lookup and one INSERT, no read-only queries required",
@@ -2895,6 +3079,9 @@ pub fn parse_ordered_application(source: &str) -> Result<OrderedApplication> {
     let mut st = tokens[..first].to_vec();
     st.push(tokens.last().unwrap().clone());
     let (schema, _, _) = Parser { tokens: st, i: 4 }.parse(false, false)?;
+    if schema.is_tenant_scoped() {
+        return Err(bad("tenant-aware native execution is not supported"));
+    }
     if !schema.queries.is_empty() {
         return Err(bad(
             "read-only query declarations forbidden in ordered mixed application",
