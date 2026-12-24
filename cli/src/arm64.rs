@@ -18,7 +18,13 @@ pub(crate) const fn x86_host() -> bool {
     ))
 }
 
-pub(crate) fn link(assembly: &Path, object: &Path, exe: &Path, stdout: bool) -> Result<(), String> {
+pub(crate) fn link(
+    assembly: &Path,
+    object: &Path,
+    exe: &Path,
+    stdout: bool,
+    arena: bool,
+) -> Result<(), String> {
     let (assembler, linker) = if native_host() {
         ("as", "ld")
     } else if x86_host() {
@@ -33,24 +39,26 @@ pub(crate) fn link(assembly: &Path, object: &Path, exe: &Path, stdout: bool) -> 
         Command::new(assembler).arg("-o").arg(object).arg(assembly),
         "GNU AArch64 assembler (no fallback)",
     )?;
+    let mut ld = Command::new(linker);
+    ld.args([
+        "-m",
+        "aarch64linux",
+        "--build-id=none",
+        "-static",
+        "-z",
+        "noexecstack",
+    ]);
+    if arena {
+        // The zero-file-byte BSS must start on a boundary valid on every
+        // admitted 4K/16K/64K ARM kernel. Pure-console command is unchanged.
+        ld.args(["-z", "max-page-size=0x10000"]);
+    }
     super::tool(
-        Command::new(linker)
-            .args([
-                "-m",
-                "aarch64linux",
-                "--build-id=none",
-                "-static",
-                "-z",
-                "noexecstack",
-                "-s",
-                "-o",
-            ])
-            .arg(exe)
-            .arg(object),
+        ld.args(["-s", "-o"]).arg(exe).arg(object),
         "GNU AArch64 linker (no fallback)",
     )?;
     let bytes = fs::read(exe).map_err(|e| e.to_string())?;
-    validate_elf_bytes(&bytes)?;
+    validate_elf_bytes(&bytes, arena)?;
     validate_embedded_policy(&bytes, stdout)
 }
 
@@ -58,7 +66,7 @@ pub(crate) fn link(assembly: &Path, object: &Path, exe: &Path, stdout: bool) -> 
 /// non-writable load segment, no interpreter or dynamic segment, no W+X,
 /// explicit non-executable GNU_STACK. Validate program-header ranges before
 /// indexing. This checks the output, not an assumption about executable names.
-fn validate_elf_bytes(b: &[u8]) -> Result<(), String> {
+fn validate_elf_bytes(b: &[u8], arena: bool) -> Result<(), String> {
     fn bad() -> String {
         "error[BUILD-004]: generated image is not a valid static little-endian AArch64 ELF".into()
     }
@@ -97,6 +105,8 @@ fn validate_elf_bytes(b: &[u8]) -> Result<(), String> {
     let mut real_entry = false;
     let mut stack = false;
     let mut loads: Vec<(u64, u64)> = Vec::new();
+    const PAGE: u64 = 65536;
+    let mut arena_region = None;
     for j in 0..n {
         let off = phoff + 56 * j;
         let kind = get32(b, off);
@@ -114,25 +124,57 @@ fn validate_elf_bytes(b: &[u8]) -> Result<(), String> {
             }
             stack = true;
         }
+        if arena && kind != 1 && kind != 0x6474e551 {
+            return Err(bad()); // no additional loader behavior in arena profile
+        }
         if kind == 1 {
-            if flags & 2 != 0
-                || filesz > memsz
-                || fileoff.checked_add(filesz).ok_or_else(bad)? > b.len() as u64
+            if filesz > memsz || fileoff.checked_add(filesz).ok_or_else(bad)? > b.len() as u64 {
+                return Err(bad());
+            }
+            if flags & 2 != 0 {
+                // A single zero-initialized logical arena, beginning at a
+                // whole 64KiB page to avoid mapping a partial file page.
+                // No writable LOAD at all for pure immutable console.
+                if !arena
+                    || arena_region.is_some()
+                    || flags != 6
+                    || filesz != 0
+                    || memsz != xeo_compiler::aarch64::ARENA_BYTES as u64
+                    || vaddr % PAGE != 0
+                    || fileoff % PAGE != 0
+                    || get64(b, off + 48) != PAGE
+                {
+                    return Err(bad());
+                }
+                arena_region = Some((vaddr, memsz));
+            }
+            if arena
+                && (flags & !7 != 0
+                    || flags & 4 == 0
+                    || get64(b, off + 48) != PAGE
+                    || fileoff % PAGE != vaddr % PAGE)
             {
                 return Err(bad());
             }
-            // The closed console model has no writable image data. Reject all
-            // writable PT_LOAD segments, not merely W+X segments, avoiding
-            // writable/executable page alias even on 16/64 KiB ARM kernels.
             // Entry must designate aligned, file-backed executable bytes,
             // not BSS or an unrelated memory-only region.
             let file_end = vaddr.checked_add(filesz).ok_or_else(bad)?;
             let mem_end = vaddr.checked_add(memsz).ok_or_else(bad)?;
             if memsz != 0 {
-                if loads.iter().any(|&(a, z)| vaddr < z && a < mem_end) {
+                let (start, end) = if arena {
+                    // Conservative page-rounded virtual separation for
+                    // 4K,16K,64K kernels; no writable/executable page alias.
+                    (
+                        vaddr & !(PAGE - 1),
+                        mem_end.checked_add(PAGE - 1).ok_or_else(bad)? & !(PAGE - 1),
+                    )
+                } else {
+                    (vaddr, mem_end)
+                };
+                if loads.iter().any(|&(a, z)| start < z && a < end) {
                     return Err(bad());
                 }
-                loads.push((vaddr, mem_end));
+                loads.push((start, end));
             }
             if flags & 1 != 0 && entry >= vaddr && entry.checked_add(4).ok_or_else(bad)? <= file_end
             {
@@ -140,8 +182,44 @@ fn validate_elf_bytes(b: &[u8]) -> Result<(), String> {
             }
         }
     }
-    if !stack || !real_entry {
+    if !stack || !real_entry || arena_region.is_some() != arena {
         return Err(bad());
+    }
+    if let Some((va, size)) = arena_region {
+        // Confirm the sole allocated+writable section is exactly the same
+        // NOBITS region. Section table is supplementary evidence; LOAD
+        // validation above is authoritative for the kernel image.
+        let shoff = usize::try_from(get64(b, 40)).map_err(|_| bad())?;
+        let shnum = usize::from(get16(b, 60));
+        if get16(b, 58) != 64
+            || shoff < 64
+            || shnum == 0
+            || shoff
+                .checked_add(shnum.checked_mul(64).ok_or_else(bad)?)
+                .ok_or_else(bad)?
+                > b.len()
+        {
+            return Err(bad());
+        }
+        let mut found = 0;
+        for i in 0..shnum {
+            let h = shoff + i * 64;
+            let flags = get64(b, h + 8);
+            if flags & 3 == 3 {
+                if flags != 3
+                    || get32(b, h + 4) != 8
+                    || get64(b, h + 16) != va
+                    || get64(b, h + 32) != size
+                    || get64(b, h + 48) != PAGE
+                {
+                    return Err(bad());
+                }
+                found += 1;
+            }
+        }
+        if found != 1 {
+            return Err(bad());
+        }
     }
     Ok(())
 }
@@ -200,7 +278,27 @@ pub(crate) fn security_report(
     canonical_hash_json: &str,
     embedded: bool,
     stdout: bool,
+    arena: bool,
 ) -> String {
+    let profile = if arena {
+        "console-arena-v1"
+    } else {
+        "console-bootstrap"
+    };
+    let arena_fields = if arena {
+        format!(
+            "  \"arena_cells\": {},\n  \"arena_bss_bytes\": {},\n  \"arena_bss_zero_initialized\": true,\n  \"arena_bss_executable\": false,\n  \"arena_startup_personality_query\": true,\n  \"arena_invalid_handle_exit\": 71,\n  \"arena_exhausted_exit\": 72,\n",
+            xeo_compiler::aarch64::ARENA_CELLS,
+            xeo_compiler::aarch64::ARENA_BYTES
+        )
+    } else {
+        String::new()
+    };
+    let limitations = if arena {
+        "Experimental bounded 128-cell scalar arena console subset only; no listener, database, escaping or local references, heap, exception or contract backend"
+    } else {
+        "Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend"
+    };
     let syscalls = if stdout {
         r#"["write(fd=1)", "exit"]"#
     } else {
@@ -208,7 +306,7 @@ pub(crate) fn security_report(
     };
     format!(
         r#"{{
-  "profile": "console-bootstrap",
+  "profile": "{profile}",
   "target": "linux-aarch64",
   "executable_sha256": "{sha}",
   "manifest_mode": "{mode}",
@@ -221,7 +319,7 @@ pub(crate) fn security_report(
   "manifest_inbound_tcp_approved": null,
   "inbound_tcp_ports": [],
   "inbound_bind_address": null,
-  "outbound": [],
+{arena_fields}  "outbound": [],
   "filesystem_read": [],
   "filesystem_write": [],
   "environment_access": [],
@@ -231,34 +329,49 @@ pub(crate) fn security_report(
   "startup_failure_exit": 125,
   "policy_embedded_in_executable": true,
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance",
-  "limitations": ["Experimental immutable-value console subset only; no listener, database, escaping or local references, arena, heap, exception or contract backend", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
+  "limitations": ["{limitations}", "Console stdout may be any inherited fd 1 authorized by the launcher", "No general resource limits or wall-clock scheduling guarantee", "No separate runtime self-verification of sidecar integrity"]
 }}
 "#
     )
 }
 
-pub(crate) fn verification_report(sha: &str) -> String {
+pub(crate) fn verification_report(sha: &str, arena: bool) -> String {
+    let checks = if arena {
+        r#", "unsigned arena handle range and occupancy", "arena capacity and deterministic normal cleanup", "bounded page-separated zero-file-byte non-executable arena BSS", "startup personality query rejects READ_IMPLIES_EXEC and failure""#
+    } else {
+        ""
+    };
+    let unsupported = if arena {
+        "heap owners"
+    } else {
+        "arena and heap owners"
+    };
     format!(
         r#"{{
   "target": "linux-aarch64",
   "executable_sha256": "{sha}",
   "static_checks_performed": ["lexer", "parser", "name_resolution", "concrete_type_checking", "integer_literal_range_check", "mutable_binding_check", "conservative_return_analysis", "console_import_check", "capability_manifest_check", "closed_AArch64_typed_IR_whitelist", "whole_value_frame_and_argument_slot_type_checks", "static_ELF_architecture_and_segment_validation"],
-  "runtime_checks": ["fixed-width signed and unsigned checked arithmetic", "division by zero", "checked numeric conversions", "seccomp startup success"],
+  "runtime_checks": ["fixed-width signed and unsigned checked arithmetic", "division by zero", "checked numeric conversions", "seccomp startup success"{checks}],
   "formal_verification": "unsupported in AArch64 subset",
   "proven_properties": [],
-  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "unsupported array forms and local/escaping references", "arena and heap owners", "recoverable exceptions", "network and database profiles"],
+  "unsupported": ["full language native parity", "native contract proof or precondition evidence", "unsupported array forms and local/escaping references", "{unsupported}", "recoverable exceptions", "network and database profiles"],
   "native_kernel_validation": "requires separate real Linux AArch64 acceptance"
 }}
 "#
     )
 }
-pub(crate) fn sbom(sha: &str) -> String {
+pub(crate) fn sbom(sha: &str, arena: bool) -> String {
+    let runtime = if arena {
+        "Xeo generated AArch64 machine code, console and fixed scalar arena runtime"
+    } else {
+        "Xeo generated AArch64 machine code and console runtime"
+    };
     format!(
         r#"{{
   "format": "xeo-bootstrap-inventory-v1",
   "target": "linux-aarch64",
   "executable_sha256": "{sha}",
-  "components": [{{"name":"Xeo generated AArch64 machine code and console runtime","version":"{}"}}],
+  "components": [{{"name":"{runtime}","version":"{}"}}],
   "dynamically_linked_libraries": [],
   "note": "minimal native component inventory, not a full SPDX/CycloneDX package SBOM"
 }}
@@ -326,7 +439,7 @@ mod tests {
     #[test]
     fn rejects_wrong_machine_dynamic_wx_unbacked_entry_and_stack() {
         let b = sample();
-        assert!(validate_elf_bytes(&b).is_ok());
+        assert!(validate_elf_bytes(&b, false).is_ok());
         for (off, value, width) in [
             (18, 62, 2),
             (64, 3, 4),
@@ -347,11 +460,73 @@ mod tests {
                 _ => put64(&mut mutated, off, value),
             }
             assert!(
-                validate_elf_bytes(&mutated).is_err(),
+                validate_elf_bytes(&mutated, false).is_err(),
                 "accepted mutated offset {off}"
             );
         }
     }
+    #[test]
+    fn arena_elf_accepts_only_exact_page_aligned_nobits_region() {
+        let mut b = sample();
+        b.resize(640, 0);
+        put16(&mut b, 56, 3); // RX, arena RW, GNU_STACK
+        put64(&mut b, 112, 65536); // RX p_align
+        put32(&mut b, 120, 1);
+        put32(&mut b, 124, 6);
+        put64(&mut b, 128, 0);
+        put64(&mut b, 136, 0x420000);
+        put64(&mut b, 144, 0x420000);
+        put64(&mut b, 152, 0);
+        put64(&mut b, 160, 1152);
+        put64(&mut b, 168, 65536);
+        put32(&mut b, 176, 0x6474e551);
+        put32(&mut b, 180, 6);
+        put64(&mut b, 40, 384);
+        put16(&mut b, 58, 64);
+        put16(&mut b, 60, 2);
+        let sh = 448;
+        put32(&mut b, sh + 4, 8);
+        put64(&mut b, sh + 8, 3);
+        put64(&mut b, sh + 16, 0x420000);
+        put64(&mut b, sh + 32, 1152);
+        put64(&mut b, sh + 48, 65536);
+        assert!(validate_elf_bytes(&b, true).is_ok());
+        assert!(validate_elf_bytes(&b, false).is_err());
+        assert!(validate_elf_bytes(&sample(), true).is_err());
+        for (off, val, width) in [
+            (124, 7, 4),
+            (128, 1, 8),
+            (136, 0x420008, 8),
+            (136, 0x400000, 8),
+            (152, 1, 8),
+            (160, 1153, 8),
+            (160, 1151, 8),
+            (168, 4096, 8),
+            (sh + 4, 1, 4),
+            (sh + 8, 7, 8),
+            (sh + 16, 0x430000, 8),
+            (sh + 32, 1153, 8),
+            (sh + 48, 8, 8),
+            (40, u64::MAX, 8),
+            (60, 0, 2),
+        ] {
+            let mut wrong = b.clone();
+            match width {
+                2 => put16(&mut wrong, off, val as u16),
+                4 => put32(&mut wrong, off, val as u32),
+                _ => put64(&mut wrong, off, val),
+            }
+            assert!(
+                validate_elf_bytes(&wrong, true).is_err(),
+                "accepted arena ELF mutation at {off}"
+            );
+        }
+        let mut extra = b.clone();
+        put16(&mut extra, 56, 4);
+        extra.copy_within(120..176, 232);
+        assert!(validate_elf_bytes(&extra, true).is_err());
+    }
+
     #[test]
     fn linked_filter_bytes_and_descriptor_are_required() {
         for stdout in [false, true] {
@@ -365,7 +540,7 @@ mod tests {
             let fp = off + filter.len();
             put16(&mut b, fp, (filter.len() / 8) as u16);
             put64(&mut b, fp + 8, 0x400000 + off as u64);
-            validate_elf_bytes(&b).unwrap();
+            validate_elf_bytes(&b, false).unwrap();
             validate_embedded_policy(&b, stdout).unwrap();
             assert!(validate_embedded_policy(&b, !stdout).is_err());
             let mut broken = b.clone();

@@ -12,6 +12,7 @@ import platform
 import random
 from pathlib import Path
 import shutil
+import selectors
 import struct
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ AUDIT_AARCH64 = 0xC00000B7
 KILL = 0x80000000
 ALLOW = 0x7FFF0000
 WIDTHS = [(f"Int{n}", True, n) for n in (8,16,32,64)] + [(f"UInt{n}", False,n) for n in (8,16,32,64)]
-STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0}
+STATS = {"arm_elf_built_and_inspected":0,"native_programs_executed":0,"valid_value_oracles":0,"trap_programs":0,"rejections":0,"x86_exact_artifacts":0,"aggregate_value_programs":0,"array_value_programs":0,"array_trap_programs":0,"array_rejections":0,"borrow_value_programs":0,"borrow_trap_programs":0,"borrow_rejections":0,"owned_value_programs":0,"owned_trap_programs":0,"owned_rejections":0,"arena_value_programs":0,"arena_trap_programs":0,"arena_rejections":0,"arena_elf_regions_verified":0,"arena_live_mapping_checks":0,"prior_arm_pure_exact_artifacts":0}
 
 def proc(args, **kw):
     return subprocess.run([str(x) for x in args], capture_output=True, timeout=30, **kw)
@@ -40,7 +41,7 @@ def filter_bytes(stdout):
     else:
         code += [(0x15,1,0,93),(0x06,0,0,KILL),(0x06,0,0,ALLOW)]
     return b"".join(struct.pack("<HBBI",*i) for i in code)
-def inspect(exe, source, stdout, manifest=None):
+def inspect(exe, source, stdout, manifest=None, arena=False):
     b = exe.read_bytes()
     assert b[:7] == b"\x7fELF\x02\x01\x01"
     typ, machine, ver, entry, phoff, _, flags, ehsize, phsize, phnum = struct.unpack_from("<HHIQQQIHHH",b,16)
@@ -50,6 +51,7 @@ def inspect(exe, source, stdout, manifest=None):
     fb = filter_bytes(stdout)
     found = 0
     loads=[]
+    arena_region=None
     for i in range(phnum):
         kind, fl, off, va, pa, filesz, memsz, align=struct.unpack_from("<IIQQQQQQ",b,phoff+56*i)
         assert kind not in (2,3), "dynamic/interpreter segment"
@@ -57,9 +59,16 @@ def inspect(exe, source, stdout, manifest=None):
             assert not stack and not fl&1
             stack=True
         if kind != 1: continue
-        assert not fl&2 and filesz<=memsz and off+filesz<=len(b)
-        assert all(not(va<z and a<va+memsz) for a,z in loads)
-        loads.append((va,va+memsz))
+        assert filesz<=memsz and off+filesz<=len(b)
+        if fl&2:
+            assert arena and arena_region is None and (fl,filesz,memsz,align)==(6,0,1152,65536)
+            assert va%65536==0 and off%65536==0
+            arena_region=(va,memsz)
+        if arena:
+            assert fl&4 and fl<=7 and align==65536 and off%65536==va%65536
+        start,end=(va&~65535, (va+memsz+65535)&~65535) if arena else (va,va+memsz)
+        assert all(not(start<z and a<end) for a,z in loads)
+        loads.append((start,end))
         if fl&1 and va<=entry and entry+4<=va+filesz: valid_entry=True
         if fl&2 or not fl&4: continue
         d=b[off:off+filesz]
@@ -72,6 +81,19 @@ def inspect(exe, source, stdout, manifest=None):
                     found+=1
             pos=d.find(fb,pos+1)
     assert stack and valid_entry and found==1
+    assert (arena_region is not None)==arena
+    if arena:
+        shoff=struct.unpack_from("<Q",b,40)[0]
+        entsize,shnum=struct.unpack_from("<HH",b,58)
+        assert entsize==64 and shnum and shoff+entsize*shnum<=len(b)
+        writable=[]
+        for i in range(shnum):
+            name,kind,flags,va,off,size,link,info,align,ent=struct.unpack_from("<IIQQQQIIQQ",b,shoff+64*i)
+            if flags&3==3:
+                assert (kind,flags,align)==(8,3,65536)
+                writable.append((va,size))
+        assert writable==[arena_region]
+        STATS["arena_elf_regions_verified"]+=1
     digest=sha(b)
     reports={}
     for suffix in ("security","verification","sbom","provenance"):
@@ -80,6 +102,17 @@ def inspect(exe, source, stdout, manifest=None):
         reports[suffix]=doc
     r=reports["security"]
     assert r["stdout_authorized"] is stdout
+    assert r["profile"]==("console-arena-v1" if arena else "console-bootstrap")
+    if arena:
+        assert r["arena_cells"]==128 and r["arena_bss_bytes"]==1152
+        assert r["arena_bss_zero_initialized"] is True and r["arena_bss_executable"] is False
+        assert r["arena_startup_personality_query"] is True
+        assert r["arena_invalid_handle_exit"]==71 and r["arena_exhausted_exit"]==72
+        assert "unsigned arena handle range and occupancy" in reports["verification"]["runtime_checks"]
+        assert "fixed scalar arena" in reports["sbom"]["components"][0]["name"]
+    else:
+        assert not any(k.startswith("arena_") for k in r)
+
     assert r["post_startup_syscalls"]==(["write(fd=1)","exit"] if stdout else ["exit"])
     assert r["policy"]=="deny_by_default" and r["startup_failure_exit"]==125
     assert r["inbound_tcp_ports"]==[] and r["outbound"]==[]
@@ -105,7 +138,7 @@ class Fixtures:
         self.count+=1
         d=self.work/f"case-{self.count:04d}"; d.mkdir()
         return d
-    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False):
+    def program(self, src, expected=b"", code=0, manifest=None, compiler=False, stdout=None, repeat=False, arena=False):
         d=self.folder(); source=d/"main.xeo";source.write_text(src)
         mf=None
         if manifest is not None:
@@ -114,7 +147,7 @@ class Fixtures:
         args=[self.xeoc,"--target","linux-aarch64",source] if compiler else [self.xeo,"build","--target","linux-aarch64",source]
         ok(args)
         exe=d/"build/linux-aarch64/main"
-        digest=inspect(exe,source,stdout,mf)
+        digest=inspect(exe,source,stdout,mf,arena)
         if repeat:
             old=exe.read_bytes()
             ok(args)
@@ -848,6 +881,181 @@ def owned_corpus(f):
     case("move-in-aggregate-and-later-reuse","let a=own(1) let p=P(a:take(a),b:take(a))","struct P{a:Int b:Int}",diag="MOVE-002")
     case("owner-borrow-after-reinit","var a=own(1) let n=take(a) a=own(2) f(&mut a)","fn f(a:&mut Int){}")
 
+def arena_corpus(f):
+    # Existing independent 0.10 allocation, capacity and normal cleanup tests.
+    def case(label,body,defs="",want=None,status=None,repro=False,diag=None):
+        source="import std.io\n"+defs+"\nfn main(){\n"+body+"\n}\n"
+        if want is None and status is None:
+            f.reject(source,reason=diag)
+            STATS["arena_rejections"]+=1
+        else:
+            f.program(source,(want or "").encode(),status or 0,repeat=repro,arena=True)
+            STATS["arena_trap_programs" if status else "arena_value_programs"]+=1
+            if status: STATS["trap_programs"]+=1
+    f.program((ROOT/"examples/arena.xeo").read_text(),b"42\n1000\n",repeat=True,arena=True)
+    STATS["arena_value_programs"]+=1
+    case('direct-use','let x=allocate(42)\nio.println(extract(x))',want='42\n',repro=True)
+    case('temporary-extract','io.println(extract(allocate(17)))',want='17\n')
+    case('string','let x=allocate("hello")\nio.println(extract(x))',want='hello\n')
+    case('numeric-width','let a:ArenaBox<UInt8>=allocate(UInt8(255))\nio.println(extract(a))',want='255\n')
+    case('nominal','let n=allocate(Id(83))\nio.println(unwrap(extract(n)))','type Id=distinct UInt64','83\n')
+    case('generic-return','let n=pass::<Int>(allocate(19))\nio.println(extract(n))','fn pass<T>(x:ArenaBox<T>)->ArenaBox<T>{return x}','19\n')
+    case('move-rebind','var n=allocate(1)\nn=n\nio.println(extract(n))',want='1\n')
+    case('reassign-release','var n=allocate(0)\nvar i=0\nwhile i<1000{n=allocate(i) i+=1}\nio.println(extract(n))',want='999\n')
+    case('explicit-drop-reuse','var i=0\nwhile i<2000{drop(allocate(i)) i+=1}\nio.println(i)',want='2000\n')
+    case('lexical-scope-reuse','var i=0\nwhile i<3000{let n=allocate(i) i+=1}\nio.println(i)',want='3000\n')
+    case('conditional-cleanup','var i=0\nwhile i<1000{let n=allocate(i) if i%2==0{drop(n)} i+=1}\nio.println(i)',want='1000\n')
+    case('match-cleanup','var i=0\nwhile i<1000{match E.A(){A=>{let n=allocate(i)} B=>{let n=allocate(1)}} i+=1}\nio.println(i)','enum E{A B}','1000\n')
+    case('parameter-cleanup','var i=0\nwhile i<2000{consume(allocate(i)) i+=1}\nio.println(i)','fn consume(n:ArenaBox<Int>){}','2000\n')
+    case('early-return-cleanup','var i=0\nwhile i<1000{let n=go(i) i+=1}\nio.println(i)','fn go(x:Int)->Int{let a=allocate(x) if x>=0{return x} return 0}','1000\n')
+    case('aggregate-return-cleanup','var i=0\nwhile i<1000{let p=go(i) i+=1}\nlet p=go(7)\nio.println(p.x)','struct P{x:Int} fn go(n:Int)->P{let a=allocate(n) return P(x:n)}','7\n')
+    case('owner-return-cleanup','var i=0\nwhile i<1000{let a=go(allocate(i)) let b=extract(a) i+=1}\nio.println(i)','fn go(n:ArenaBox<Int>)->ArenaBox<Int>{let t=allocate(0) return n}','1000\n')
+    case('recursive-return','let a=go(allocate(42),12)\nio.println(extract(a))','fn go(a:ArenaBox<Int>,n:Int)->ArenaBox<Int>{if n==0{return a}let tmp=allocate(n) return go(a,n-1)}','42\n')
+    live='\n'.join(f'let n{i}=allocate({i})' for i in range(128))
+    case('exact-capacity',live+'\nio.println(extract(n127))',want='127\n')
+    case('capacity-fatal',live+'\nlet overflow=allocate(999)',status=72)
+    case('full-then-release',live+'\ndrop(n0)\nlet next=allocate(999)\nio.println(extract(next))',want='999\n')
+    live_var=live.replace('let n0=','var n0=',1)
+    case('rhs-before-drop',live_var+'\nn0=allocate(999)',status=72)
+    for name,body,defs in [
+        ('double-extract','let n=allocate(1)\nlet a=extract(n)\nlet b=extract(n)',''),
+        ('drop-then-extract','let n=allocate(1)\ndrop(n)\nlet a=extract(n)',''),
+        ('move-then-drop','let n=allocate(1)\nlet b=n\ndrop(n)',''),
+        ('double-arg','let n=allocate(1)\nf(n,n)','fn f(a:ArenaBox<Int>,b:ArenaBox<Int>){}'),
+        ('after-conditional','let n=allocate(1)\nif true{drop(n)}\nlet a=extract(n)',''),
+        ('loop-consume','let n=allocate(1)\nwhile false{drop(n)}',''),
+        ('wrong-type','let n:ArenaBox<Bool>=allocate(1)',''),
+        ('implicit-narrow','let n:ArenaBox<UInt8>=allocate(1)',''),
+        ('wrong-extract','let n=extract(1)',''),
+        ('wrong-drop','drop(1)',''),
+        ('owned-instead-of-arena','let n=own(1)\ndrop(n)',''),
+        ('nested-arena','let n=allocate(allocate(1))',''),
+        ('nested-owned','let n=allocate(own(1))',''),
+        ('allocate-aggregate','let n=allocate(P(x:1))','struct P{x:Int}'),
+        ('arena-field','', 'struct P{x:ArenaBox<Int>}'),
+        ('arena-enum','', 'enum E{V(x:ArenaBox<Int>)}'),
+        ('optional-arena','let n=Optional<ArenaBox<Int>>.None()',''),
+        ('explicit-generic-arg','f::<ArenaBox<Int>>()','fn f<T>(){}'),
+        ('borrow-arena','let n=allocate(1)\nf(&n)','fn f(a:&Int){}'),
+        ('arena-reference-type','','fn f(a:&ArenaBox<Int>){}'),
+        ('print-handle','let n=allocate(1)\nio.println(n)',''),
+        ('cast-handle','let n=allocate(1)\nlet a=Int(n)',''),
+        ('compare-handle','let n=allocate(1)\nlet a=n==n',''),
+        ('unused-temp','allocate(1)',''),
+        ('self-reinit-moved','var n=allocate(1)\ndrop(n)\nn=n',''),
+    ]:case(name,body,defs)
+    # arena_scope_cleanup_reassignment_returns_and_temporary_transfers
+    f.program(r'''import std.io
+        type Id=distinct UInt64
+        struct P{x:Int}
+        enum Choice{A B}
+        fn pass<T>(a:ArenaBox<T>)->ArenaBox<T>{
+            let extra=allocate(0)
+            return a
+        }
+        fn recurse(n:Int,a:ArenaBox<Int>)->ArenaBox<Int>{
+            let extra=allocate(n)
+            if n==0{return a}
+            return recurse(n-1,a)
+        }
+        fn consume(a:ArenaBox<Int>){let extra=allocate(1)}
+        fn early(flag:Bool)->Int{
+            let a=allocate(7)
+            if flag{return extract(a)}
+            return 2
+        }
+        fn aggregate()->P{let a=allocate(42) return P(x:10)}
+        fn main(){
+            let a=pass::<Id>(allocate(Id(18446744073709551615)))
+            io.println(unwrap(extract(a)))
+            let b=recurse(10,allocate(55))
+            io.println(extract(b))
+            var i=0
+            var value=allocate(0)
+            while i<4000{
+                let local=allocate(i)
+                if i%2==0{let n=extract(local)}else{let other=allocate(i)}
+                match Choice.B(){A=>{let x=allocate(1)} B=>{let y=allocate(2)}}
+                consume(allocate(i))
+                let n=early(i%2==0)
+                let p=aggregate()
+                value=allocate(n+p.x)
+                value=value
+                i+=1
+            }
+            io.println(extract(value))
+            io.println(extract(allocate("Ada")))
+            drop(allocate(99))
+        }''', b'18446744073709551615\n55\n12\nAda\n',arena=True)
+    STATS["arena_value_programs"]+=1
+
+    # Cross-stage cleanup and sealed image profile variations.
+    f.program("fn main(){drop(allocate(1))}",stdout=False,arena=True,repeat=True)
+    STATS["arena_value_programs"]+=1
+    f.program('import std.io fn main(){io.println(extract(allocate(42)))}',b"42\n",
+              manifest='[security]\ndefault="deny"\n[console]\nstdout=true\n',arena=True,compiler=True,repeat=True)
+    STATS["arena_value_programs"]+=1
+    case("mixed-scalar-owned-arena","let a=own(1) let b=allocate(take(a)+2) io.println(extract(b))",want="3\n")
+    case("signed-min-arena","let a=allocate(Int64(-9223372036854775808)) io.println(extract(a))",want="-9223372036854775808\n")
+    case("six-arena-argument-abi","io.println(sum(allocate(1),allocate(2),allocate(3),allocate(4),allocate(5),allocate(6)))",
+         "fn sum(a:ArenaBox<Int>,b:ArenaBox<Int>,c:ArenaBox<Int>,d:ArenaBox<Int>,e:ArenaBox<Int>,f:ArenaBox<Int>)->Int{return extract(a)+extract(b)+extract(c)+extract(d)+extract(e)+extract(f)}",want="21\n")
+    case("arena-extracted-aggregate-array","let a=allocate(UInt64(5)) let b=allocate(UInt64(7)) let rows:[UInt64;2]=[extract(a),extract(b)] io.println(rows[0]+rows[1])",want="12\n")
+    case("arena-extract-ordinary-borrow","let a=allocate(41) var b=extract(a) bump(&mut b) io.println(b)","fn bump(a:&mut Int){*a+=1}",want="42\n")
+    case("arena-fatal-arithmetic",'let a=allocate(UInt8(255)) io.println("before") io.println(extract(a)+UInt8(1)) io.println("after")',want="before\n",status=70)
+    case("arena-affine-array","let a:[ArenaBox<Int>;1]=[allocate(1)]")
+    case("arena-exception-cleanup-unsupported","try {let a=allocate(1) bad()} catch E{}","type E=distinct Int fn bad() throws E{throw E(1)}")
+    case("arena-to-owned-wrap","let a=allocate(1) let b=own(a)")
+    case("arena-borrow-after-reinit","var a=allocate(1) drop(a) a=allocate(2) f(&mut a)","fn f(a:&mut Int){}")
+    # A declared callable arena operation is retained even if main does not
+    # use it: emitted helper footprint must still match resolved IR exactly.
+    f.program("fn unused(){drop(allocate(1))} fn main(){}",stdout=False,arena=True)
+    STATS["arena_value_programs"]+=1
+    # Pure owner and pure scalar builds are independently inspected above:
+    # neither permits any writable PT_LOAD or arena sidecar fields.
+
+def arena_map_probe(f):
+    # This test process deliberately waits in Xeo after notifying the host.
+    # Native host reads that child's own maps, checks arena pages, then stops
+    # only this test process. Cross mode cannot claim effective mappings.
+    d=f.folder()
+    source=d/"map.xeo"
+    source.write_text('import std.io fn main(){let a=allocate(1) io.println("ready") while true{}}')
+    ok([f.xeo,"build","--target","linux-aarch64",source])
+    exe=d/"build/linux-aarch64/map"
+    inspect(exe,source,True,arena=True)
+    if not f.native:
+        return
+    image=exe.read_bytes()
+    phoff=struct.unpack_from("<Q",image,32)[0]
+    phnum=struct.unpack_from("<H",image,56)[0]
+    rw=[]
+    for i in range(phnum):
+        kind,flags,off,va,pa,filesz,memsz,align=struct.unpack_from("<IIQQQQQQ",image,phoff+i*56)
+        if kind==1 and flags&2: rw.append((va,va+memsz))
+    assert len(rw)==1
+    child=subprocess.Popen([str(exe)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(child.stdout,selectors.EVENT_READ)
+            assert sel.select(10),"arena child never reached user code"
+            assert child.stdout.readline()==b"ready\n"
+        maps=Path(f"/proc/{child.pid}/maps").read_text()
+        containing=[]
+        for line in maps.splitlines():
+            region,permissions,*_=line.split()
+            lo,hi=(int(x,16) for x in region.split("-"))
+            if lo<=rw[0][0] and hi>=rw[0][1]:
+                containing.append((lo,hi,permissions))
+        assert len(containing)==1 and containing[0][2]=="rw-p",maps
+        STATS["arena_live_mapping_checks"]+=1
+        STATS["native_programs_executed"]+=1
+    finally:
+        child.terminate()
+        try: child.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+
 def corpus(f):
     f.program("fn main(){}",stdout=False,repeat=True)
     f.program('import std.io fn main(){io.println("Hello, Xeo!")}',b"Hello, Xeo!\n",repeat=True)
@@ -888,7 +1096,9 @@ fn main(){io.println(six(18446744073709551615,255,-128,9223372036854775808,-3276
     array_corpus(f)
     borrow_corpus(f)
     owned_corpus(f)
-    for name in ("arena.xeo","exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
+    arena_corpus(f)
+    arena_map_probe(f)
+    for name in ("exceptions.xeo","finally.xeo","finite_requires/verified.xeo","finite_proof/verified.xeo","postgresql_schema/billing.xeo"):
         f.reject((ROOT/"examples"/name).read_text(),reason="TARGET-002")
     f.reject("struct A{n:[Int;2]} fn main(){let a=A(n:[1,2])}",reason="TYPE-016")
     f.reject((ROOT/"examples/owned_heap/main.xeo").read_text(),manifest=(ROOT/"examples/owned_heap/xeo.toml").read_text(),reason="TARGET-002")
@@ -952,12 +1162,27 @@ def x86_compare(f,baseline):
             assert a==Path(str(new)+suffix).read_bytes()==Path(str(explicit)+suffix).read_bytes(),(name,suffix)
         STATS["x86_exact_artifacts"]+=1
 
+def prior_arm_pure_compare(f,baseline):
+    for name in ("hello.xeo","control.xeo","structs.xeo","borrowing.xeo","fixed_arrays.xeo","ownership.xeo","manifest_console/hello.xeo"):
+        source=ROOT/"examples"/name
+        d=f.folder();src=d/source.name;shutil.copyfile(source,src)
+        if (source.parent/"xeo.toml").is_file(): shutil.copyfile(source.parent/"xeo.toml",d/"xeo.toml")
+        old=d/"old-arm";new=d/"new-arm"
+        ok([baseline,"build","--target","linux-aarch64",src,"-o",old])
+        ok([f.xeo,"build","--target","linux-aarch64",src,"-o",new])
+        # For profiles without an arena the compiler emits the same native
+        # bytes and sidecars, not merely the same stdout.
+        for suffix in ("",".security.json",".verification.json",".sbom.json",".provenance.json"):
+            assert Path(str(old)+suffix).read_bytes()==Path(str(new)+suffix).read_bytes(),(name,suffix)
+        STATS["prior_arm_pure_exact_artifacts"]+=1
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--mode",choices=["cross","native"],required=True)
     p.add_argument("--xeo",type=Path,required=True)
     p.add_argument("--xeoc",type=Path,required=True)
     p.add_argument("--baseline-xeo",type=Path)
+    p.add_argument("--prior-arm-xeo",type=Path)
     args=p.parse_args()
     native=args.mode=="native"
     assert platform.system()=="Linux"
@@ -975,6 +1200,9 @@ def main():
         if args.baseline_xeo is not None:
             assert not native
             x86_compare(f,args.baseline_xeo.resolve())
+        if args.prior_arm_xeo is not None:
+            assert not native
+            prior_arm_pure_compare(f,args.prior_arm_xeo.resolve())
     print(json.dumps({"mode":args.mode,"kernel_machine":platform.machine(),"native_runtime_claim":native,**STATS},indent=2))
 
 if __name__=="__main__":

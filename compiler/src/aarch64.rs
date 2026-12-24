@@ -13,6 +13,8 @@ use std::fmt::Write;
 
 const ABI_ARGS: usize = 6; // preserve the existing language's scalar limit
 const MAX_SLOTS: usize = 4096;
+pub const ARENA_CELLS: usize = 128;
+pub const ARENA_BYTES: usize = ARENA_CELLS * 9;
 const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7;
 const SYS_WRITE: u32 = 64;
 const SYS_EXIT: u32 = 93;
@@ -75,8 +77,15 @@ fn owned_value(t: &Type) -> bool {
     matches!(t, Type::Owned(inner)
         if matches!(inner.as_ref(), Type::Primitive(p) | Type::Nominal {repr:p,..} if primitive(p)))
 }
+fn arena_value(t: &Type) -> bool {
+    matches!(t, Type::ArenaBox(inner)
+        if matches!(inner.as_ref(), Type::Primitive(p) | Type::Nominal {repr:p,..} if primitive(p)))
+}
+fn owner_value(t: &Type) -> bool {
+    owned_value(t) || arena_value(t)
+}
 fn value(t: &Type) -> bool {
-    copy_value(t) || owned_value(t)
+    copy_value(t) || owner_value(t)
 }
 
 // References are not values. Only an exact one-word parameter slot can
@@ -175,7 +184,63 @@ fn owners_preserved(before: &Slots, after: &Slots) -> bool {
     before
         .iter()
         .zip(after)
-        .all(|(b, a)| !b.as_ref().is_some_and(|(_, t, _)| owned_value(t)) || b == a)
+        .all(|(b, a)| !b.as_ref().is_some_and(|(_, t, _)| owner_value(t)) || b == a)
+}
+// Arena cleanup must never interpret another kind of frame slot as a
+// handle, even if malformed IR attempts a disjoint-branch type overlap.
+fn frame_value(f: &ir::Function, slot: usize, ty: &Type) -> Result<()> {
+    let range = slot_range(slot, ty, f.locals)?;
+    if arena_value(ty) {
+        require(
+            f.arena_slots.binary_search(&slot).is_ok(),
+            "arena owner slot missing cleanup metadata",
+        )
+    } else {
+        require(
+            !f.arena_slots.iter().any(|a| range.contains(a)),
+            "non-arena value overlaps arena cleanup slot",
+        )
+    }
+}
+fn declared_arena_slots(f: &ir::Function) -> Vec<usize> {
+    fn visit(body: &[S], out: &mut Vec<usize>) {
+        for stmt in body {
+            match stmt {
+                S::Store(slot, e) if arena_value(&e.ty) => out.push(*slot),
+                S::If(_, a, b) => {
+                    visit(a, out);
+                    visit(b, out);
+                }
+                S::While(_, b) => visit(b, out),
+                S::Match(_, arms) => {
+                    for a in arms {
+                        visit(&a.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut slots = Vec::new();
+    let mut arg_slot = 0;
+    for ty in &f.args {
+        if arena_value(ty) {
+            slots.push(arg_slot);
+        }
+        arg_slot += ty.words();
+    }
+    visit(&f.body, &mut slots);
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+fn new_arenas_cleaned(before: &Slots, after: &Slots) -> bool {
+    before.iter().zip(after).all(|(b, a)| {
+        b.is_some()
+            || !a
+                .as_ref()
+                .is_some_and(|(_, ty, live)| *live && arena_value(ty))
+    })
 }
 fn aggregate_range(
     offset: usize,
@@ -225,10 +290,7 @@ pub fn validate(p: &ir::Program) -> Result<()> {
             f.requires.is_none(),
             "native precondition gates are unsupported",
         )?;
-        require(
-            f.arena_slots.is_empty() && f.heap_slots.is_empty(),
-            "arena and heap storage are unsupported",
-        )?;
+        require(f.heap_slots.is_empty(), "owned heap storage is unsupported")?;
         require(
             f.args.len() <= ABI_ARGS && f.args.iter().all(parameter),
             "only up to six supported value or reference arguments are admitted",
@@ -251,11 +313,17 @@ pub fn validate(p: &ir::Program) -> Result<()> {
                     .is_some_and(|n| n <= MAX_SLOTS),
             "invalid or excessive activation frame size",
         )?;
+        require(
+            f.arena_slots.iter().all(|slot| *slot < f.locals)
+                && f.arena_slots == declared_arena_slots(f),
+            "invalid arena cleanup slot metadata",
+        )?;
     }
     for f in &p.functions {
         let mut slots = vec![None; f.locals];
         let mut next = 0;
         for ty in &f.args {
+            frame_value(f, next, ty)?;
             set_slot(&mut slots, next, ty, true)?;
             next += ty.words();
         }
@@ -355,7 +423,7 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
             read_slot(slots, *slot, &e.ty)
         }
         E::MoveLocal(slot) => {
-            require(owned_value(&e.ty), "only scalar Owned values can move")?;
+            require(owner_value(&e.ty), "only scalar affine values can move")?;
             read_slot(slots, *slot, &e.ty)?;
             slots[*slot].as_mut().expect("validated live owner").2 = false;
             Ok(())
@@ -409,6 +477,28 @@ fn validate_expr(p: &ir::Program, slots: &mut Slots, e: &Expr) -> Result<()> {
                 }
             }
             Ok(())
+        }
+        E::ArenaAllocate(v) => {
+            validate_expr(p, slots, v)?;
+            require(
+                arena_value(&e.ty)
+                    && matches!(&e.ty, Type::ArenaBox(inner) if inner.as_ref()==&v.ty),
+                "invalid exact arena allocation payload",
+            )
+        }
+        E::ArenaExtract(v) | E::ArenaDrop(v) => {
+            validate_expr(p, slots, v)?;
+            require(
+                arena_value(&v.ty)
+                    && match &e.kind {
+                        E::ArenaExtract(_) => {
+                            matches!(&v.ty,Type::ArenaBox(inner) if inner.as_ref()==&e.ty)
+                        }
+                        E::ArenaDrop(_) => e.ty == Type::Unit,
+                        _ => false,
+                    },
+                "invalid arena consume operation",
+            )
         }
         E::Deref(slot) => read_reference(slots, *slot, &e.ty, false),
         E::Construct(fields) => validate_fields(p, slots, &e.ty, None, fields),
@@ -548,7 +638,33 @@ fn validate_stmts(
             S::Store(slot, e) => {
                 validate_expr(p, slots, e)?;
                 require(value(&e.ty), "only by-value local storage is supported")?;
+                frame_value(f, *slot, &e.ty)?;
                 set_slot(slots, *slot, &e.ty, false)?;
+            }
+            S::DropArenaSlots(drops) => {
+                require(
+                    !drops.is_empty() && drops.windows(2).all(|w| w[0] > w[1]),
+                    "invalid arena scope cleanup order",
+                )?;
+                for slot in drops {
+                    require(
+                        f.arena_slots.binary_search(slot).is_ok(),
+                        "unregistered arena cleanup slot",
+                    )?;
+                    let entry = slots
+                        .get_mut(*slot)
+                        .and_then(Option::as_mut)
+                        .ok_or_else(|| {
+                            unsupported("arena cleanup requires initialized root slot")
+                        })?;
+                    require(
+                        entry.0 == *slot && arena_value(&entry.1),
+                        "arena cleanup of nonowner",
+                    )?;
+                    // A moved value has a runtime zero sentinel. A maybe-moved
+                    // value may still need runtime release on the live path.
+                    entry.2 = false;
+                }
             }
             S::StoreRef(slot, e) => {
                 validate_expr(p, slots, e)?;
@@ -575,6 +691,10 @@ fn validate_stmts(
                 let mut b = slots.clone();
                 let ra = validate_stmts(p, f, &mut a, yes)?;
                 let rb = validate_stmts(p, f, &mut b, no)?;
+                require(
+                    (ra || new_arenas_cleaned(slots, &a)) && (rb || new_arenas_cleaned(slots, &b)),
+                    "missing arena scope cleanup on continuing branch",
+                )?;
                 match (ra, rb) {
                     (true, true) => terminal = true,
                     (true, false) => retain_outer(slots, &b),
@@ -596,7 +716,9 @@ fn validate_stmts(
                 let mut loop_slots = slots.clone();
                 let returns = validate_stmts(p, f, &mut loop_slots, block)?;
                 require(
-                    returns || owners_preserved(&before, &loop_slots),
+                    returns
+                        || (owners_preserved(&before, &loop_slots)
+                            && new_arenas_cleaned(&before, &loop_slots)),
                     "loop backedge changes affine availability",
                 )?;
                 *slots = before;
@@ -630,10 +752,15 @@ fn validate_stmts(
                         for i in range {
                             payload[i] = true;
                         }
+                        frame_value(f, bind.slot, &bind.ty)?;
                         set_slot(&mut local, bind.slot, &bind.ty, true)?;
                     }
                     let returns = validate_stmts(p, f, &mut local, &arm.body)?;
                     if !returns {
+                        require(
+                            new_arenas_cleaned(slots, &local),
+                            "missing arena scope cleanup on continuing match arm",
+                        )?;
                         if let Some(merged) = &mut merged {
                             merge_slots(merged, &local);
                         } else {
@@ -657,6 +784,43 @@ fn validate_stmts(
         }
     }
     Ok(terminal)
+}
+
+/// Exact arena runtime presence derived from already validated typed IR.
+pub fn uses_arena(p: &ir::Program) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match &e.kind {
+            E::ArenaAllocate(_) | E::ArenaExtract(_) | E::ArenaDrop(_) => true,
+            E::Call(_, args) => args.iter().any(expr),
+            E::Construct(fields) | E::EnumConstruct { fields, .. } => {
+                fields.iter().any(|(_, v)| expr(v))
+            }
+            E::Field(v, _)
+            | E::ArrayLength(v)
+            | E::Print(v)
+            | E::NominalWrap(v)
+            | E::NominalUnwrap(v)
+            | E::Convert { value: v, .. }
+            | E::Unary(_, v) => expr(v),
+            E::Index { base, index } => expr(base) || expr(index),
+            E::Binary(_, a, b) => expr(a) || expr(b),
+            _ => false,
+        }
+    }
+    fn stmts(body: &[S]) -> bool {
+        body.iter().any(|s| match s {
+            S::Store(_, v) | S::StoreRef(_, v) | S::Expr(v) => expr(v),
+            S::DropArenaSlots(slots) => !slots.is_empty(),
+            S::Return(v) => v.as_ref().is_some_and(expr),
+            S::If(c, a, b) => expr(c) || stmts(a) || stmts(b),
+            S::While(c, b) => expr(c) || stmts(b),
+            S::Match(v, arms) => expr(v) || arms.iter().any(|a| stmts(&a.body)),
+            _ => false,
+        })
+    }
+    p.functions
+        .iter()
+        .any(|f| !f.arena_slots.is_empty() || stmts(&f.body))
 }
 
 type FilterInsn = (u16, u8, u8, u32);
@@ -707,8 +871,14 @@ pub fn expected_filter_bytes(stdout: bool) -> Vec<u8> {
 
 pub fn generate(p: &ir::Program) -> Result<String> {
     validate(p)?;
+    let arena = uses_arena(p);
+    let mut startup = String::from(STARTUP_HEAD);
+    if arena {
+        startup.push_str(ARENA_STARTUP_GUARD);
+    }
+    startup.push_str(STARTUP_FILTER);
     let mut g = Generator {
-        out: String::from(STARTUP),
+        out: startup,
         strings: Vec::new(),
         labels: 0,
         end: String::new(),
@@ -724,6 +894,9 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     }
     if p.stdout {
         g.out.push_str(IO_RUNTIME);
+    }
+    if arena {
+        g.out.push_str(ARENA_RUNTIME);
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -751,11 +924,14 @@ pub fn generate(p: &ir::Program) -> Result<String> {
             writeln!(g.out, "  .byte {nums}").unwrap();
         }
     }
+    if arena {
+        writeln!(g.out,".section .bss,\"aw\",%nobits\n.balign 65536\n.Larena_data:\n  .zero {}\n.Larena_occupied:\n  .zero {}", ARENA_CELLS*8, ARENA_CELLS).unwrap();
+    }
     g.out.push_str(".section .note.GNU-stack,\"\",%progbits\n");
     Ok(g.out)
 }
 
-const STARTUP: &str = r#".arch armv8-a
+const STARTUP_HEAD: &str = r#".arch armv8-a
 .section .text
 .global _start
 .type _start, %function
@@ -773,7 +949,17 @@ _start:
   mov x8, #167
   svc #0
   cbnz x0, .Lstartup_fail
-  // prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog, 0, 0).
+"#;
+// Query only: inherited READ_IMPLIES_EXEC weakens NX on some Linux
+// configurations. Never enable or change personality. No personality syscall
+// after seccomp. Refuse unexpected/error/unsafe results before language entry.
+const ARENA_STARTUP_GUARD: &str = r#"  mov w0, #-1
+  mov x8, #92
+  svc #0
+  tbnz x0, #63, .Lstartup_fail
+  tbnz x0, #22, .Lstartup_fail
+"#;
+const STARTUP_FILTER: &str = r#"  // prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog, 0, 0).
   mov x0, #22
   mov x1, #2
   adrp x2, .Lseccomp_program
@@ -894,6 +1080,10 @@ impl Generator {
             self.imm("x9", frame as u64);
             self.emit("sub sp, sp, x9");
         }
+        for slot in &f.arena_slots {
+            self.slot_address(*slot);
+            self.emit("str xzr, [x9]");
+        }
         if let Some(slot) = self.hidden_return {
             // Private Xeo ABI uses x8 as the caller-owned result address.
             // Preserve before nested calls or stdout syscalls clobber x8.
@@ -918,6 +1108,13 @@ impl Generator {
             self.emit("brk #0");
         }
         self.mark(&self.end.clone());
+        if !f.arena_slots.is_empty() {
+            self.push();
+            for slot in f.arena_slots.iter().rev() {
+                self.drop_arena_slot(*slot);
+            }
+            self.pop("x0");
+        }
         self.emit("mov sp, x29");
         self.emit("ldp x29, x30, [sp], #16");
         self.emit("ret");
@@ -927,12 +1124,31 @@ impl Generator {
             "checked scratch plan must match lowering"
         );
     }
+    fn drop_arena_slot(&mut self, slot: usize) {
+        let skip = self.label();
+        self.slot_address(slot);
+        self.emit("ldr x0, [x9]");
+        self.emit(format!("cbz x0, {skip}"));
+        self.emit("str xzr, [x9]");
+        self.emit("bl .Larena_extract");
+        self.mark(&skip);
+    }
     fn stmts(&mut self, body: &[ir::Stmt]) {
         for stmt in body {
             match stmt {
                 S::Store(slot, e) => {
                     self.expr(e);
+                    if e.ty.arena() {
+                        self.push(); // preserve new owner while dropping prior one
+                        self.drop_arena_slot(*slot);
+                        self.pop("x0");
+                    }
                     self.store_value(&e.ty, *slot, e.ty.words(), 0);
+                }
+                S::DropArenaSlots(slots) => {
+                    for slot in slots {
+                        self.drop_arena_slot(*slot);
+                    }
                 }
                 S::StoreRef(slot, e) => {
                     // Evaluate the RHS first; only then load the immutable
@@ -1090,6 +1306,17 @@ impl Generator {
                 } else {
                     self.slot_address(*slot);
                     self.emit("ldr x0, [x9]");
+                }
+            }
+            E::ArenaAllocate(v) => {
+                self.expr(v);
+                self.emit("bl .Larena_allocate");
+            }
+            E::ArenaExtract(v) | E::ArenaDrop(v) => {
+                self.expr(v);
+                self.emit("bl .Larena_extract");
+                if matches!(e.kind, E::ArenaDrop(_)) {
+                    self.emit("mov x0, xzr");
                 }
             }
             E::MoveLocal(slot) => {
@@ -1360,6 +1587,55 @@ impl Generator {
     }
 }
 
+// Private single-threaded 128-cell arena. No system allocator or syscall.
+// Only 1..128 handles are valid; the compiler's zero sentinel is never
+// accepted at explicit extraction. Historical handles do not have generations.
+const ARENA_RUNTIME: &str = r#"
+.Larena_allocate:
+  mov x10, xzr
+  adrp x9, .Larena_occupied
+  add x9, x9, :lo12:.Larena_occupied
+.Larena_scan:
+  cmp x10, #128
+  b.hs .Larena_exhausted
+  ldrb w11, [x9, x10]
+  cbz w11, .Larena_found
+  cmp w11, #1
+  b.ne .Larena_invalid
+  add x10, x10, #1
+  b .Larena_scan
+.Larena_found:
+  adrp x11, .Larena_data
+  add x11, x11, :lo12:.Larena_data
+  str x0, [x11, x10, lsl #3]
+  mov w12, #1
+  strb w12, [x9, x10]
+  add x0, x10, #1
+  ret
+.Larena_extract:
+  cbz x0, .Larena_invalid
+  cmp x0, #128
+  b.hi .Larena_invalid
+  sub x10, x0, #1
+  adrp x9, .Larena_occupied
+  add x9, x9, :lo12:.Larena_occupied
+  ldrb w11, [x9, x10]
+  cmp w11, #1
+  b.ne .Larena_invalid
+  adrp x11, .Larena_data
+  add x11, x11, :lo12:.Larena_data
+  ldr x0, [x11, x10, lsl #3]
+  str xzr, [x11, x10, lsl #3]
+  strb wzr, [x9, x10]
+  ret
+.Larena_invalid:
+  mov x0, #71
+  b .Lexit
+.Larena_exhausted:
+  mov x0, #72
+  b .Lexit
+"#;
+
 // Linux AArch64 syscall ABI: x8 syscall, x0..x5 arguments, x0 result.
 // Only this routine calls write, always on literal fd 1. AArch64 LE
 // immutable strings are [u64 length][UTF-8 bytes], like the x86 representation.
@@ -1454,6 +1730,85 @@ const IO_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_target_rejects_bad_owner_metadata_and_scope_cleanup() {
+        fn rejected(p: &ir::Program) {
+            assert!(validate(p).is_err());
+            assert!(generate(p).is_err());
+        }
+        let original =
+            crate::check("fn main(){var n=allocate(1) let a=extract(n) n=allocate(2) drop(n)}")
+                .unwrap();
+        assert!(uses_arena(&original));
+        assert!(generate(&original).is_ok());
+        let main = original.main;
+        for mutation in 0..5 {
+            let mut p = original.clone();
+            let f = &mut p.functions[main];
+            match mutation {
+                0 => f.arena_slots.clear(),
+                1 => f.arena_slots.push(f.arena_slots[0]),
+                2 => f.arena_slots.push(usize::MAX),
+                3 => f.arena_slots.push(1), // ordinary scalar slot
+                4 => {
+                    let S::Store(_, e) = &mut f.body[0] else {
+                        panic!()
+                    };
+                    let E::ArenaAllocate(v) = &mut e.kind else {
+                        panic!()
+                    };
+                    **v = Expr {
+                        ty: Type::BOOL,
+                        kind: E::Bool(true),
+                    };
+                }
+                _ => unreachable!(),
+            }
+            rejected(&p);
+        }
+        let mut p = crate::check("fn main(){if true{let a=allocate(1)}else{let b=2}}").unwrap();
+        assert!(generate(&p).is_ok());
+        let S::If(_, yes, no) = &mut p.functions[p.main].body[0] else {
+            panic!()
+        };
+        let S::Store(arena_slot, _) = yes[0] else {
+            panic!()
+        };
+        let S::Store(slot, _) = &mut no[0] else {
+            panic!()
+        };
+        *slot = arena_slot; // mutually exclusive paths may not alias cleanup metadata
+        rejected(&p);
+
+        let mut p = crate::check("fn main(){var i=0 while i<3{let a=allocate(i) i+=1}}").unwrap();
+        assert!(generate(&p).is_ok());
+        let S::While(_, body) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        assert!(matches!(body.last(), Some(S::DropArenaSlots(_))));
+        body.pop();
+        rejected(&p);
+
+        let mut p = crate::check("fn main(){let b=0 if true{let a=allocate(1)}}").unwrap();
+        let S::If(_, yes, _) = &mut p.functions[p.main].body[1] else {
+            panic!()
+        };
+        let S::DropArenaSlots(slots) = yes.last_mut().unwrap() else {
+            panic!()
+        };
+        slots[0] = 0; // non-arena scalar
+        rejected(&p);
+
+        let pure = crate::check("fn main(){let x=own(42) let n=take(x)}").unwrap();
+        assert!(!uses_arena(&pure));
+        let asm = generate(&pure).unwrap();
+        assert!(!asm.contains(".Larena_data:") && !asm.contains("mov x8, #92"));
+        let temporary = crate::check("fn main(){let a=extract(allocate(42))}").unwrap();
+        assert!(uses_arena(&temporary));
+        let asm = generate(&temporary).unwrap();
+        assert!(asm.contains(".Larena_data:") && asm.contains("mov x8, #92"));
+    }
 
     #[test]
     fn affine_owner_target_gate_rejects_copy_reuse_and_invalid_flow() {

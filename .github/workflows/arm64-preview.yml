@@ -60,12 +60,12 @@ jobs:
           cargo +1.100.1 build --locked --offline -p xeo-cli
           cargo +1.100.1 test --locked --offline -p xeo-compiler --lib aarch64 -- --nocapture
           cargo +1.100.1 test --locked --offline -p xeo-cli --bin xeo arm64 -- --nocapture
-      - name: Real ARM64 kernel startup, syscall, aggregate tag and move clearing
+      - name: Real ARM64 kernel startup, syscall, aggregate tags, moves and arena integrity
         run: |
           set -euo pipefail
           ulimit -c 0
           cargo +1.100.1 test --locked --offline -p xeo-compiler --test aarch64_native -- --nocapture
-      - name: Native CLI and checked scalar/aggregate/array/borrow/owner oracle (no emulation)
+      - name: Native CLI and bounded scalar/aggregate/array/borrow/owner/arena oracle (no emulation)
         run: |
           set -euo pipefail
           ulimit -c 0

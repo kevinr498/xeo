@@ -218,3 +218,59 @@ fn real_kernel_affine_move_clears_source_slot() {
     assert!(r.status.success(), "{:?}", r.status);
     assert_eq!(r.stdout, b"42\n");
 }
+
+// Test-only mutation of generated trusted assembly. Xeo source never
+// exposes handle integers, raw data addresses or arbitrary syscall access.
+#[test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")),
+    ignore = "requires real Linux AArch64 kernel"
+)]
+fn real_kernel_arena_integrity_release_and_startup_guard() {
+    let asm = generate("import std.io fn main(){io.println(extract(allocate(42)))}");
+    let call = "  bl .Larena_extract";
+    let alloc = "  bl .Larena_allocate";
+    assert_eq!(asm.matches(call).count(), 1);
+    assert_eq!(asm.matches(alloc).count(), 1);
+    for invalid in ["mov x0, xzr", "mov x0, #129", "movn x0, #0"] {
+        let r = run_asm(&asm.replacen(call, &format!("  {invalid}\n{call}"), 1));
+        assert_eq!(r.status.code(), Some(71));
+        assert!(r.stdout.is_empty());
+    }
+    let duplicate = asm.replacen(
+        call,
+        "  str x0, [sp, #-16]!\n  bl .Larena_extract\n  ldr x0, [sp], #16\n  bl .Larena_extract",
+        1,
+    );
+    assert_eq!(run_asm(&duplicate).status.code(), Some(71));
+    let corrupt = "  adrp x9, .Larena_occupied\n  add x9, x9, :lo12:.Larena_occupied\n  mov w10, #2\n  strb w10, [x9]";
+    for target in [alloc, call] {
+        assert_eq!(
+            run_asm(&asm.replacen(target, &format!("{corrupt}\n{target}"), 1))
+                .status
+                .code(),
+            Some(71)
+        );
+    }
+    let clear=asm.replacen(call,"  bl .Larena_extract\n  adrp x9, .Larena_data\n  add x9, x9, :lo12:.Larena_data\n  ldr x10, [x9]\n  cbnz x10, .Larithmetic_fail\n  adrp x9, .Larena_occupied\n  add x9, x9, :lo12:.Larena_occupied\n  ldrb w10, [x9]\n  cbnz w10, .Larithmetic_fail",1);
+    let r = run_asm(&clear);
+    assert!(r.status.success(), "{:?}", r.status);
+    assert_eq!(r.stdout, b"42\n");
+    // A failed kernel query and forced unsafe result both fail before
+    // any source output. The latter avoids changing launcher personality.
+    let query = "  mov x8, #92";
+    assert_eq!(asm.matches(query).count(), 1);
+    let failed = run_asm(&asm.replace(query, "  mov x8, #4095"));
+    assert_eq!(failed.status.code(), Some(125));
+    assert!(failed.stdout.is_empty());
+    let test = "  tbnz x0, #22, .Lstartup_fail";
+    assert_eq!(asm.matches(test).count(), 1);
+    let unsafe_result = run_asm(&asm.replace(test, &format!("  orr x0, x0, #0x400000\n{test}")));
+    assert_eq!(unsafe_result.status.code(), Some(125));
+    assert!(unsafe_result.stdout.is_empty());
+    // Query is startup-only: post-filter attempt must be killed.
+    let forbidden = asm.replace("  bl .Lfn0", "  mov w0, #-1\n  mov x8, #92\n  svc #0");
+    let r = run_asm(&forbidden);
+    assert_eq!(r.status.signal(), Some(31));
+    assert!(r.stdout.is_empty());
+}
