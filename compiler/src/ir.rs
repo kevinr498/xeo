@@ -10,6 +10,7 @@ pub struct Program {
     pub stdout: bool,
     /// Exact approved pages if the checked program actually allocates heap storage.
     pub heap_pages: Option<u8>,
+    pub gc_pages: Option<u8>,
     pub listener: Option<Listener>,
     pub functions: Vec<Function>,
     pub main: usize,

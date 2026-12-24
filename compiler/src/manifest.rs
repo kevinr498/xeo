@@ -6,6 +6,7 @@ pub struct Manifest {
     stdout: bool,
     tcp_port: Option<u16>,
     heap_pages: Option<u8>,
+    gc_pages: Option<u8>,
 }
 impl Manifest {
     pub fn parse(source: &str) -> std::result::Result<Self, String> {
@@ -24,11 +25,13 @@ impl Manifest {
             Console,
             Inbound,
             Heap,
+            Gc,
         }
         let mut table = None;
         let (mut security, mut console, mut default, mut stdout) = (false, false, false, None);
         let (mut inbound, mut tcp_port) = (false, None);
         let (mut heap, mut heap_pages) = (false, None);
+        let (mut gc, mut gc_pages) = (false, None);
         for (index, raw) in source.lines().enumerate() {
             let error = |s: &str| format!("manifest line {}: {s}", index + 1);
             let line = raw
@@ -68,6 +71,13 @@ impl Manifest {
                         }
                         heap = true;
                         Table::Heap
+                    }
+                    "[memory.gc]" => {
+                        if gc {
+                            return Err(error("duplicate [memory.gc] table"));
+                        }
+                        gc = true;
+                        Table::Gc
                     }
                     _ => return Err(error("unknown or unsupported manifest table")),
                 });
@@ -135,6 +145,20 @@ impl Manifest {
                             })?,
                     );
                 }
+                (Some(Table::Gc), "pages") => {
+                    if gc_pages.is_some() {
+                        return Err(error("duplicate memory.gc.pages"));
+                    }
+                    gc_pages = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|n| (1..=16).contains(n) && n.to_string() == value)
+                            .ok_or_else(|| {
+                                error("memory.gc.pages requires canonical literal 1..16")
+                            })?,
+                    );
+                }
                 _ => return Err(error("unknown or out-of-scope manifest key")),
             }
         }
@@ -150,11 +174,29 @@ impl Manifest {
         if heap && inbound {
             return Err("owned heap and inbound network cannot share this profile".into());
         }
+        if gc && gc_pages.is_none() {
+            return Err("[memory.gc] requires pages=1..16".into());
+        }
+        if gc && (heap || inbound) {
+            return Err("managed GC cannot share heap or inbound profile".into());
+        }
         Ok(Self {
+            gc_pages,
             heap_pages,
             stdout: stdout.unwrap_or(false),
             tcp_port,
         })
+    }
+    pub fn gc_pages_approved(&self) -> Option<u8> {
+        self.gc_pages
+    }
+    pub fn canonical_policy_with_gc(&self, stdout: bool, effective: Option<u8>) -> String {
+        assert!(effective.is_none() || effective == self.gc_pages);
+        let mut s = self.canonical_policy(stdout);
+        if let Some(p) = self.gc_pages {
+            s.push_str(&format!("memory.gc.pages.approved={p}\nmemory.gc.pages.effective={}\nmemory.gc.mapping_bytes={}\nmemory.gc.blocks={}\nmemory.gc.mapping=anonymous-private-rw-nonexec\n",effective.map(|p|p.to_string()).unwrap_or("none".into()),effective.map(|p|usize::from(p)*4096).unwrap_or(0),effective.map(|p|usize::from(p)*64).unwrap_or(0)));
+        }
+        s
     }
     pub fn heap_pages_approved(&self) -> Option<u8> {
         self.heap_pages

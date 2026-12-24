@@ -1235,3 +1235,111 @@ fn real_kernel_local_loan_stack_value_and_denied_mapping(){
     assert_eq!(report.stdout,b"42\n42\n");
     assert_eq!(run_asm(&probe).status.signal(),Some(31));
 }
+
+fn gc_fixture()->String{
+    let m=xeo_compiler::manifest::Manifest::parse("[security]\ndefault=\"deny\"\n[memory.gc]\npages=1\n").unwrap();
+    let p=xeo_compiler::check_with_manifest("import std.gc fn main(){gc.collect()}",Some(&m)).unwrap();
+    aarch64::generate(&p).unwrap()
+}
+fn gc_probe(asm:&str,body:&str)->String{
+    let marker=".Lfn0:\n";assert_eq!(asm.matches(marker).count(),1);
+    asm.replace(marker,&format!("{marker}{body}\n"))
+}
+#[test]
+fn managed_gc_probe_preflight(){
+    let asm=gc_fixture();
+    for marker in [".Lfn0:\n",".Lgc_collect:\n",".Lgc_lookup:\n",".Lgc_create:\n","  mov x1,#.Lgc_bytes","  mov x8,#222\n  svc #0","  tbnz x0, #22, .Lstartup_fail",".Lgc_pass_end:\n"] {
+        assert_eq!(asm.matches(marker).count(),1,"marker {marker}");
+    }
+    assert!(gc_probe(&asm,"  brk #0").contains(".Lfn0:\n  brk #0"));
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_managed_graph_generation_and_sweep(){
+    let asm=gc_fixture();
+    let run=|body:&str|run_asm(&gc_probe(&asm,body));
+    for h in ["0","2048","2049","4097","-1"] {
+        let o=run(&format!("  mov x0,#{h}\n  bl .Lgc_lookup\n  brk #0"));
+        assert_eq!(o.status.code(),Some(99),"handle {h}");
+    }
+    assert_eq!(run("  mov x0,#64\n  bl .Lgc_root_addr\n  brk #0").status.code(),Some(99));
+    let reuse=r#"  mov x0,#0
+  mov x1,#7
+  bl .Lgc_create
+  mov x0,#0
+  bl .Lgc_clear
+  bl .Lgc_collect
+  mov x0,#0
+  mov x1,#8
+  bl .Lgc_create
+"#;
+    assert_eq!(run(&format!("{reuse}  mov x0,#2049\n  bl .Lgc_lookup\n  brk #0")).status.code(),Some(99));
+    let base="  adrp x19,.Lgc_base\n  add x19,x19,:lo12:.Lgc_base\n  ldr x19,[x19]\n";
+    assert_eq!(run(&format!("{reuse}{base}  mov x9,#2049\n  str x9,[x19,#32]\n  bl .Lgc_collect\n  brk #0")).status.code(),Some(99));
+    for (offset,value) in [(0,"-1"),(8,"2"),(16,"1"),(48,"1")] {
+        assert_eq!(run(&format!("{base}  mov x9,#{value}\n  str x9,[x19,#{offset}]\n  bl .Lgc_collect\n  brk #0")).status.code(),Some(99));
+    }
+    // Retire generation max rather than wrap; next allocation uses cell 2.
+    let retired=format!("{base}  mov x9,#0x1fffffffffffff\n  str x9,[x19]\n  mov x0,#0\n  mov x1,#42\n  bl .Lgc_create\n  mov x0,#0\n  bl .Lgc_root_handle\n  cmp x0,#2050\n  b.ne .Lgc_invalid\n  mov x0,#0\n  b .Lexit");
+    assert_eq!(run(&retired).status.code(),Some(0));
+    // All vacant cells at saturated generation must fail even after pressure.
+    let all_retired=format!("{base}  mov x9,#0\n  mov x10,#0x1fffffffffffff\n1:\n  add x11,x19,x9,lsl #6\n  str x10,[x11]\n  add x9,x9,#1\n  cmp x9,#64\n  b.lo 1b\n  mov x0,#0\n  mov x1,#1\n  bl .Lgc_create\n  brk #0");
+    assert_eq!(run(&all_retired).status.code(),Some(100));
+    // Actual cycle creation and graph sweep; full two-cell state checked
+    // after roots disappear, generation stays, all other qwords zero.
+    let cycle=format!(r#"  mov x0,#0
+  mov x1,#7
+  bl .Lgc_create
+  mov x0,#1
+  mov x1,#8
+  bl .Lgc_create
+  mov x0,#0
+  mov x1,#1
+  bl .Lgc_setLeft
+  mov x0,#1
+  mov x1,#0
+  bl .Lgc_setRight
+  mov x0,#0
+  bl .Lgc_clear
+  mov x0,#1
+  bl .Lgc_clear
+  bl .Lgc_collect
+{base}  mov x20,#2
+2:
+  ldr x9,[x19]
+  cmp x9,#1
+  b.ne .Lgc_invalid
+  mov x21,#8
+3:
+  ldr x9,[x19,x21]
+  cbnz x9,.Lgc_invalid
+  add x21,x21,#8
+  cmp x21,#64
+  b.lo 3b
+  add x19,x19,#64
+  subs x20,x20,#1
+  b.ne 2b
+  mov x0,#0
+  b .Lexit
+"#);
+    assert_eq!(run(&cycle).status.code(),Some(0));
+    // Test-only impossible repeated "progress" cannot bypass N+1 budget.
+    let marker=".Lgc_pass_end:\n";
+    assert_eq!(asm.matches(marker).count(),1);
+    assert_eq!(run_asm(&asm.replace(marker,&format!("{marker}  mov x21,#1\n"))).status.code(),Some(99));
+}
+#[test]
+#[cfg_attr(not(all(target_os="linux",target_arch="aarch64",target_endian="little")),ignore="requires real Linux AArch64 kernel")]
+fn real_kernel_managed_graph_startup_and_no_vm_authority(){
+    let asm=gc_fixture();
+    for nr in [56,63,64,92,198,203,214,215,216,221,222,226,233,283]{
+        let probe=gc_probe(&asm,&format!("  mov x0,xzr\n  mov x1,xzr\n  mov x2,xzr\n  mov x3,xzr\n  mov x4,xzr\n  mov x5,xzr\n  mov x8,#{nr}\n  svc #0\n  brk #0"));
+        assert_eq!(run_asm(&probe).status.signal(),Some(31),"syscall {nr}");
+    }
+    let mmap="  mov x1,#.Lgc_bytes";assert_eq!(asm.matches(mmap).count(),1);
+    assert_eq!(run_asm(&asm.replace(mmap,"  mov x1,xzr")).status.code(),Some(125));
+    let personality="  mov x8, #92\n  svc #0";assert_eq!(asm.matches(personality).count(),1);
+    assert_eq!(run_asm(&asm.replace(personality,"  mov x8, #4095\n  svc #0")).status.code(),Some(125));
+    let nx="  tbnz x0, #22, .Lstartup_fail";assert_eq!(asm.matches(nx).count(),1);
+    assert_eq!(run_asm(&asm.replace(nx,&format!("  orr x0,x0,#0x400000\n{nx}"))).status.code(),Some(125));
+}

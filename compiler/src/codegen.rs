@@ -48,6 +48,11 @@ pub fn generate(program: &ir::Program) -> String {
         g.out.push_str("  mov eax, 135\n  mov edi, -1\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x0400000\n  jnz .Lstartup_fail\n");
         writeln!(g.out,"  mov eax, 9\n  xor edi, edi\n  mov esi, {}\n  mov edx, 3\n  mov r10d, 34\n  mov r8, -1\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jle .Lstartup_fail\n  test rax, 4095\n  jnz .Lstartup_fail\n  mov QWORD PTR [rip + .Lheap_base], rax",usize::from(pages)*4096).unwrap();
     }
+    if let Some(pages) = program.gc_pages {
+        assert!((1..=16).contains(&pages));
+        g.out.push_str("  mov eax, 135\n  mov edi, -1\n  syscall\n  test rax, rax\n  js .Lstartup_fail\n  test eax, 0x0400000\n  jnz .Lstartup_fail\n");
+        writeln!(g.out,"  mov eax, 9\n  xor edi, edi\n  mov esi, {}\n  mov edx, 3\n  mov r10d, 34\n  mov r8, -1\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jle .Lstartup_fail\n  test rax, 4095\n  jnz .Lstartup_fail\n  mov QWORD PTR [rip + .Lgc_base], rax",usize::from(pages)*4096).unwrap();
+    }
     g.out.push_str("  mov eax, 157\n  mov edi, 22\n  mov esi, 2\n  lea rdx, [rip + .Lseccomp_program]\n  xor r10d, r10d\n  xor r8d, r8d\n  xor r9d, r9d\n  syscall\n  test rax, rax\n  jne .Lstartup_fail\n");
     writeln!(
         g.out,
@@ -61,7 +66,16 @@ pub fn generate(program: &ir::Program) -> String {
             .push_str(".Lcontract_fail:\n  mov edi, 78\n  jmp .Lexit\n");
     }
     for (i, f) in program.functions.iter().enumerate() {
-        g.function(i, f)
+        if program.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
+            writeln!(
+                g.out,
+                ".Lfn{i}:\n  jmp {}",
+                crate::gc::intrinsic(&f.name).unwrap()
+            )
+            .unwrap();
+        } else {
+            g.function(i, f)
+        }
     }
     if program.stdout {
         g.out.push_str(IO_RUNTIME);
@@ -72,6 +86,10 @@ pub fn generate(program: &ir::Program) -> String {
     if let Some(pages) = program.heap_pages {
         writeln!(g.out, ".set .Lheap_block_count, {}", usize::from(pages) * 4).unwrap();
         g.out.push_str(HEAP_RUNTIME);
+    }
+    if let Some(pages) = program.gc_pages {
+        writeln!(g.out, ".set .Lgc_count, {}", usize::from(pages) * 64).unwrap();
+        g.out.push_str(include_str!("gc_runtime.S"));
     }
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
@@ -139,6 +157,11 @@ pub fn generate(program: &ir::Program) -> String {
     if program.heap_pages.is_some() {
         g.out
             .push_str("\n.section .bss\n.balign 8\n.Lheap_base:\n  .quad 0\n");
+    }
+    if program.gc_pages.is_some() {
+        g.out.push_str(
+            "\n.section .bss\n.balign 8\n.Lgc_base:\n  .quad 0\n.Lgc_roots:\n  .zero 512\n",
+        );
     }
     g.out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     g.out

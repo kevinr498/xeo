@@ -577,6 +577,8 @@ fn no_affine_in_loan_profile(body:&[S])->bool {
 /// plan, and definite local availability before native lowering. Uncalled
 /// functions are not exempt. No unsupported type or effect is admitted.
 pub fn validate(p: &ir::Program) -> Result<()> {
+    if p.gc_pages.is_some(){crate::aarch64_gc::validate(p)?;}
+    else{require(p.functions.iter().all(|f|!f.name.starts_with("$gc_")),"sealed managed intrinsic without active budget")?;}
     if p.listener.is_some() {return crate::aarch64_listener::validate(p);}
     let heap=p.heap_pages.is_some();
     require(p.heap_pages.is_none_or(|n|(1..=16).contains(&n)) && heap==uses_heap(p),
@@ -1386,10 +1388,16 @@ pub fn generate(p: &ir::Program) -> Result<String> {
     if let Some(l)=&p.listener {return Ok(if l.http {crate::aarch64_http::generate(l)} else {crate::aarch64_listener::generate(l)});}
     let arena = uses_arena(p);
     let mut startup = String::from(STARTUP_HEAD);
-    if arena || p.heap_pages.is_some() {startup.push_str(ARENA_STARTUP_GUARD);}
+    if arena || p.heap_pages.is_some() || p.gc_pages.is_some() {startup.push_str(ARENA_STARTUP_GUARD);}
     if let Some(pages)=p.heap_pages{
         writeln!(startup,".set .Lheap_bytes, {}\n.set .Lheap_block_count, {}",usize::from(pages)*4096,usize::from(pages)*4).unwrap();
         startup.push_str(HEAP_STARTUP);
+    }
+    if let Some(pages)=p.gc_pages{
+        writeln!(startup,".set .Lgc_bytes, {}\n.set .Lgc_count, {}",usize::from(pages)*4096,usize::from(pages)*64).unwrap();
+        // Same exact guarded mmap ABI as ordinary heap; only distinct
+        // private state and logical count differ.
+        startup.push_str(&HEAP_STARTUP.replace(".Lheap_bytes",".Lgc_bytes").replace(".Lheap_base",".Lgc_base"));
     }
     startup.push_str(STARTUP_FILTER);
     let mut g = Generator {
@@ -1414,13 +1422,16 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         g.out.push_str("\n.Lcontract_fail:\n  mov x0, #78\n  b .Lexit\n");
     }
     for (id, f) in p.functions.iter().enumerate() {
-        g.function(id, f);
+        if p.gc_pages.is_some() && crate::gc::intrinsic(&f.name).is_some() {
+            writeln!(g.out,".Lfn{id}:\n  b {}",crate::gc::intrinsic(&f.name).unwrap()).unwrap();
+        }else{g.function(id, f);}
     }
     if p.stdout {
         g.out.push_str(IO_RUNTIME);
     }
     if arena {g.out.push_str(ARENA_RUNTIME);}
     if p.heap_pages.is_some(){g.out.push_str(include_str!("aarch64_heap.S"));}
+    if p.gc_pages.is_some(){g.out.push_str(include_str!("aarch64_gc.S"));}
     g.out
         .push_str("\n.section .rodata\n.balign 8\n.Lseccomp_filter:\n");
     let bpf = console_filter(p.stdout);
@@ -1454,6 +1465,11 @@ pub fn generate(p: &ir::Program) -> Result<String> {
         g.out.push_str(".section .rodata\n.balign 8\n.Lheap_metadata:\n");
         writeln!(g.out,"  .byte {}",HEAP_METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
         writeln!(g.out,"  .quad .Lheap_base, {pages}\n.section .bss,\"aw\",%nobits\n.balign 65536\n.Lheap_base:\n  .zero 8").unwrap();
+    }
+    if let Some(pages)=p.gc_pages{
+        g.out.push_str(".section .rodata\n.balign 8\n.Lgc_metadata:\n");
+        writeln!(g.out,"  .byte {}",crate::aarch64_gc::METADATA_MAGIC.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")).unwrap();
+        writeln!(g.out,"  .quad .Lgc_base, .Lgc_roots, {pages}, .Lgc_count\n.section .bss,\"aw\",%nobits\n.balign 65536\n.Lgc_base:\n  .zero 8\n.Lgc_roots:\n  .zero 512").unwrap();
     }
     g.out.push_str(".section .note.GNU-stack,\"\",%progbits\n");
     Ok(g.out)

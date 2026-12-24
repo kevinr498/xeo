@@ -1,6 +1,7 @@
 pub mod aarch64;
 pub mod aarch64_listener;
 pub mod aarch64_http;
+pub mod aarch64_gc;
 pub mod ast;
 pub mod codegen;
 pub mod db;
@@ -11,6 +12,7 @@ pub mod db_rollback_child;
 pub mod db_staged_child;
 pub mod db_write_child;
 pub mod diag;
+mod gc;
 pub mod ir;
 mod lexer;
 mod listener;
@@ -105,6 +107,16 @@ fn check_with_target_loader(
                 f.span.clone(),
             ));
         }
+    }
+    if ast.gc {
+        if ast.stdout && manifest.is_some_and(|m| !m.stdout_approved()) {
+            return Err(Diagnostic::new(
+                "SEC-005",
+                "import std.io requires console.stdout = true in xeo.toml",
+                0..0,
+            ));
+        }
+        return gc::check(ast, manifest.and_then(|m| m.gc_pages_approved()));
     }
     if ast.heap && (ast.network || ast.web) {
         return Err(Diagnostic::new(

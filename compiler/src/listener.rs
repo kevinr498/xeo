@@ -156,6 +156,7 @@ pub fn check(
         error_types: vec![],
         stdout: false,
         heap_pages: None,
+        gc_pages: None,
         listener: Some(ir::Listener {
             port: approved,
             payload,

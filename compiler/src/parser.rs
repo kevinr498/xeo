@@ -246,6 +246,7 @@ impl Parser {
         let mut network = false;
         let mut web = false;
         let mut heap = false;
+        let mut gc = false;
         while self.eat(&T::Import) {
             let (a, span) = self.name()?;
             self.expect(&T::Dot, "'.'")?;
@@ -255,6 +256,7 @@ impl Parser {
                 ("std", "net") => &mut network,
                 ("std", "web") => &mut web,
                 ("std", "heap") => &mut heap,
+                ("std", "gc") => &mut gc,
                 _ => {
                     return Err(Diagnostic::new(
                         "SEC-001",
@@ -351,6 +353,7 @@ impl Parser {
             network,
             web,
             heap,
+            gc,
             distinct,
             structs,
             enums,

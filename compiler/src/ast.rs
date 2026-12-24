@@ -177,6 +177,7 @@ pub struct Program {
     pub network: bool,
     pub web: bool,
     pub heap: bool,
+    pub gc: bool,
     pub distinct: Vec<DistinctDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
