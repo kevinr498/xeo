@@ -1,7 +1,7 @@
 # Xeo
 **Secure by design. Correct by construction.**
 
-Xeo is an independent, experimental native programming language. **0.18.0 is an experimental native compiler with console, one-shot TCP, bounded loopback HTTP, embedded HTML and finite sequential connection profiles**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, and a detailed specification for the larger language, native web, and PostgreSQL vision.
+Xeo is an independent, experimental native programming language. **0.19.0 is an experimental native compiler with console, one-shot TCP, bounded loopback HTTP, embedded HTML, finite sequential and three-asset static site profiles**, not a production-ready general-purpose language. It contains the working compiler, checked integer widths, nominal distinct types, finite typed structs, algebraic enums with exhaustive matching, typed Optional/Result values, explicit generic functions and finite user-defined generic structs/enums, bounded call-scoped stack borrowing, affine scalar ownership, bounded native arena allocation, native typed exceptions, finally and bounded exceptional arena cleanup, strict capability manifests, one explicitly approved IPv4 loopback listener and a bounded native HTTP root response, compile-time HTML embedding, up to sixteen sequential accepted HTTP connections, exact three-asset HTML/CSS/JS routing, and a detailed specification for the larger language, native web, and PostgreSQL vision.
 
 ## Run the first program
 
@@ -54,6 +54,10 @@ Build `xeo build examples/embedded_html/serve.xeo` and run `./examples/embedded_
 
 Build `xeo build examples/sequential_html/serve.xeo`. Run `./examples/sequential_html/build/serve`. From another local shell issue three separate `curl --noproxy "*" http://127.0.0.1:18083/` requests, without exceeding the five-second listener wait between requests. Each receives the same embedded HTML; process exits after three accepted connections. Invalid/failed clients also consume budget; not a general server.
 
+### Try a three-asset site
+
+Build `xeo build examples/static_site/serve.xeo`. Run `./examples/static_site/build/serve`. In another local shell issue three separate `curl --noproxy "*" http://127.0.0.1:18084/`, `curl --noproxy "*" http://127.0.0.1:18084/styles.css`, and `curl --noproxy "*" http://127.0.0.1:18084/app.js` requests promptly. Each exact asset is embedded; process exits after three accepted connections. The narrow request parser is not a general browser-compatible server.
+
 ## Evidence and security
 
 - Lexing, parsing, name resolution, concrete static types and resolved typed IR.
@@ -72,6 +76,7 @@ Build `xeo build examples/sequential_html/serve.xeo`. Run `./examples/sequential
 - Bounded loopback HTTP profile: strict root GET only, 4096-byte request ceiling, fixed UTF-8 response, bounded partial I/O, exact kernel syscall/argument constraints and protocol-specific fingerprint. See [HTTP semantics](specification/http-loopback.md).
 - Embedded HTML: a single 1–16KiB UTF-8 literal sibling file read during compilation, checked path and exact digest, read-only native response, no runtime file access. See [embedded HTML](specification/embedded-html.md).
 - Sequential embedded HTML: literal accepted count1–16, exact fd4 closure and scratch/state reset between clients, bounded per-client and total attempts, first failure reported. See [sequential serving](specification/sequential-html.md).
+- Three-asset site: explicit sibling HTML/CSS/JS, exact routes/MIME, deterministic executable-bound asset manifest and read-only bytes, bounded lifecycle. See [embedded site](specification/embedded-site.md).
 - Actual Linux kernel denial probes passed; the scope is precisely described in the [bootstrap reference](specification/bootstrap.md) and [threat model](specification/security.md).
 - Every generated executable has adjacent security, verification, component inventory and provenance JSON reports tied to its SHA-256. No SMT verification has been performed; no signed attestations or standards-compliant SBOM are claimed yet.
 
@@ -98,9 +103,10 @@ python3 validation/listener_acceptance.py --compiler target/release/xeo --report
 python3 validation/http_acceptance.py --compiler target/release/xeo --report validation/results/http.json
 python3 validation/embedded_html_acceptance.py --compiler target/release/xeo --report validation/results/embedded-html.json
 python3 validation/sequential_html_acceptance.py --compiler target/release/xeo --report validation/results/sequential-html.json
+python3 validation/static_site_acceptance.py --compiler target/release/xeo --report validation/results/static-site.json
 ```
 
-See [the current verified milestone report](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
+See [the current verified milestone report](validation/milestone-0.19.md), [sequential HTML](validation/milestone-0.18.md), [embedded HTML](validation/milestone-0.17.md), [bounded HTTP](validation/milestone-0.16.md), [one-shot TCP listener](validation/milestone-0.15.md), [console manifest](validation/milestone-0.14.md), [exceptional cleanup](validation/milestone-0.13.md), [native finally](validation/milestone-0.12.md), [typed exceptions](validation/milestone-0.11.md), [bounded arena](validation/milestone-0.10.md), [affine ownership](validation/milestone-0.9.md), [stack borrowing](validation/milestone-0.8.md), [generic aggregates](validation/milestone-0.7.md), [generic functions](validation/milestone-0.6.md), [Optional/Result](validation/milestone-0.5.md), [tagged enums](validation/milestone-0.4.md), [typed structs](validation/milestone-0.3.md), [numeric/nominal release](validation/milestone-0.2.md), [the original bootstrap report](validation/milestone-0.1.md), [the complete specification index](specification/README.md), [roadmap and feature matrix](specification/roadmap.md), and [all 60 requirements checkpoints](requirements/acceptance-map.md).
 
 ### Next engineering gates
 

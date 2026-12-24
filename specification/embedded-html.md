@@ -36,3 +36,5 @@ Asset profile appends exact canonical `network.inbound.protocol=http-asset-one-s
 SEC-006 shape/port/basename/length, ASSET-001 missing loader/invalid/unreadable asset, BUILD-001 clobber, BUILD-004 absent evidence. See [native evidence](../validation/milestone-0.17.md). Full frontend, routes, public server, production guarantees remain planned.
 
 **0.18 implementation update:** [Bounded sequential HTML connections](sequential-html.md) adds distinct literal count1–16 profile, exact close(fd4) only and trusted state reset, count-specific canonical policy. One listener and one client at a time, every accepted connection counts, no concurrent/long-running public server. Previous one-shot profiles remain unchanged.
+
+**0.19 implementation update:** [Fixed three-asset site](embedded-site.md) adds explicit HTML/CSS/JS sibling snapshots, exact three-route dispatch, deterministic executable-bound content manifest and bounded sequential lifecycle, no runtime filesystem. No full frontend compiler, browser interoperability, arbitrary routes, public server or TLS. Earlier narrower profiles remain unchanged.

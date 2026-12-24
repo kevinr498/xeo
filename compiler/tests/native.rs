@@ -2145,3 +2145,113 @@ fn sequential_native_http_close_failure_fails_closed_and_filter_scope() {
         assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "nr{nr}");
     }
 }
+
+fn site_asm(port: u16, budget: u8, bodies: [&str; 3]) -> String {
+    let m = xeo_compiler::manifest::Manifest::parse(&format!(
+        "[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]"
+    ))
+    .unwrap();
+    xeo_compiler::assembly_with_asset_loader(&format!("import std.web fn main(){{web.serveSite({port},{budget},\"home.html\",\"site.css\",\"script.js\")}}"),Some(&m),|name|Ok(match name{"home.html"=>bodies[0],"site.css"=>bodies[1],"script.js"=>bodies[2],_=>panic!("unexpected asset")}.to_owned())).unwrap().1
+}
+fn site_response(mime: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()
+}
+const SITE_CSS: &[u8] = b"GET /site.css HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const SITE_JS: &[u8] = b"GET /script.js HTTP/1.1\r\nHost: localhost\r\n\r\n";
+#[test]
+fn native_site_all_routes_maximum_snapshots_and_fragmentation() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let html = "é".repeat(8192);
+    let css = "c".repeat(16384);
+    let js = "j\0".repeat(8192);
+    let p = free_loopback_port();
+    let asm = site_asm(p, 6, [&html, &css, &js]);
+    let (status, r) = many_exchange(
+        p,
+        &asm,
+        &[SITE_JS, MANY_GOOD, SITE_CSS, SITE_CSS, SITE_JS, MANY_GOOD],
+    );
+    assert!(status.success(), "{status:?}");
+    let hr = site_response("text/html", &html);
+    let cr = site_response("text/css", &css);
+    let jr = site_response("text/javascript", &js);
+    assert_eq!(r, [jr.clone(), hr.clone(), cr.clone(), cr, jr, hr]);
+    let p = free_loopback_port();
+    let asm = site_asm(p, 1, ["h", "css", "j"]);
+    let (status, r) = http_exchange(
+        p,
+        &asm,
+        &[
+            b"GET /site.",
+            b"css HTTP/1.1\r",
+            b"\nHost: localhost\r\n\r",
+            b"\n",
+        ],
+        false,
+    );
+    assert!(status.success(), "{status:?}");
+    assert_eq!(r, site_response("text/css", "css"));
+}
+#[test]
+fn native_site_unknown_routes_and_selected_state_never_leak_across_peers() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let requests: [&[u8]; 16] = [
+        SITE_CSS,
+        b"GET /site.css HTTP/1.1\r\n\r\n",
+        MANY_GOOD,
+        b"GET /home.html HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /site.css?x HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /SITE.CSS HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /%73ite.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /../site.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET //site.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET http://localhost/site.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /site.css HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        b"GET /site.css HTTP/1.1\r\nHost: localhost\r\n\r\nX",
+        SITE_JS,
+        b"GET /script.js HTTP/1.1\r\nHost: localhost\r\nhOST: localhost\r\n\r\n",
+        SITE_CSS,
+        MANY_GOOD,
+    ];
+    let p = free_loopback_port();
+    let asm = site_asm(p, 16, ["html", "css", "js"]);
+    let marker = "  jmp .Laccept_next";
+    assert_eq!(asm.matches(marker).count(), 1);
+    let inspected=asm.replacen(marker,"  xor eax,eax\n  lea rdi,[rip+.Lrequest]\n  mov ecx,4096+512+2048+16\n  repe scasb\n  jne .Lhttp_close_fail\n  jmp .Laccept_next",1);
+    let (status, r) = many_exchange(p, &inspected, &requests);
+    assert_eq!(status.code(), Some(76));
+    for (i, reply) in r.iter().enumerate() {
+        let expected = match i {
+            0 | 14 => site_response("text/css", "css"),
+            2 | 15 => site_response("text/html", "html"),
+            12 => site_response("text/javascript", "js"),
+            _ => vec![],
+        };
+        assert_eq!(*reply, expected, "request {i}");
+    }
+}
+#[test]
+fn native_site_keeps_same_exact_kernel_authority() {
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let marker = "  # No application code or arbitrary syscall execution beyond this point.";
+    for nr in [0, 1, 2, 9, 41, 42, 49, 50, 54, 257, 436, 437, 0x40000003] {
+        let asm = site_asm(free_loopback_port(), 3, ["h", "c", "j"]);
+        let probe = asm.replacen(
+            marker,
+            &format!("{marker}\n  mov eax,{nr}\n  syscall\n  xor edi,edi\n  jmp .Lexit"),
+            1,
+        );
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "nr{nr}");
+    }
+    for fd in [3u64, 5, 4294967300] {
+        let asm = site_asm(free_loopback_port(), 3, ["h", "c", "j"]);
+        let probe = asm.replacen(
+            marker,
+            &format!(
+                "{marker}\n  mov eax,3\n  mov rdi,{fd}\n  syscall\n  xor edi,edi\n  jmp .Lexit"
+            ),
+            1,
+        );
+        assert_eq!(run_probe_asm(&probe).status.signal(), Some(31), "fd{fd}");
+    }
+}

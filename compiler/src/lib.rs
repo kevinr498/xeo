@@ -34,7 +34,7 @@ pub fn check_with_manifest(
 pub fn check_with_asset_loader(
     source: &str,
     manifest: Option<&manifest::Manifest>,
-    loader: impl FnOnce(&str) -> std::result::Result<String, String>,
+    loader: impl FnMut(&str) -> std::result::Result<String, String>,
 ) -> Result<ir::Program> {
     if source.len() > 256 * 1024 {
         return Err(Diagnostic::new(
@@ -81,7 +81,7 @@ pub fn assembly_with_manifest(
 pub fn assembly_with_asset_loader(
     source: &str,
     manifest: Option<&manifest::Manifest>,
-    loader: impl FnOnce(&str) -> std::result::Result<String, String>,
+    loader: impl FnMut(&str) -> std::result::Result<String, String>,
 ) -> Result<(ir::Program, String)> {
     let ir = check_with_asset_loader(source, manifest, loader)?;
     let text = codegen::generate(&ir);
@@ -91,8 +91,16 @@ pub fn assembly_with_asset_loader(
 /// The initial asset profile intentionally admits one immediate-directory file.
 pub const MAX_ASSET_BYTES: usize = 16 * 1024;
 pub fn valid_asset_name(name: &str) -> bool {
+    valid_asset_extension(name, ".html")
+}
+pub fn valid_site_asset_name(name: &str) -> bool {
+    [".html", ".css", ".js"]
+        .iter()
+        .any(|ext| valid_asset_extension(name, ext))
+}
+pub fn valid_asset_extension(name: &str, extension: &str) -> bool {
     name.len() <= 64
-        && name.strip_suffix(".html").is_some_and(|stem| {
+        && name.strip_suffix(extension).is_some_and(|stem| {
             !stem.is_empty()
                 && stem
                     .bytes()

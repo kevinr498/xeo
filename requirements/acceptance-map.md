@@ -74,3 +74,5 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.17 provides partial evidence for sections 29–31, 35 and 39: one compile-time sibling HTML snapshot served from a static executable, no runtime filesystem permission; no multi-asset full frontend, route tree, compression/cache/TLS or production assurance. See [embedded HTML](../specification/embedded-html.md).
 
 0.18 adds partial evidence to sections 29, 35 and 39: actual finite sequential HTTP connections with exact approved port, per-connection state cleanup, resource bounds and kernel close restriction. General server/routing/authentication/TLS/full frontend requirements remain incomplete.
+
+0.19 contributes partial evidence for sections 29–31, 35 and 38–39: explicit three-asset native static site with exact MIME and routes, immutable compile-time content manifest and no runtime file access. Full static asset directories/optimizations, API/auth, public HTTPS and general frontend/tooling remain planned.

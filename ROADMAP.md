@@ -26,7 +26,8 @@ Xeo aims to combine approachable syntax, native execution, rigorous static typin
 | 0.16: Bounded loopback HTTP root response | **Complete (experimental)** | Strict GET / HTTP/1.1 request subset, exact headers/framing, bounded partial I/O, manifest policy and native kernel tests |
 | 0.17: Single compile-time embedded HTML asset | **Complete (experimental)** | Explicit sibling path, immutable snapshot, SHA-256 and read-only evidence, real bounded 16KiB native HTML response, no runtime filesystem |
 | 0.18: Bounded sequential embedded HTML connections | **Complete (experimental)** | Literal count1–16, exact fd4 closure/reset, failure isolation and actual native multiple-client tests |
-| Native web | Planned | Multi-asset manifest, routes, cache/compression, concurrent/long-running serving, typed APIs, TLS, SSR and browser target |
+| 0.19: Three-asset static website | **Complete (experimental)** | Explicit HTML/CSS/JS snapshots, exact native route table, MIME/length, read-only asset manifest, finite connections |
+| Native web | Planned | General asset directories, routes, cache/compression, concurrent/long-running serving, typed APIs, TLS, SSR and browser target |
 | Native PostgreSQL | Planned | Audited secure connection, typed queries, migrations, bounded pooling and actual RLS/tenant tests |
 | Tooling and optimization | Planned | CLI, package integrity, formatter/LSP, architecture targets, honest benchmarks and reproducible builds |
 | Self-hosting and readiness | Research | Bootstrap, independent security review, versioned semantics and compatibility |

@@ -906,3 +906,220 @@ fn sequential_asset_cli_policy_count_bound_and_exact_two_clients() {
     assert!(child.wait().unwrap().success());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 }
+
+#[test]
+fn site_cli_manifest_snapshot_reproducibility_all_inputs_and_stale_report() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        os::unix::fs::symlink,
+        thread,
+        time::{Duration, Instant},
+    };
+    let _network_guard = NETWORK_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let d = Dir::new();
+    let reserve = reserve_test_port();
+    let port = reserve.local_addr().unwrap().port();
+    let src = d.0.join("server.xeo");
+    let manifest = d.0.join("xeo.toml");
+    let raw = format!("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[{port}]");
+    fs::write(&manifest, &raw).unwrap();
+    let m = xeo_compiler::manifest::Manifest::parse(&raw).unwrap();
+    let source=format!("import std.web fn main(){{web.serveSite({port},3,\"home.html\",\"site.css\",\"script.js\")}}");
+    fs::write(&src, &source).unwrap();
+    let assets = [
+        (
+            "home.html",
+            "/",
+            "text/html; charset=utf-8",
+            "<p>hello 🌊</p>\0\n",
+        ),
+        (
+            "site.css",
+            "/site.css",
+            "text/css; charset=utf-8",
+            "body{color:teal}\n",
+        ),
+        (
+            "script.js",
+            "/script.js",
+            "text/javascript; charset=utf-8",
+            "console.log('hello');\n",
+        ),
+    ];
+    let check_bad = || {
+        let out = cmd().arg("check").arg(&src).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+    };
+    check_bad();
+    for (name, _, _, body) in assets {
+        fs::write(d.0.join(name), body).unwrap();
+    }
+    // Every asset independently uses the same strict bounded sibling loader.
+    for (name, _, _, body) in assets {
+        let file = d.0.join(name);
+        for data in [vec![], vec![0xff], vec![b'x'; 16385]] {
+            fs::write(&file, data).unwrap();
+            check_bad();
+        }
+        fs::remove_file(&file).unwrap();
+        let external = d.0.join("external");
+        fs::write(&external, body).unwrap();
+        symlink(&external, &file).unwrap();
+        check_bad();
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&external, &file).unwrap();
+        check_bad();
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(&external).unwrap();
+        fs::create_dir(&file).unwrap();
+        check_bad();
+        fs::remove_dir(&file).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        check_bad();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, body).unwrap();
+        let output = cmd()
+            .arg("build")
+            .arg(&src)
+            .arg("-o")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("must not overwrite embedded static asset"));
+        assert_eq!(fs::read(&file).unwrap(), body.as_bytes());
+    }
+    assert!(cmd()
+        .arg("check")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(Command::new(env!("CARGO_BIN_EXE_xeoc"))
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let exe = d.0.join("build/server");
+    let sitefile = d.0.join("build/server.assets.json");
+    let provenance = d.0.join("build/server.provenance.json");
+    let security = d.0.join("build/server.security.json");
+    let first = fs::read(&exe).unwrap();
+    let first_report = fs::read_to_string(&sitefile).unwrap();
+    let first_sha = hash(&exe);
+    assert_eq!(field(&first_report, "executable_sha256"), first_sha);
+    let mut canonical = String::from("xeo-site-assets-v1\n");
+    for (name, route, mime, body) in assets {
+        let sha = hash(&d.0.join(name));
+        canonical.push_str(&format!("{route}\t{name}\t{}\t{mime}\t{sha}\n", body.len()));
+        let marker = format!("XEO_EMBEDDED_ASSET_V1\0{name}\0{}\0{sha}\0", body.len());
+        assert!(first.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        assert!(first_report.contains(&format!("{{\"route\": \"{route}\", \"name\": \"{name}\", \"bytes\": {}, \"mime\": \"{mime}\", \"sha256\": \"{sha}\"}}",body.len())));
+    }
+    let path = d.0.join("canonical");
+    fs::write(&path, &canonical).unwrap();
+    let sha = hash(&path);
+    assert_eq!(field(&first_report, "manifest_sha256"), sha);
+    let marker = format!("XEO_EMBEDDED_SITE_V1\0{canonical}\0{sha}\0");
+    assert!(first.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    assert_eq!(
+        field(
+            &fs::read_to_string(&provenance).unwrap(),
+            "embedded_site_manifest_sha256"
+        ),
+        sha
+    );
+    let policy = m.canonical_policy_with_site(port, 3);
+    fs::write(&path, &policy).unwrap();
+    let psha = hash(&path);
+    let sec = fs::read_to_string(&security).unwrap();
+    assert_eq!(field(&sec, "profile"), "loopback-http-site-sequential");
+    assert_eq!(field(&sec, "effective_manifest_sha256"), psha);
+    assert!(sec.contains("\"filesystem_read\": []"));
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(&exe).unwrap(), first);
+    assert_eq!(fs::read_to_string(&sitefile).unwrap(), first_report);
+    let copy = d.0.join("old-executable");
+    fs::copy(&exe, &copy).unwrap();
+    fs::write(d.0.join("site.css"), "changed css").unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_ne!(fs::read(&exe).unwrap(), first);
+    let changed = fs::read_to_string(&sitefile).unwrap();
+    assert_ne!(field(&changed, "manifest_sha256"), sha);
+    assert_eq!(
+        field(
+            &fs::read_to_string(&security).unwrap(),
+            "effective_manifest_sha256"
+        ),
+        psha
+    );
+    // Replacing the executable with a different profile does not silently
+    // delete user files; the previous optional report remains invalid because
+    // its executable SHA no longer matches the replaced binary.
+    fs::write(&src, "fn main(){}").unwrap();
+    assert!(cmd()
+        .arg("build")
+        .arg(&src)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read_to_string(&sitefile).unwrap(), changed);
+    assert_ne!(hash(&exe), field(&changed, "executable_sha256"));
+    assert!(Command::new(&exe).output().unwrap().status.success());
+    for (name, _, _, _) in assets {
+        fs::remove_file(d.0.join(name)).unwrap();
+    }
+    fs::write(&src, &source).unwrap();
+    let before = fs::read(&exe).unwrap();
+    let failed = cmd().arg("run").arg(&src).output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("ASSET-001"));
+    assert!(failed.stdout.is_empty());
+    assert_eq!(fs::read(&exe).unwrap(), before);
+    drop(reserve);
+    // Old executable contains all three immutable snapshots despite deleted inputs.
+    let mut child = Command::new(&copy).spawn().unwrap();
+    for (_, route, mime, body) in assets {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut peer = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                panic!("server exited early: {s:?}");
+            }
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.write_all(format!("GET {route} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut r = Vec::new();
+        peer.read_to_end(&mut r).unwrap();
+        assert_eq!(r,format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes());
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}

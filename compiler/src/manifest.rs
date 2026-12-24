@@ -173,4 +173,10 @@ impl Manifest {
         policy.push_str(&format!("network.inbound.protocol=http-asset-sequential-v1\nnetwork.inbound.connection_budget={budget}\n"));
         policy
     }
+    pub fn canonical_policy_with_site(&self, effective_tcp: u16, budget: u8) -> String {
+        assert!((1..=16).contains(&budget));
+        let mut policy = self.canonical_policy_with_listener(false, Some(effective_tcp));
+        policy.push_str(&format!("network.inbound.protocol=http-site-sequential-v1\nnetwork.inbound.connection_budget={budget}\n"));
+        policy
+    }
 }

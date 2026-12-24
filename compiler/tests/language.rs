@@ -1514,3 +1514,72 @@ fn sequential_asset_count_is_static_bounded_and_checked_before_loading() {
         m.canonical_policy_with_html_asset_many(8080, 2)
     );
 }
+
+#[test]
+fn site_validates_every_literal_before_loading_and_orders_routes() {
+    use xeo_compiler::{check_with_asset_loader, manifest::Manifest};
+    let m = Manifest::parse("[security]\ndefault=\"deny\"\n[network.inbound]\ntcp=[8080]").unwrap();
+    let src =
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"script.js\")}";
+    let mut loaded = Vec::new();
+    let ir = check_with_asset_loader(src, Some(&m), |name| {
+        loaded.push(name.to_owned());
+        Ok(format!("data:{name}"))
+    })
+    .unwrap();
+    assert_eq!(loaded, ["home.html", "site.css", "script.js"]);
+    let l = ir.listener.unwrap();
+    assert_eq!(l.connection_budget, Some(3));
+    assert_eq!(l.site_assets.len(), 3);
+    for (i, (name, route, mime)) in [
+        ("home.html", "/", "text/html; charset=utf-8"),
+        ("site.css", "/site.css", "text/css; charset=utf-8"),
+        ("script.js", "/script.js", "text/javascript; charset=utf-8"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let a = &l.site_assets[i];
+        assert_eq!((&a.name[..], &a.route[..], a.mime), (*name, *route, *mime));
+        assert_eq!(a.payload, format!("data:{name}"));
+    }
+    for bad in [
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"../script.js\")}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.CSS\",\"script.js\")}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.css\",\"site.css\",\"script.js\")}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"site.css\")}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"a.b.js\")}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",false)}",
+        "import std.web fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\")}",
+        "import std.web fn main(){web.serveSite(8080,17,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.web fn main(){web.serveSite(8080,0,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.web fn main(){web.serveSite(8080,1+2,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.web fn main(){web.serveSite(8081,3,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.net fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.web import std.io fn main(){web.serveSite(8080,3,\"home.html\",\"site.css\",\"script.js\")}",
+        "import std.web fn main(){if true{web.serveSite(8080,3,\"home.html\",\"site.css\",\"script.js\")}}",
+    ] {assert!(check_with_asset_loader(bad,Some(&m),|_|panic!("invalid site invoked loader")).is_err(),"{bad}");}
+    assert!(check_with_asset_loader(src, None, |_| panic!("unauthorized loader")).is_err());
+    for bad in ["home.html", "site.css", "script.js"] {
+        assert!(
+            check_with_asset_loader(src, Some(&m), |name| Ok(if name == bad {
+                "x".repeat(16385)
+            } else {
+                "ok".into()
+            }))
+            .is_err()
+        );
+        assert!(
+            check_with_asset_loader(src, Some(&m), |name| Ok(if name == bad {
+                String::new()
+            } else {
+                "ok".into()
+            }))
+            .is_err()
+        );
+    }
+    assert_ne!(
+        m.canonical_policy_with_site(8080, 3),
+        m.canonical_policy_with_html_asset_many(8080, 3)
+    );
+}

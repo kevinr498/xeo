@@ -29,6 +29,7 @@ for source in "${sources[@]}"; do
   mkdir -p "$prebuilt/examples$rel_dir"
   target/release/xeo build "$source"
   cp "$source_dir/build/$stem"{,.security.json,.verification.json,.sbom.json,.provenance.json} "$prebuilt/examples$rel_dir/"
+  if [[ "$source" == examples/static_site/* ]]; then cp "$source_dir/build/$stem.assets.json" "$prebuilt/examples$rel_dir/"; fi
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"
@@ -48,8 +49,9 @@ for source in "${sources[@]}"; do
   rel_dir="${source_dir#examples}"
   target/release/xeo build "$source"
   cmp "$source_dir/build/$stem" "prebuilt-linux-x86_64/examples$rel_dir/$stem"
-  # Network examples are exercised by listener_acceptance.py, http_acceptance.py, embedded_html_acceptance.py, sequential_html_acceptance.py.
-  if [[ "$source" != examples/loopback/* && "$source" != examples/http_loopback/* && "$source" != examples/embedded_html/* && "$source" != examples/sequential_html/* ]]; then "$source_dir/build/$stem"; fi
+  if [[ "$source" == examples/static_site/* ]]; then cmp "$source_dir/build/$stem.assets.json" "prebuilt-linux-x86_64/examples$rel_dir/$stem.assets.json"; fi
+  # Network examples are exercised by listener_acceptance.py, http_acceptance.py, embedded_html_acceptance.py, sequential_html_acceptance.py, static_site_acceptance.py.
+  if [[ "$source" != examples/loopback/* && "$source" != examples/http_loopback/* && "$source" != examples/embedded_html/* && "$source" != examples/sequential_html/* && "$source" != examples/static_site/* ]]; then "$source_dir/build/$stem"; fi
 done
 for test in validation/*acceptance.py; do
   stem="$(basename "$test" .py)"

@@ -1,0 +1,4 @@
+import std.web
+fn main() {
+  web.serveSite(18084, 3, "index.html", "styles.css", "app.js")
+}

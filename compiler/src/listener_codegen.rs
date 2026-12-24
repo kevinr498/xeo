@@ -85,7 +85,11 @@ _start:
   jne .Lwait_fail
 "#,
     );
-    let payload = if listener.http {
+    let site = !listener.site_assets.is_empty();
+    let site_responses=listener.site_assets.iter().map(|asset|format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",asset.mime,asset.payload.len(),asset.payload)).collect::<Vec<_>>();
+    let payload = if site {
+        site_responses[0].clone()
+    } else if listener.http {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/{}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if listener.asset_name.is_some() {"html"} else {"plain"}, listener.payload.len(), listener.payload)
     } else {
         listener.payload.clone()
@@ -94,7 +98,7 @@ _start:
         writeln!(
             out,
             ".set .Lhttp_asset, {}",
-            usize::from(listener.asset_name.is_some())
+            usize::from(listener.asset_name.is_some() || site)
         )
         .unwrap();
         writeln!(
@@ -103,6 +107,7 @@ _start:
             usize::from(listener.connection_budget.is_some())
         )
         .unwrap();
+        writeln!(out, ".set .Lhttp_site, {}", usize::from(site)).unwrap();
         out.push_str(include_str!("http_runtime.S"));
     } else {
         out.push_str("  mov eax, 44\n  mov edi, 4\n  lea rsi, [rip + .Lpayload]\n");
@@ -147,6 +152,55 @@ _start:
                 .join(", ")
         )
         .unwrap();
+    }
+    if site {
+        for (i, response) in site_responses.iter().enumerate().skip(1) {
+            writeln!(out, ".Lsite_response_{i}:").unwrap();
+            for chunk in response.as_bytes().chunks(32) {
+                writeln!(
+                    out,
+                    "  .byte {}",
+                    chunk
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
+            }
+        }
+        for (i, asset) in listener.site_assets.iter().enumerate() {
+            // Source validation admits only ASCII safe route characters.
+            let line = format!("GET {} HTTP/1.1\r\n", asset.route);
+            writeln!(out, ".Lsite_line_{i}:").unwrap();
+            for chunk in line.as_bytes().chunks(32) {
+                writeln!(
+                    out,
+                    "  .byte {}",
+                    chunk
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .unwrap();
+            }
+        }
+        out.push_str(".balign 8\n.Lsite_route_table:\n");
+        for (i, (asset, response)) in listener.site_assets.iter().zip(&site_responses).enumerate() {
+            let label = if i == 0 {
+                ".Lpayload".to_owned()
+            } else {
+                format!(".Lsite_response_{i}")
+            };
+            let line_len = format!("GET {} HTTP/1.1\r\n", asset.route).len();
+            writeln!(
+                out,
+                "  .quad .Lsite_line_{i}, {line_len}, {label}, {}",
+                response.len()
+            )
+            .unwrap();
+        }
     }
     if listener.http {
         writeln!(out, ".set .Lresponse_len, {}", payload.len()).unwrap();
@@ -287,6 +341,9 @@ _start:
     }
     if listener.http {
         out.push_str(".section .bss\n.balign 8\n.Lrequest:\n  .zero 4096\n.Lrecv_chunk:\n  .zero 512\n.Lsend_chunk:\n  .zero 2048\n");
+    }
+    if site {
+        out.push_str(".Lselected_response:\n  .zero 8\n.Lselected_length:\n  .zero 8\n");
     }
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
     out

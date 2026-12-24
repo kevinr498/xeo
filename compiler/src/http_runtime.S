@@ -62,6 +62,33 @@
   jne .Lhttp_bad
   cmp r12, 18
   jb .Lhttp_bad
+  .if .Lhttp_site
+  # Exact bounded immutable request-line and response table.
+  lea r13, [rip + .Lsite_route_table]
+  mov edx, 3
+.Lsite_route_try:
+  mov rcx, QWORD PTR [r13 + 8]
+  lea rax, [rcx + 2]
+  cmp r12, rax
+  jb .Lsite_route_next
+  mov rsi, rbx
+  mov rdi, QWORD PTR [r13]
+  repe cmpsb
+  jne .Lsite_route_next
+  mov rax, QWORD PTR [r13 + 16]
+  mov QWORD PTR [rip + .Lselected_response], rax
+  mov rax, QWORD PTR [r13 + 24]
+  mov QWORD PTR [rip + .Lselected_length], rax
+  mov r14, QWORD PTR [r13 + 8]
+  add r14, rbx
+  jmp .Lsite_route_found
+.Lsite_route_next:
+  add r13, 32
+  dec edx
+  jnz .Lsite_route_try
+  jmp .Lhttp_bad
+.Lsite_route_found:
+  .else
   lea rsi, [rip + .Lrequest]
   lea rdi, [rip + .Lrequest_line]
   mov ecx, 16
@@ -69,6 +96,7 @@
   jne .Lhttp_bad
   # rbx=request start, r14=next line, r12=total, r15=seen flags
   lea r14, [rbx + 16]
+  .endif
   lea r12, [rbx + r12]
   xor r15d, r15d
 .Lhttp_header:
@@ -223,8 +251,17 @@
   jz .Lhttp_bad
   # Send fixed response via scratch buffer, advancing only by actual sent bytes.
   # Literal total <=2048; asset uses bounded 2048-byte chunks.
+  .if .Lhttp_site
+  mov r12, QWORD PTR [rip + .Lselected_response]
+  mov r13, QWORD PTR [rip + .Lselected_length]
+  test r12, r12
+  jz .Lhttp_bad
+  test r13, r13
+  jz .Lhttp_bad
+  .else
   lea r12, [rip + .Lpayload]
   mov r13d, OFFSET FLAT:.Lresponse_len
+  .endif
   .if .Lhttp_asset
   mov r14d, 32
   .else
@@ -321,7 +358,11 @@
   # Clear all per-connection memory before accepting the next one.
   xor eax, eax
   lea rdi, [rip + .Lrequest]
+  .if .Lhttp_site
+  mov ecx, 4096+512+2048+16
+  .else
   mov ecx, 4096+512+2048
+  .endif
   rep stosb
   mov DWORD PTR [rip + .Lpollfd], 3
   mov DWORD PTR [rip + .Lpollfd + 4], 1

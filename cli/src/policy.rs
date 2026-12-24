@@ -162,38 +162,38 @@ pub fn read_source(path: &Path) -> Result<String, String> {
 /// Read one explicitly validated sibling HTML file, not an arbitrary path.
 /// As elsewhere in this bootstrap, the build tree must remain stable/trusted.
 pub fn read_asset(source_dir: &Path, name: &str) -> Result<String, String> {
-    if !xeo_compiler::valid_asset_name(name) {
+    if !xeo_compiler::valid_site_asset_name(name) {
         return Err("asset name is outside the supported literal basename grammar".into());
     }
     let path = source_dir.join(name);
     let meta =
-        fs::symlink_metadata(&path).map_err(|e| format!("cannot inspect HTML asset: {e}"))?;
+        fs::symlink_metadata(&path).map_err(|e| format!("cannot inspect static asset: {e}"))?;
     if !meta.file_type().is_file() || meta.nlink() != 1 {
-        return Err("HTML asset must be a regular non-symlink single-link file".into());
+        return Err("static asset must be a regular non-symlink single-link file".into());
     }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(0x20000 | 0x800)
         .open(&path)
-        .map_err(|e| format!("cannot open HTML asset: {e}"))?;
+        .map_err(|e| format!("cannot open static asset: {e}"))?;
     let opened = file
         .metadata()
-        .map_err(|e| format!("cannot inspect opened HTML asset: {e}"))?;
+        .map_err(|e| format!("cannot inspect opened static asset: {e}"))?;
     if !opened.file_type().is_file()
         || opened.nlink() != 1
         || opened.dev() != meta.dev()
         || opened.ino() != meta.ino()
     {
-        return Err("HTML asset changed while opening; retry with stable source".into());
+        return Err("static asset changed while opening; retry with stable source".into());
     }
     let mut bytes = Vec::new();
     file.take((xeo_compiler::MAX_ASSET_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read HTML asset: {e}"))?;
+        .map_err(|e| format!("cannot read static asset: {e}"))?;
     if bytes.is_empty() || bytes.len() > xeo_compiler::MAX_ASSET_BYTES {
-        return Err("HTML asset requires 1..16384 UTF-8 bytes".into());
+        return Err("static asset requires 1..16384 UTF-8 bytes".into());
     }
-    String::from_utf8(bytes).map_err(|_| "HTML asset must be valid UTF-8".into())
+    String::from_utf8(bytes).map_err(|_| "static asset must be valid UTF-8".into())
 }
 
 pub fn embed_asset(
@@ -202,7 +202,7 @@ pub fn embed_asset(
     len: usize,
     hash: &str,
 ) -> Result<Vec<u8>, String> {
-    if !xeo_compiler::valid_asset_name(name)
+    if !xeo_compiler::valid_site_asset_name(name)
         || !(1..=xeo_compiler::MAX_ASSET_BYTES).contains(&len)
         || hash.len() != 64
         || !hash
@@ -212,7 +212,39 @@ pub fn embed_asset(
         return Err("error[ASSET-001]: invalid asset evidence".into());
     }
     let evidence = format!("XEO_EMBEDDED_ASSET_V1\0{name}\0{len}\0{hash}\0").into_bytes();
-    asm.push_str("\n.section .rodata\n.balign 8\n.Lxeo_embedded_asset:\n");
+    asm.push_str("\n.section .rodata\n.balign 8\n");
+    for chunk in evidence.chunks(32) {
+        asm.push_str("  .byte ");
+        asm.push_str(
+            &chunk
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        asm.push('\n');
+    }
+    Ok(evidence)
+}
+
+pub fn embed_site_manifest(
+    asm: &mut String,
+    canonical: &[u8],
+    hash: &str,
+) -> Result<Vec<u8>, String> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err("error[ASSET-001]: invalid site manifest digest".into());
+    }
+    let mut evidence = b"XEO_EMBEDDED_SITE_V1\0".to_vec();
+    evidence.extend_from_slice(canonical);
+    evidence.push(0);
+    evidence.extend_from_slice(hash.as_bytes());
+    evidence.push(0);
+    asm.push_str("\n.section .rodata\n.balign 8\n");
     for chunk in evidence.chunks(32) {
         asm.push_str("  .byte ");
         asm.push_str(

@@ -19,6 +19,14 @@ pub struct Listener {
     pub http: bool,
     pub asset_name: Option<String>,
     pub connection_budget: Option<u8>,
+    pub site_assets: Vec<SiteAsset>,
+}
+#[derive(Debug, Clone)]
+pub struct SiteAsset {
+    pub name: String,
+    pub route: String,
+    pub mime: &'static str,
+    pub payload: String,
 }
 #[derive(Debug, Clone)]
 pub struct Function {
