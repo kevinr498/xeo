@@ -424,6 +424,19 @@ def build_guest(work,apt,provision,plan,host):
     (guest/"etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
     (guest/"etc/group").write_text("root:x:0:\n")
     modules=module_tree(tools,krel,guest,manifest)
+    config_observation=None
+    try:
+        config=confined_path(tools,f"boot/config-{krel}")
+    except FileNotFoundError:
+        config=None
+    if config is not None:
+        require(stat.S_ISREG(config.lstat().st_mode) and config.stat().st_size<=1024*1024,
+                "unexpected official guest kernel config")
+        config_lines=[line for line in config.read_text().splitlines()
+            if re.match(r"^(?:# )?CONFIG_(?:NFT_|NF_TABLES|NF_CONNTRACK|NF_NAT|NETFILTER|NET_NS|IPV6)[A-Z0-9_]*(?:=| is not set)",line)]
+        require(len(config_lines)<=256 and sum(map(len,config_lines))<=8192,"guest kernel config observation exceeds bound")
+        (guest/"xeo-kernel-config-observation").write_text("\n".join(config_lines)+"\n")
+        config_observation={"official_config_sha256":sha(config),"selected":config_lines}
     shutil.copytree(plan,guest/"approved/plan")
     copy_bytes(POLICY,guest/"approved/policy.xgw")
     copy_bytes(SCRIPTS/"init.sh",guest/"init");(guest/"init").chmod(0o755)
@@ -434,7 +447,8 @@ def build_guest(work,apt,provision,plan,host):
     initramfs=work/"guest-initramfs.cpio.gz"
     cpio_initramfs(guest,initramfs)
     return kernel,initramfs,{"kernel_release":krel,"kernel_sha256":sha(kernel),
-        "initramfs_sha256":sha(initramfs),"guest_elf_module_sha256":manifest,"modules":modules}
+        "initramfs_sha256":sha(initramfs),"guest_elf_module_sha256":manifest,"modules":modules,
+        "signed_kernel_config_observation":config_observation}
 def parse_serial(text):
     # Terminal CRLF is transport only; parse exact explicitly delimited
     # synthetic guest receipts. Reject duplicate/missing blocks.
@@ -574,8 +588,9 @@ def validate_guest(text,runner_boot_id,kernel_release):
 def failed_guest_diagnostics(text):
     """Bounded, synthetic-only partial evidence, never a success validator."""
     lines=text.replace("\r","").splitlines()
-    wanted={"apply","apply.stderr","failed.nft"} | {
-        tag+"."+k for tag in ("before","failed")
+    wanted={"apply","apply.stderr","failed.nft","diagnostic.nft",
+        "diagnostic.nft-check.stderr","diagnostic.nft-check.stdout","diagnostic.loaded-modules","diagnostic.kernel-config"} | {
+        tag+"."+k for tag in ("before","failed","diagnostic")
         for k in ("links","addr4","addr6","route4","route6","rule4","rule6")}
     blocks={};current=None;data=[];size=0
     events=[]
@@ -593,7 +608,8 @@ def failed_guest_diagnostics(text):
             if size<=32768:data.append(line)
             else:current=None  # never emit partial oversized block
         elif line.startswith(("XEO_VM_APPLY_FAILURE_EXIT ","XEO_VM_SETTINGS before ",
-                              "XEO_VM_SETTINGS failed ","XEO_VM_FAILED_SNAPSHOT_INCOMPLETE","XEO_VM_FAILURE ")):
+                              "XEO_VM_SETTINGS failed ","XEO_VM_SETTINGS diagnostic ","XEO_VM_FAILED_SNAPSHOT_INCOMPLETE",
+                              "XEO_VM_DIAGNOSTIC_SNAPSHOT_INCOMPLETE","XEO_VM_NFT_DIAGNOSTIC_CHECK_EXIT ","XEO_VM_FAILURE ")):
             if len(events)<12:events.append(line[:256])
     diagnostic={"events":events}
     for key in ("apply","apply.stderr"):
@@ -607,6 +623,21 @@ def failed_guest_diagnostics(text):
         except (KeyError,ValueError,RuntimeError,TypeError):
             changes[kind]="incomplete or unparseable"
     diagnostic["failed_topology_changes_or_missing"]=changes
+    # Fixed guest-only exact generated plan check-mode stderr and module
+    # observation; never expose arbitrary production nft output.
+    for key,cap in (("diagnostic.nft-check.stderr",16384),("diagnostic.nft-check.stdout",4096),
+                    ("diagnostic.loaded-modules",8192),("diagnostic.kernel-config",8192)):
+        if key in blocks:diagnostic[key]=blocks[key][:cap]
+    if "diagnostic.nft" in blocks:
+        try:
+            same=all(canonical_json(strict_json(blocks["failed."+k]))==
+                canonical_json(strict_json(blocks["diagnostic."+k]))
+                for k in ("links","addr4","addr6","route4","route6","rule4","rule6","nft"))
+            s_failed=[x.removeprefix("XEO_VM_SETTINGS failed ") for x in events if x.startswith("XEO_VM_SETTINGS failed ")]
+            s_diag=[x.removeprefix("XEO_VM_SETTINGS diagnostic ") for x in events if x.startswith("XEO_VM_SETTINGS diagnostic ")]
+            diagnostic["diagnostic_check_state_unchanged"]=same and len(s_failed)==1 and s_failed==s_diag
+        except (KeyError,ValueError,RuntimeError,TypeError):
+            diagnostic["diagnostic_check_state_unchanged"]=False
     rows=[]
     try:
         nft=strict_json(blocks["failed.nft"])
@@ -708,7 +739,20 @@ def main():
             serial=raw[-2500:].decode("ascii",errors="replace")
             print(json.dumps({"synthetic_guest_serial_tail":serial}))
             diagnostic,rows=failed_guest_diagnostics(raw.decode("ascii",errors="replace"))
+            # Publish long guest-only text in small separately reconstructable
+            # chunks so a workflow log line limit cannot hide the nft error.
+            details={}
+            for key in ("diagnostic.nft-check.stderr","diagnostic.nft-check.stdout",
+                        "diagnostic.loaded-modules","diagnostic.kernel-config"):
+                if key in diagnostic:details[key]=diagnostic.pop(key)
             print(json.dumps({"synthetic_guest_failure_diagnostic":diagnostic},sort_keys=True))
+            for key,value in details.items():
+                chunks=[value[i:i+1800] for i in range(0,len(value),1800)] or [""]
+                for i,chunk in enumerate(chunks):
+                    print(json.dumps({"synthetic_guest_check_detail":key,"chunk":i+1,"total":len(chunks),"text":chunk},sort_keys=True))
+            if "guest_image" in receipt:
+                print(json.dumps({"signed_guest_kernel_module_closure":receipt["guest_image"]["modules"][:64],
+                    "signed_guest_kernel_config_observation":receipt["guest_image"].get("signed_kernel_config_observation")},sort_keys=True))
             for i,row in enumerate(rows):
                 print(f"XEO_VM_FAILED_NFT_ROW {i+1}/{len(rows)} {row}")
     return 0 if receipt["status"]=="passed" else 1

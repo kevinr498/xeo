@@ -96,6 +96,30 @@ def main():
     assert json.loads(diagnostic["apply"])["kernel_applied"] is None
     assert diagnostic["failed_nft_row_count"]==22 and [json.loads(r) for r in rows]==sample["nftables"]
     refused(lambda:validate(failtext))
+    # Synthetic diagnostics are not accepted as a positive apply result;
+    # full exact CHECK-only stderr/status and unchanged snapshot are retained.
+    sample_text=json.dumps(sample)
+    diagnostic_text=failtext.replace("XEO_VM_FAILURE stage=",(
+        "XEO_VM_NFT_DIAGNOSTIC_CHECK_EXIT 1\n"
+        "XEO_VM_BEGIN diagnostic.nft-check.stderr\n"
+        "Error: synthetic precise nft error\nXEO_VM_END diagnostic.nft-check.stderr\n"
+        "XEO_VM_BEGIN diagnostic.loaded-modules\nnf_tables 123 1 - Live 0x0\nXEO_VM_END diagnostic.loaded-modules\n"
+        "XEO_VM_BEGIN diagnostic.kernel-config\nCONFIG_NF_TABLES=m\nXEO_VM_END diagnostic.kernel-config\n"
+        "XEO_VM_BEGIN diagnostic.nft\n"+sample_text+"\nXEO_VM_END diagnostic.nft\n"
+        "XEO_VM_SETTINGS diagnostic 0 0 0 0 4096 6144 96\n"
+        "XEO_VM_FAILURE stage="))
+    for kind in ("links","addr4","addr6","route4","route6","rule4","rule6"):
+        for tag in ("failed","diagnostic"):
+            diagnostic_text+=f"\nXEO_VM_BEGIN {tag}.{kind}\n[]\nXEO_VM_END {tag}.{kind}"
+    d,rows=f.failed_guest_diagnostics(diagnostic_text)
+    assert d["diagnostic_check_state_unchanged"] is True
+    assert d["diagnostic.nft-check.stderr"]=="Error: synthetic precise nft error"
+    assert "XEO_VM_NFT_DIAGNOSTIC_CHECK_EXIT 1" in d["events"]
+    assert d["diagnostic.loaded-modules"].startswith("nf_tables")
+    assert d["diagnostic.kernel-config"]=="CONFIG_NF_TABLES=m"
+    d,_=f.failed_guest_diagnostics(diagnostic_text.replace("XEO_VM_SETTINGS diagnostic 0 0","XEO_VM_SETTINGS diagnostic 1 0"))
+    assert d["diagnostic_check_state_unchanged"] is False
+    refused(lambda:validate(diagnostic_text))
     # Real Linux filesystem signed-package-layout analogues: absolute
     # usrmerge aliases are guest-root paths, even if their target exists on
     # the runner; legitimate internal ../ is allowed, escape and cycles deny.

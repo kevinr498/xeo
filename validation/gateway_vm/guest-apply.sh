@@ -36,7 +36,11 @@ snapshot() {
     emit "$tag.route6" /usr/sbin/ip -j -6 route show table all || snapshot_code=1
     emit "$tag.rule4" /usr/sbin/ip -j -4 rule show || snapshot_code=1
     emit "$tag.rule6" /usr/sbin/ip -j -6 rule show || snapshot_code=1
-    emit "$tag.nft" /usr/sbin/nft -j list ruleset || snapshot_code=1
+    if /usr/sbin/nft -j list ruleset >"/run/$tag.nft.json"; then
+        emit "$tag.nft" /bin/busybox cat "/run/$tag.nft.json" || snapshot_code=1
+    else
+        snapshot_code=1
+    fi
     settings=""
     for control in /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding \
         /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_tcp_loose \
@@ -63,7 +67,40 @@ else
     emit apply.stderr /bin/busybox cat /run/apply.stderr
     # Read-only diagnostic snapshot after the failed actual attempt.
     # Never retry, activate or delete any possibly installed tables.
-    snapshot failed || echo "XEO_VM_FAILED_SNAPSHOT_INCOMPLETE"
+    if snapshot failed; then
+        # Only after the actual native syntax gate refused *before* any
+        # apply, and when actual nft inventory is still byte-identical to
+        # the admitted initially empty inventory and forwarding is off,
+        # independently repeat exact CHECK MODE for diagnostic stderr.
+        # Never invoke -f without -c, retry apply, load extra modules or
+        # change rules/forwarding. This is guest-only synthetic evidence.
+        if grep -Fq '"status":"refused-before-apply"' /run/apply-receipt.json &&
+           grep -Fq '"apply_attempted":false' /run/apply-receipt.json &&
+           grep -Fq 'inactive apply stage=syntax-check ' /run/apply.stderr &&
+           /bin/busybox cmp -s /run/before.nft.json /run/failed.nft.json &&
+           [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] &&
+           [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ] &&
+           [ "$(cat /proc/sys/net/netfilter/nf_conntrack_count)" = 0 ]; then
+            # Match production fixed timeout argv, exact compiler-generated
+            # checked stdin, clean environment; cap the guest-only raw error.
+            if (ulimit -f 64; /bin/busybox env -i LC_ALL=C /usr/bin/timeout --kill-after=1 5 /usr/sbin/nft -c -f -) \
+                </approved/plan/rules.nft >/run/nft-check.stdout 2>/run/nft-check.stderr; then
+                check_code=0
+            else
+                check_code=$?
+            fi
+            echo "XEO_VM_NFT_DIAGNOSTIC_CHECK_EXIT $check_code"
+            emit diagnostic.nft-check.stderr /bin/busybox head -c 16384 /run/nft-check.stderr
+            emit diagnostic.nft-check.stdout /bin/busybox head -c 4096 /run/nft-check.stdout
+            emit diagnostic.loaded-modules /bin/busybox head -c 16384 /proc/modules
+            if [ -r /xeo-kernel-config-observation ]; then
+                emit diagnostic.kernel-config /bin/busybox head -c 8192 /xeo-kernel-config-observation
+            fi
+            snapshot diagnostic || echo "XEO_VM_DIAGNOSTIC_SNAPSHOT_INCOMPLETE"
+        fi
+    else
+        echo "XEO_VM_FAILED_SNAPSHOT_INCOMPLETE"
+    fi
     exit "$code"
 fi
 snapshot installed
