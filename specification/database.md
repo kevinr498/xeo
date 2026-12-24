@@ -294,3 +294,15 @@ See [0.56 verified conservation](postgresql-native-verified-conservation.md) for
 See [0.57 runtime-checked verified conservation](postgresql-native-verified-conservation-checked.md) for independent pre-bind and post-mutation readback checks.
 
 See [0.58 native typed external input](postgresql-native-input.md) for parameter-only binding of independently supplied runtime values.
+
+See [0.59 computed external input](postgresql-native-input-computed.md) for checked native arithmetic using one validated external integer.
+
+See [0.60 verified external input](postgresql-native-input-verified.md) for the separate input-and-verified-calculation combination.
+
+See [0.61 verified paired external inputs](postgresql-native-input-verified-pair.md) for two checked native input slots and mandatory proof.
+
+See [0.63 relational verified external input](postgresql-native-input-relational.md) for explicit new relational proof scope in ordinary transactions.
+
+See [0.64 native relational row debit](postgresql-native-input-relational-row.md) for exact dynamic key provenance and independent runtime debit cross-checks.
+
+0.66 experimental evidence: exact typed dynamic two-row shared-amount conservation, static approved plan and parameter bounds, independent actual runtime key/version/SET/readback and wide total checks, confirmed rollback on failure, no automatic retry. This is not general financial, tenant authorization or database correctness proof; see the 0.66 transfer profile.

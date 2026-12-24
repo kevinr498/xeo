@@ -9,9 +9,101 @@ pub struct AffineEvidence {
     pub intervals: Vec<(i128, i128)>,
     /// Exact extrema of the returned affine expression over that box.
     pub result_range: (i128, i128),
+    /// Optional exact order-clipped integer box, not an independent domain.
+    pub relation: Option<RelationEvidence>,
+    /// Optional exact unsigned sum-clipped box.
+    pub sum_relation: Option<SumRelationEvidence>,
     // Exact normalized return from checked IR, never parsed evidence text.
     pub(crate) return_constant: i128,
     pub(crate) return_coefficients: [i128; 2],
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationEvidence {
+    /// a-b >= minimum_difference, indices in declaration order.
+    pub greater_parameter: usize,
+    pub lesser_parameter: usize,
+    pub minimum_difference: i128,
+    /// All feasible corner and boundary/box intersections, sorted.
+    pub vertices: Vec<[i128; 2]>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SumRelationEvidence {
+    /// x + y <= maximum_sum, in declaration order.
+    pub maximum_sum: i128,
+    pub vertices: Vec<[i128; 2]>,
+}
+fn sum_vertices(domain: &[Bounds], cap: i128) -> AResult<Vec<[i128; 2]>> {
+    if domain.len() != 2 {
+        return Err("sum affine proof requires two unsigned primitive integer parameters");
+    }
+    let mut candidates = Vec::new();
+    for x in [domain[0].0, domain[0].1] {
+        for y in [domain[1].0, domain[1].1] {
+            candidates.push([x, y]);
+        }
+        candidates.push([x, cap.checked_sub(x).ok_or(OVERFLOW)?]);
+    }
+    for y in [domain[1].0, domain[1].1] {
+        candidates.push([cap.checked_sub(y).ok_or(OVERFLOW)?, y]);
+    }
+    let mut feasible = Vec::new();
+    for p in candidates {
+        if p.iter().zip(domain).all(|(v, (l, h))| l <= v && v <= h)
+            && p[0].checked_add(p[1]).ok_or(OVERFLOW)? <= cap
+        {
+            feasible.push(p);
+        }
+    }
+    feasible.sort_unstable();
+    feasible.dedup();
+    Ok(feasible)
+}
+#[derive(Clone, Copy, Debug)]
+struct Order {
+    greater: usize,
+    lesser: usize,
+    difference: i128,
+}
+fn vertices(domain: &[Bounds], order: Order) -> AResult<Vec<[i128; 2]>> {
+    if domain.len() != 2 {
+        return Err("relational affine proof requires two equal primitive integer parameters");
+    }
+    let mut candidates = Vec::new();
+    for a in [domain[0].0, domain[0].1] {
+        for b in [domain[1].0, domain[1].1] {
+            candidates.push([a, b]);
+        }
+    }
+    for a in [domain[order.greater].0, domain[order.greater].1] {
+        let mut point = [0; 2];
+        point[order.greater] = a;
+        point[order.lesser] = a.checked_sub(order.difference).ok_or(OVERFLOW)?;
+        candidates.push(point);
+    }
+    for b in [domain[order.lesser].0, domain[order.lesser].1] {
+        let mut point = [0; 2];
+        point[order.lesser] = b;
+        point[order.greater] = b.checked_add(order.difference).ok_or(OVERFLOW)?;
+        candidates.push(point);
+    }
+    let mut feasible = Vec::new();
+    for p in candidates {
+        if p.iter().zip(domain).all(|(v, (l, h))| l <= v && v <= h)
+            && p[order.greater]
+                .checked_sub(p[order.lesser])
+                .ok_or(OVERFLOW)?
+                >= order.difference
+        {
+            feasible.push(p);
+        }
+    }
+    feasible.sort_unstable();
+    feasible.dedup();
+    Ok(feasible)
+}
+struct Domain<'a> {
+    bounds: &'a [Bounds],
+    vertices: Option<&'a [[i128; 2]]>,
 }
 type Bounds = (i128, i128);
 type AResult<T> = std::result::Result<T, &'static str>;
@@ -58,10 +150,25 @@ impl Affine {
             ],
         })
     }
-    fn range(self, domain: &[Bounds]) -> AResult<Bounds> {
+    fn range(self, domain: &Domain<'_>) -> AResult<Bounds> {
+        if let Some(points) = domain.vertices {
+            let mut lo = i128::MAX;
+            let mut hi = i128::MIN;
+            for point in points {
+                let n = self
+                    .constant
+                    .checked_add(self.coefficients[0].checked_mul(point[0]).ok_or(OVERFLOW)?)
+                    .ok_or(OVERFLOW)?
+                    .checked_add(self.coefficients[1].checked_mul(point[1]).ok_or(OVERFLOW)?)
+                    .ok_or(OVERFLOW)?;
+                lo = lo.min(n);
+                hi = hi.max(n);
+            }
+            return Ok((lo, hi));
+        }
         let mut lo = self.constant;
         let mut hi = self.constant;
-        for (&c, &(a, b)) in self.coefficients.iter().zip(domain) {
+        for (&c, &(a, b)) in self.coefficients.iter().zip(domain.bounds) {
             let (l, h) = if c >= 0 { (a, b) } else { (b, a) };
             lo = lo
                 .checked_add(c.checked_mul(l).ok_or(OVERFLOW)?)
@@ -76,7 +183,7 @@ impl Affine {
         (self.coefficients == [0, 0]).then_some(self.constant)
     }
 }
-fn in_width(a: Affine, ty: &Type, domain: &[Bounds]) -> AResult<Affine> {
+fn in_width(a: Affine, ty: &Type, domain: &Domain<'_>) -> AResult<Affine> {
     if !matches!(ty, Type::Primitive(Primitive::Integer(_))) {
         return Err("affine expressions require primitive integer types");
     }
@@ -111,7 +218,7 @@ fn literal(e: &ir::Expr) -> AResult<i128> {
     }
     Ok(n)
 }
-fn expr(e: &ir::Expr, locals: &[Affine], domain: &[Bounds]) -> AResult<Affine> {
+fn expr(e: &ir::Expr, locals: &[Affine], domain: &Domain<'_>) -> AResult<Affine> {
     use ir::ExprKind as E;
     let a = match &e.kind {
         E::Int(_) => Affine::constant(literal(e)?),
@@ -152,14 +259,72 @@ fn reverse(op: Bin) -> Bin {
         x => x,
     }
 }
-fn precondition(e: &ir::Expr, domain: &mut [Bounds]) -> AResult<()> {
+fn precondition(
+    e: &ir::Expr,
+    domain: &mut [Bounds],
+    order: &mut Option<Order>,
+    equal_types: bool,
+    sum: &mut Option<i128>,
+    unsigned_max: Option<i128>,
+) -> AResult<()> {
     use ir::ExprKind as E;
     match &e.kind {
         E::Binary(Bin::And, a, b) => {
-            precondition(a, domain)?;
-            precondition(b, domain)
+            precondition(a, domain, order, equal_types, sum, unsigned_max)?;
+            precondition(b, domain, order, equal_types, sum, unsigned_max)
         }
         E::Binary(op, a, b) if matches!(op, Bin::Eq | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) => {
+            if let (E::Local(left), E::Local(right)) = (&a.kind, &b.kind) {
+                if !equal_types
+                    || *left == *right
+                    || *left >= 2
+                    || *right >= 2
+                    || order.is_some()
+                    || sum.is_some()
+                    || !matches!(op, Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge)
+                {
+                    return Err("relational affine requires one direct comparison of two distinct equal primitive integer parameters");
+                }
+                let (greater, lesser) = if matches!(op, Bin::Gt | Bin::Ge) {
+                    (*left, *right)
+                } else {
+                    (*right, *left)
+                };
+                *order = Some(Order {
+                    greater,
+                    lesser,
+                    difference: i128::from(matches!(op, Bin::Lt | Bin::Gt)),
+                });
+                return Ok(());
+            }
+            // Recognize only a total original typed subtraction of the exact
+            // unsigned primitive maximum minus the other parameter. This
+            // preserves the checked bool guard's semantics on the full type.
+            if let (E::Local(left), E::Binary(Bin::Sub, max, right)) = (&a.kind, &b.kind) {
+                if let E::Local(other) = right.kind {
+                    let cap = unsigned_max.ok_or(
+                        "sum affine requires two equal unsigned primitive integer parameters",
+                    )?;
+                    if *left == other
+                        || *left >= 2
+                        || other >= 2
+                        || order.is_some()
+                        || sum.is_some()
+                        || !matches!(op, Bin::Le | Bin::Lt)
+                        || a.ty != b.ty
+                        || max.ty != a.ty
+                        || right.ty != a.ty
+                        || literal(max)? != cap
+                    {
+                        return Err("sum affine requires one direct parameter <= exact unsigned maximum minus the other distinct parameter");
+                    }
+                    *sum = Some(
+                        cap.checked_sub(i128::from(matches!(op, Bin::Lt)))
+                            .ok_or(OVERFLOW)?,
+                    );
+                    return Ok(());
+                }
+            }
             let (slot, value, op) = if let E::Local(slot) = a.kind {
                 (slot, literal(b)?, op.clone())
             } else if let E::Local(slot) = b.kind {
@@ -188,7 +353,7 @@ fn precondition(e: &ir::Expr, domain: &mut [Bounds]) -> AResult<()> {
         }
     }
 }
-fn postcondition(e: &ir::Expr, locals: &[Affine], domain: &[Bounds]) -> AResult<()> {
+fn postcondition(e: &ir::Expr, locals: &[Affine], domain: &Domain<'_>) -> AResult<()> {
     use ir::ExprKind as E;
     match &e.kind {
         E::Binary(Bin::And, a, b) => {
@@ -241,7 +406,7 @@ fn failure(
     body: &ir::Expr,
     pre: Option<&ir::Expr>,
     post: &ir::Expr,
-    domain: &[Bounds],
+    domain: &Domain<'_>,
     reason: &str,
 ) -> Diagnostic {
     if reason != "checked intermediate integer width not proved"
@@ -249,12 +414,24 @@ fn failure(
     {
         return unsupported(f, reason);
     }
-    for mask in 0..(1usize << domain.len()) {
-        let mut values = domain
+    let points = if let Some(points) = domain.vertices {
+        points
             .iter()
-            .enumerate()
-            .map(|(i, &(lo, hi))| Value::Int(if mask & (1 << i) == 0 { lo } else { hi }))
-            .collect::<Vec<_>>();
+            .map(|p| p.iter().copied().map(Value::Int).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    } else {
+        (0..(1usize << domain.bounds.len()))
+            .map(|mask| {
+                domain
+                    .bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(lo, hi))| Value::Int(if mask & (1 << i) == 0 { lo } else { hi }))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for mut values in points {
         let mut steps = 0;
         if pre.is_some_and(|p| eval(p, &values, &mut steps) != Ok(Value::Bool(true))) {
             continue;
@@ -346,8 +523,17 @@ pub(super) fn verify(
             (i.min(), i.max())
         })
         .collect::<Vec<_>>();
+    let mut order = None;
+    let mut sum = None;
+    let equal = args.len() == 2 && args[0] == args[1];
+    let unsigned_max = if equal {
+        args[0].integer().filter(|i| !i.signed).map(|i| i.max())
+    } else {
+        None
+    };
     if let Some(p) = pre {
-        precondition(p, &mut domain).map_err(|e| unsupported(f, e))?;
+        precondition(p, &mut domain, &mut order, equal, &mut sum, unsigned_max)
+            .map_err(|e| unsupported(f, e))?;
     }
     if domain.iter().any(|(l, h)| l > h) {
         return Err(Diagnostic::new(
@@ -356,12 +542,48 @@ pub(super) fn verify(
             f.span.clone(),
         ));
     }
+    let relation = order
+        .map(|order| {
+            vertices(&domain, order).map(|vertices| RelationEvidence {
+                greater_parameter: order.greater,
+                lesser_parameter: order.lesser,
+                minimum_difference: order.difference,
+                vertices,
+            })
+        })
+        .transpose()
+        .map_err(|e| unsupported(f, e))?;
+    let sum_relation = sum
+        .map(|maximum_sum| {
+            sum_vertices(&domain, maximum_sum).map(|vertices| SumRelationEvidence {
+                maximum_sum,
+                vertices,
+            })
+        })
+        .transpose()
+        .map_err(|e| unsupported(f, e))?;
+    if relation.as_ref().is_some_and(|r| r.vertices.is_empty())
+        || sum_relation.as_ref().is_some_and(|r| r.vertices.is_empty())
+    {
+        return Err(Diagnostic::new(
+            "VERIFY-002",
+            "affine precondition admits no input; vacuous proof rejected",
+            f.span.clone(),
+        ));
+    }
+    let clipped = Domain {
+        bounds: &domain,
+        vertices: relation
+            .as_ref()
+            .map(|r| r.vertices.as_slice())
+            .or_else(|| sum_relation.as_ref().map(|r| r.vertices.as_slice())),
+    };
     let mut locals = (0..args.len()).map(Affine::variable).collect::<Vec<_>>();
-    let fail = |e| failure(f, body, pre, post, &domain, e);
-    let result = expr(body, &locals, &domain).map_err(fail)?;
-    let result_range = result.range(&domain).map_err(fail)?;
+    let fail = |e| failure(f, body, pre, post, &clipped, e);
+    let result = expr(body, &locals, &clipped).map_err(fail)?;
+    let result_range = result.range(&clipped).map_err(fail)?;
     locals.push(result);
-    postcondition(post, &locals, &domain).map_err(fail)?;
+    postcondition(post, &locals, &clipped).map_err(fail)?;
     Ok(Proof {
         function: f.name.clone(),
         parameters: f
@@ -381,8 +603,127 @@ pub(super) fn verify(
         affine: Some(AffineEvidence {
             intervals: domain,
             result_range,
+            relation,
+            sum_relation,
             return_constant: result.constant,
             return_coefficients: result.coefficients,
         }),
     })
+}
+
+#[cfg(test)]
+mod relation_tests {
+    use super::*;
+    #[test]
+    fn exact_integral_vertices_match_exhaustive_small_clipped_boxes() {
+        for lo0 in -3..=3 {
+            for hi0 in lo0..=3 {
+                for lo1 in -3..=3 {
+                    for hi1 in lo1..=3 {
+                        let bounds = [(lo0, hi0), (lo1, hi1)];
+                        for greater in 0..2 {
+                            for difference in 0..=1 {
+                                let lesser = 1 - greater;
+                                let points = vertices(
+                                    &bounds,
+                                    Order {
+                                        greater,
+                                        lesser,
+                                        difference,
+                                    },
+                                )
+                                .unwrap();
+                                let exhaustive = (lo0..=hi0)
+                                    .flat_map(|x| (lo1..=hi1).map(move |y| [x, y]))
+                                    .filter(|p| p[greater] - p[lesser] >= difference)
+                                    .collect::<Vec<_>>();
+                                assert_eq!(points.is_empty(), exhaustive.is_empty());
+                                if points.is_empty() {
+                                    continue;
+                                }
+                                let domain = Domain {
+                                    bounds: &bounds,
+                                    vertices: Some(&points),
+                                };
+                                assert!(points.iter().all(|p| exhaustive.contains(p)));
+                                for c0 in -2..=2 {
+                                    for c1 in -2..=2 {
+                                        let vals = exhaustive
+                                            .iter()
+                                            .map(|p| 5 + c0 * p[0] + c1 * p[1])
+                                            .collect::<Vec<_>>();
+                                        assert_eq!(
+                                            Affine {
+                                                constant: 5,
+                                                coefficients: [c0, c1]
+                                            }
+                                            .range(&domain)
+                                            .unwrap(),
+                                            (
+                                                *vals.iter().min().unwrap(),
+                                                *vals.iter().max().unwrap()
+                                            )
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sum_relation_tests {
+    use super::*;
+    #[test]
+    fn sum_clipped_integral_vertices_match_exhaustive_affine_extrema() {
+        for lo0 in 0..=5 {
+            for hi0 in lo0..=5 {
+                for lo1 in 0..=5 {
+                    for hi1 in lo1..=5 {
+                        let bounds = [(lo0, hi0), (lo1, hi1)];
+                        for cap in 0..=10 {
+                            let points = sum_vertices(&bounds, cap).unwrap();
+                            let exhaustive = (lo0..=hi0)
+                                .flat_map(|x| (lo1..=hi1).map(move |y| [x, y]))
+                                .filter(|p| p[0] + p[1] <= cap)
+                                .collect::<Vec<_>>();
+                            assert_eq!(points.is_empty(), exhaustive.is_empty());
+                            if points.is_empty() {
+                                continue;
+                            }
+                            assert!(points.iter().all(|p| exhaustive.contains(p)));
+                            let d = Domain {
+                                bounds: &bounds,
+                                vertices: Some(&points),
+                            };
+                            for c0 in -2..=2 {
+                                for c1 in -2..=2 {
+                                    let values = exhaustive
+                                        .iter()
+                                        .map(|p| 5 + c0 * p[0] + c1 * p[1])
+                                        .collect::<Vec<_>>();
+                                    assert_eq!(
+                                        Affine {
+                                            constant: 5,
+                                            coefficients: [c0, c1]
+                                        }
+                                        .range(&d)
+                                        .unwrap(),
+                                        (
+                                            *values.iter().min().unwrap(),
+                                            *values.iter().max().unwrap()
+                                        )
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -277,7 +277,11 @@ pub fn embed_finite_proof(
     {
         return Err("error[VERIFY-004]: invalid proof evidence digest".into());
     }
-    let mut evidence = if canonical.starts_with(b"xeo-checked-contracts-v3\n") {
+    let mut evidence = if canonical.starts_with(b"xeo-checked-contracts-v5\n") {
+        b"XEO_CHECKED_CONTRACTS_V5\0".to_vec()
+    } else if canonical.starts_with(b"xeo-checked-contracts-v4\n") {
+        b"XEO_CHECKED_CONTRACTS_V4\0".to_vec()
+    } else if canonical.starts_with(b"xeo-checked-contracts-v3\n") {
         b"XEO_CHECKED_CONTRACTS_V3\0".to_vec()
     } else if canonical.starts_with(b"xeo-finite-model-v2\n") {
         b"XEO_FINITE_PROOF_V2\0".to_vec()

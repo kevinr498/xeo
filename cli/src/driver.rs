@@ -37,7 +37,15 @@ fn verified_plan_evidence(
     let proof = app
         .canonical_proofs()
         .ok_or("error[DB-017]: missing verified plan proof")?;
-    let header = b"xeo-db-calculation-proofs-v1\n";
+    let header = if app.input_transfer().is_some() {
+        b"xeo-db-calculation-proofs-v4\n"
+    } else if app.input_debit().is_some() {
+        b"xeo-db-calculation-proofs-v3\n"
+    } else if app.is_input_relational() {
+        b"xeo-db-calculation-proofs-v2\n"
+    } else {
+        b"xeo-db-calculation-proofs-v1\n"
+    };
     let rest = proof
         .strip_prefix(header)
         .ok_or("error[DB-017]: invalid sealed proof format")?;
@@ -87,7 +95,27 @@ fn verify_plan(args: &[OsString]) -> Result<i32, String> {
         return Err("error[DB-017]: expected Xeo source".into());
     }
     let text = crate::policy::read_source(&source)?;
-    let app = if xeo_compiler::db::is_checked_conservation_ordered_application(&text)
+    let app = if xeo_compiler::db::is_input_relational_transfer_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_transfer_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_relational_row_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_row_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_relational_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_relational_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_verified_pair_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_verified_pair_ordered_application(&text)
+    } else if xeo_compiler::db::is_input_verified_ordered_application(&text)
+        .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+    {
+        xeo_compiler::db::parse_input_verified_ordered_application(&text)
+    } else if xeo_compiler::db::is_checked_conservation_ordered_application(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
         xeo_compiler::db::parse_checked_conservation_ordered_application(&text)
@@ -300,7 +328,13 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                         .map(|((name, _), (lo, hi))| format!("{name}=[{lo},{hi}]"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    println!("  {}: VERIFIED affine typed IR postcondition (exact admitted box {intervals}; return range [{},{}]; symbolic, not enumerated)",proof.function,a.result_range.0,a.result_range.1);
+                    if let Some(r) = &a.sum_relation {
+                        println!("  {}: VERIFIED sum relational affine typed IR postcondition (box bounds {intervals}; parameter sum <= {}; {} feasible vertices; return range [{},{}]; symbolic, not enumerated)",proof.function,r.maximum_sum,r.vertices.len(),a.result_range.0,a.result_range.1);
+                    } else if let Some(r) = &a.relation {
+                        println!("  {}: VERIFIED relational affine typed IR postcondition (box bounds {intervals}; parameter {} - parameter {} >= {}; {} feasible vertices; return range [{},{}]; symbolic, not enumerated)",proof.function,r.greater_parameter,r.lesser_parameter,r.minimum_difference,r.vertices.len(),a.result_range.0,a.result_range.1);
+                    } else {
+                        println!("  {}: VERIFIED affine typed IR postcondition (exact admitted box {intervals}; return range [{},{}]; symbolic, not enumerated)",proof.function,a.result_range.0,a.result_range.1);
+                    }
                     continue;
                 }
                 if proof.has_requires {
@@ -496,9 +530,25 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let mut proof_evidence = None;
     let conditional_proofs = ir.proofs.iter().any(|p| p.has_requires);
     let affine_proofs = ir.proofs.iter().any(|p| p.affine.is_some());
+    let relational_proofs = ir
+        .proofs
+        .iter()
+        .any(|p| p.affine.as_ref().is_some_and(|a| a.relation.is_some()));
+    let sum_proofs = ir
+        .proofs
+        .iter()
+        .any(|p| p.affine.as_ref().is_some_and(|a| a.sum_relation.is_some()));
     if !ir.proofs.is_empty() {
         let version = if conditional_proofs { 2 } else { 1 };
-        let mut canonical = if affine_proofs {
+        let mut canonical = if sum_proofs {
+            format!(
+                "xeo-checked-contracts-v5\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+            )
+        } else if relational_proofs {
+            format!(
+                "xeo-checked-contracts-v4\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
+            )
+        } else if affine_proofs {
             format!(
                 "xeo-checked-contracts-v3\nsource.sha256={source_hash}\nmodel=checked-typed-ir\n"
             )
@@ -513,6 +563,100 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
                 .collect::<Vec<_>>()
                 .join(",");
             if let Some(a) = &proof.affine {
+                if let Some(r) = &a.sum_relation {
+                    let bounds = a
+                        .intervals
+                        .iter()
+                        .map(|(lo, hi)| format!("{lo}:{hi}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let points = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!("{}:{}", p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    canonical.push_str(&format!(
+                        "sum-relational-affine\t{}\t{}\t{}\t{}\t{}\t1:1:{}\t{}\t{}:{}\t{}\n",
+                        proof.function,
+                        param_text,
+                        proof.return_type,
+                        proof.has_requires,
+                        bounds,
+                        r.maximum_sum,
+                        points,
+                        a.result_range.0,
+                        a.result_range.1,
+                        proof.expression_nodes
+                    ));
+                    let params = proof
+                        .parameters
+                        .iter()
+                        .zip(&a.intervals)
+                        .map(|((n, t), (lo, hi))| {
+                            format!(
+                                r#"{{"name":"{n}","type":"{t}","box_min":"{lo}","box_max":"{hi}"}}"#
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let vertices = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!(r#"["{}","{}"]"#, p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    proof_rows.push(format!(r#"{{"function":"{}","algorithm":"checked_affine_integer_sum_polytope_v1","parameters":[{params}],"return_type":"{}","has_requires":{},"sum_relation":{{"coefficient_x":"1","coefficient_y":"1","maximum_sum":"{}"}},"vertices":[{vertices}],"result_min":"{}","result_max":"{}","expression_nodes":{},"enumerated":false,"property":"all admitted integer inputs return normally and satisfy checked affine comparisons"}}"#,proof.function,proof.return_type,proof.has_requires,r.maximum_sum,a.result_range.0,a.result_range.1,proof.expression_nodes));
+                    continue;
+                }
+                if let Some(r) = &a.relation {
+                    let bounds = a
+                        .intervals
+                        .iter()
+                        .map(|(lo, hi)| format!("{lo}:{hi}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let points = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!("{}:{}", p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    canonical.push_str(&format!(
+                        "relational-affine\t{}\t{}\t{}\t{}\t{}\t{}:{}:{}\t{}\t{}:{}\t{}\n",
+                        proof.function,
+                        param_text,
+                        proof.return_type,
+                        proof.has_requires,
+                        bounds,
+                        r.greater_parameter,
+                        r.lesser_parameter,
+                        r.minimum_difference,
+                        points,
+                        a.result_range.0,
+                        a.result_range.1,
+                        proof.expression_nodes
+                    ));
+                    let params = proof
+                        .parameters
+                        .iter()
+                        .zip(&a.intervals)
+                        .map(|((n, t), (lo, hi))| {
+                            format!(
+                                r#"{{"name":"{n}","type":"{t}","box_min":"{lo}","box_max":"{hi}"}}"#
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let vertices = r
+                        .vertices
+                        .iter()
+                        .map(|p| format!(r#"["{}","{}"]"#, p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    proof_rows.push(format!(r#"{{"function":"{}","algorithm":"checked_affine_integer_order_polytope_v1","parameters":[{params}],"return_type":"{}","has_requires":{},"relation":{{"greater_parameter":{},"lesser_parameter":{},"minimum_difference":"{}"}},"vertices":[{vertices}],"result_min":"{}","result_max":"{}","expression_nodes":{},"enumerated":false,"property":"all admitted integer inputs return normally and satisfy checked affine comparisons"}}"#,proof.function,proof.return_type,proof.has_requires,r.greater_parameter,r.lesser_parameter,r.minimum_difference,a.result_range.0,a.result_range.1,proof.expression_nodes));
+                    continue;
+                }
                 let intervals = a
                     .intervals
                     .iter()
@@ -716,7 +860,39 @@ fn execute(args: Vec<OsString>, compiler: bool) -> Result<i32, String> {
     let verification = if let Some(proof_sha) = proof_sha.as_ref() {
         let valuations = ir.proofs.iter().map(|p| p.valuations).sum::<usize>();
         let visits = ir.proofs.iter().map(|p| p.evaluated_nodes).sum::<usize>();
-        if affine_proofs {
+        if sum_proofs {
+            let model = if ir
+                .proofs
+                .iter()
+                .all(|p| p.affine.as_ref().is_some_and(|a| a.sum_relation.is_some()))
+            {
+                "sum_relational_affine_typed_ir"
+            } else {
+                "mixed_sum_relational_affine_typed_ir"
+            };
+            format!(
+                r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","proof_evidence_sha256":"{proof_sha}","formal_verification":"{model}","obligation_count":{},"precondition_failure_exit":78,"proven_properties":[{}],"static_checks_performed":["typed IR structure","total unsigned maximum-minus-parameter guard and direct parameter/literal bounds","nonempty admitted domain","exact integral clipped-box vertices","checked i128 affine coefficient and endpoint operations","every intermediate integer width","affine comparison extrema"],"assumptions":["closed checked typed IR; exact affine extrema over integral vertices, not sampling or enumeration for sum relational obligations","precondition gate at native callee entry rejects excluded inputs","compiler lowering and native backend trusted, not independently proven"],"unsupported":["multiple or arbitrary relational constraints, nonlinear variable products, division/remainder, calls, branches or arbitrary preconditions in affine proofs","SMT, proof of generated machine code or compiler correctness","live database, concurrency or external effects"]}}
+"#,
+                ir.proofs.len(),
+                proof_rows.join(",")
+            )
+        } else if relational_proofs {
+            let model = if ir
+                .proofs
+                .iter()
+                .all(|p| p.affine.as_ref().is_some_and(|a| a.relation.is_some()))
+            {
+                "relational_affine_typed_ir"
+            } else {
+                "mixed_relational_affine_typed_ir"
+            };
+            format!(
+                r#"{{"executable_sha256":"{sha}","source_sha256":"{source_hash}","proof_evidence_sha256":"{proof_sha}","formal_verification":"{model}","obligation_count":{},"precondition_failure_exit":78,"proven_properties":[{}],"static_checks_performed":["typed IR structure","total direct order and parameter/literal comparisons","nonempty admitted domain","exact integral clipped-box vertices","checked i128 affine coefficient and endpoint operations","every intermediate integer width","affine comparison extrema"],"assumptions":["closed checked typed IR; exact affine extrema over integral vertices, not sampling or enumeration for relational obligations","precondition gate at native callee entry rejects excluded inputs","compiler lowering and native backend trusted, not independently proven"],"unsupported":["multiple or arbitrary relational constraints, nonlinear variable products, division/remainder, calls, branches or arbitrary preconditions in affine proofs","SMT, proof of generated machine code or compiler correctness","live database, concurrency or external effects"]}}
+"#,
+                ir.proofs.len(),
+                proof_rows.join(",")
+            )
+        } else if affine_proofs {
             let model = if ir.proofs.iter().any(|p| p.affine.is_none()) {
                 "mixed_finite_affine_typed_ir"
             } else {

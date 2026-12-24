@@ -1,6 +1,6 @@
 # Roadmap and feature status
 
-## Current status (0.58 experimental bootstrap)
+## Current status (0.66 experimental bootstrap)
 
 This table records the implemented Rust source subset as described in [bootstrap.md](bootstrap.md) (0.1) and [numeric-nominal.md](numeric-nominal.md) (0.2) and [structs.md](structs.md) (0.3) and [enums-match.md](enums-match.md) (0.4) and [optional-result.md](optional-result.md) (0.5) and [generic-functions.md](generic-functions.md) (0.6) and [generic-aggregates.md](generic-aggregates.md) (0.7) and [stack-borrows.md](stack-borrows.md) (0.8) and [affine-values.md](affine-values.md) (0.9) and [native-arena.md](native-arena.md) (0.10) and [typed-exceptions.md](typed-exceptions.md) (0.11) and [finally.md](finally.md) (0.12) and [exceptional-cleanup.md](exceptional-cleanup.md) (0.13) and [capability-manifest.md](capability-manifest.md) (0.14) and [loopback-listener.md](loopback-listener.md) (0.15) and [http-loopback.md](http-loopback.md) (0.16) and [embedded-html.md](embedded-html.md) (0.17) and [sequential-html.md](sequential-html.md) (0.18) and [embedded-site.md](embedded-site.md) (0.19) and [finite-postconditions.md](finite-postconditions.md) (0.20) and [finite-preconditions.md](finite-preconditions.md) (0.21) and [postgresql-schema.md](postgresql-schema.md) (0.22) and [postgresql-queries.md](postgresql-queries.md) (0.23) and [postgresql-runtime.md](postgresql-runtime.md) (0.24 host-only runtime) and [postgresql-native-assertion.md](postgresql-native-assertion.md) (0.25 brokered native DB assertion) and [postgresql-native-handler.md](postgresql-native-handler.md) (0.26 native Optional handler) and [postgresql-write-pair.md](postgresql-write-pair.md) (0.27 atomic trusted-host write pair) and [postgresql-native-transaction.md](postgresql-native-transaction.md) (0.28 explicit native transaction) and [postgresql-rollback-handler.md](postgresql-rollback-handler.md) (0.29 typed rollback catch) and [postgresql-owned-transaction.md](postgresql-owned-transaction.md) (0.30 host owned rollback-only), versus long-term scope. The compiler increments passed actual native numeric, finite aggregate, enum/match, built-in generic tagged values and integrity-trap tests; independent release acceptance and exact measurements are recorded separately. **Targeted** is not implemented or tested. **Implemented** indicates actual feature logic. **Tested** requires reproducible successful and negative test evidence; **formally verified** requires exact proof report meeting assumptions; **experimental** is usable subset without production assurance. Planned features remain explicit. Unsupported constructs must fail at compiler diagnostics and unsupported security targets must fail before application code.
 
@@ -131,3 +131,19 @@ The 0.14 stdout-only manifest grants an explicit ceiling; source import is also 
 0.57 independently cross-checks the actual native CAS bindings and actual final balance readbacks against the proved mathematical transfer before commit. See [runtime-checked conservation](postgresql-native-verified-conservation-checked.md).
 
 0.58 adds reusable ordinary native database plans with exact source/manifest typed runtime input declarations, protected input snapshots and trusted host-only parameter data. See [typed input](postgresql-native-input.md).
+
+0.59 extends the explicit ordinary input profile to one manifest-approved primitive integer imported into an immutable native slot, whose checked arithmetic result reaches an actual approved INSERT. See [computed input](postgresql-native-input-computed.md).
+
+0.60 connects the admitted-domain proof and actual native precondition gate to an explicitly approved external integer parameter. See [verified external input](postgresql-native-input-verified.md).
+
+0.61 adds two distinct exact approved external primitive integer imports over dedicated private initial protocol phases; the same checked binary function is proved and lowered to native execution. See [verified input pair](postgresql-native-input-verified-pair.md).
+
+0.62 extends exact symbolic affine verification over a single direct ordered parameter relation and literal box bounds, with integral clipped-domain vertices, checked intermediate arithmetic and distinct v4 source-bound evidence. See [relational affine contracts](relational-affine-contracts.md); the new symbolic relational proof remains outside DB profile scope.
+
+0.63 integrates the new exact integer-order proof exclusively with a distinct typed paired-input ordinary transaction profile, binding the actual native result to a sealed INSERT. See [relational verified input](postgresql-native-input-relational.md).
+
+0.64 connects the relational proof to an actual dynamically selected version-marked row with structural same-input key provenance and independent actual bind/readback enforcement. See [dynamic relational debit](postgresql-native-input-relational-row.md).
+
+0.65 proves supported affine arithmetic over an exact upper-sum clipped unsigned integer domain (total native type-max-minus-parameter guard), with distinct v5 source-bound evidence. See [sum relational contracts](sum-relational-affine-contracts.md). Existing DB profiles still exclude the new sum symbolic relation.
+
+0.66 composes exact debit and upper-sum credit proofs for a bounded, approved dynamic two-row transaction and independently checks actual bindings, ordered updates, final readbacks and mathematical total. See [transfer profile](postgresql-input-relational-transfer.md). General transaction capabilities remain planned.

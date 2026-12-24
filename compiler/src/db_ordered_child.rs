@@ -25,6 +25,8 @@ pub enum Status {
     TenantMismatch = 14,
     VersionConflictOrMissing = 15,
     RuntimeConservationMismatch = 16,
+    RuntimeDebitMismatch = 17,
+    RuntimeTransferMismatch = 18,
 }
 impl Status {
     pub fn exit_code(self) -> Option<i32> {
@@ -41,7 +43,9 @@ impl Status {
             Self::CatalogRefused => 93,
             Self::TenantMismatch => 94,
             Self::VersionConflictOrMissing => 95,
-            Self::RuntimeConservationMismatch => 96,
+            Self::RuntimeConservationMismatch
+            | Self::RuntimeDebitMismatch
+            | Self::RuntimeTransferMismatch => 96,
             Self::Ack => return None,
         })
     }
@@ -62,6 +66,10 @@ impl Status {
             }
             Self::TenantMismatch => "tenant authority mismatch; rollback confirmed",
             Self::VersionConflictOrMissing => "version conflict or missing row; rollback confirmed",
+            Self::RuntimeDebitMismatch => "runtime debit validation mismatch; rollback confirmed",
+            Self::RuntimeTransferMismatch => {
+                "runtime transfer validation mismatch; rollback confirmed"
+            }
             Self::RuntimeConservationMismatch => {
                 "runtime conservation validation mismatch; rollback confirmed"
             }
@@ -83,10 +91,28 @@ pub enum Profile {
     VerifiedConservation,
     CheckedConservation,
     Input,
+    InputComputed,
+    InputVerified,
+    InputVerifiedPair,
+    InputRelational,
+    InputRelationalRow,
+    InputRelationalTransfer,
 }
 impl Profile {
     pub fn for_app(app: &OrderedApplication) -> Self {
-        if app.is_input() {
+        if app.input_transfer().is_some() {
+            Self::InputRelationalTransfer
+        } else if app.input_debit().is_some() {
+            Self::InputRelationalRow
+        } else if app.is_input_relational() {
+            Self::InputRelational
+        } else if app.second_native_input().is_some() {
+            Self::InputVerifiedPair
+        } else if app.native_input().is_some() && app.is_verified() {
+            Self::InputVerified
+        } else if app.native_input().is_some() {
+            Self::InputComputed
+        } else if app.is_input() {
             Self::Input
         } else if app.is_checked_conservation() {
             Self::CheckedConservation
@@ -126,6 +152,12 @@ impl Profile {
             Self::VerifiedConservation => b"XEOQ0016",
             Self::CheckedConservation => b"XEOQ0017",
             Self::Input => b"XEOQ0018",
+            Self::InputComputed => b"XEOQ0019",
+            Self::InputVerified => b"XEOQ0020",
+            Self::InputVerifiedPair => b"XEOQ0021",
+            Self::InputRelational => b"XEOQ0022",
+            Self::InputRelationalRow => b"XEOQ0023",
+            Self::InputRelationalTransfer => b"XEOQ0024",
         }
     }
     fn response_magic(self) -> &'static [u8; 8] {
@@ -142,6 +174,12 @@ impl Profile {
             Self::VerifiedConservation => b"XEOR0016",
             Self::CheckedConservation => b"XEOR0017",
             Self::Input => b"XEOR0018",
+            Self::InputComputed => b"XEOR0019",
+            Self::InputVerified => b"XEOR0020",
+            Self::InputVerifiedPair => b"XEOR0021",
+            Self::InputRelational => b"XEOR0022",
+            Self::InputRelationalRow => b"XEOR0023",
+            Self::InputRelationalTransfer => b"XEOR0024",
         }
     }
 }
@@ -296,11 +334,15 @@ _start:
   xor r12d,r12d
   call .Lprepare
   call .Lexchange
-  test r14,r14
-  jne .Lprotocol_fail
-  cmp r13,7
-  je .Lactions
-  cmp r13,1
+"#,
+    );
+    if app.native_input().is_some() {
+        s.push_str("  cmp r13,7\n  je .Lactions\n  test r14,r14\n  jne .Lprotocol_fail\n");
+    } else {
+        s.push_str("  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,7\n  je .Lactions\n");
+    }
+    s.push_str(
+        r#"  cmp r13,1
   je .Lterminal_failure
   cmp r13,2
   je .Lterminal_failure
@@ -312,6 +354,21 @@ _start:
         s.push_str("  cmp r13,13\n  je .Lterminal_failure\n");
     }
     s.push_str("  jmp .Lprotocol_fail\n.Lactions:\n");
+    if let Some(index) = app.native_input() {
+        let Scalar::Integer(i) = app.inputs()[index].ty.scalar else {
+            unreachable!()
+        };
+        canonical(&mut s, i, "r14");
+        s.push_str("  mov [rip+.Lslots],r14\n");
+    }
+    if let Some(index) = app.second_native_input() {
+        let Scalar::Integer(i) = app.inputs()[index].ty.scalar else {
+            unreachable!()
+        };
+        s.push_str("  mov r12d,256\n  call .Lprepare\n  call .Lexchange\n  cmp r13,7\n  jne .Lprotocol_fail\n");
+        canonical(&mut s, i, "r14");
+        s.push_str("  mov [rip+.Lslots+8],r14\n");
+    }
     let mismatch = if app.is_tenant() {
         "  cmp r13,14\n  je .Lterminal_failure\n"
     } else {
@@ -356,21 +413,26 @@ _start:
                     }
                 }
                 s.push_str("  call .Lexchange\n");
-                let runtime_mismatch = if app.checked_conservation().is_some_and(|spec| {
-                    spec.legs().iter().any(|leg| {
-                        [
-                            leg.old_balance_step(),
-                            leg.old_version_step(),
-                            leg.cas_step(),
-                            leg.readback_step(),
-                        ]
-                        .contains(&(index + 1))
-                    })
-                }) {
-                    "  cmp r13,16\n  je .Lterminal_failure\n"
-                } else {
-                    ""
-                };
+                let runtime_mismatch =
+                    if app.input_transfer().is_some() && (2..=9).contains(&(index + 1)) {
+                        "  cmp r13,18\n  je .Lterminal_failure\n"
+                    } else if app.input_debit().is_some() && (2..=5).contains(&(index + 1)) {
+                        "  cmp r13,17\n  je .Lterminal_failure\n"
+                    } else if app.checked_conservation().is_some_and(|spec| {
+                        spec.legs().iter().any(|leg| {
+                            [
+                                leg.old_balance_step(),
+                                leg.old_version_step(),
+                                leg.cas_step(),
+                                leg.readback_step(),
+                            ]
+                            .contains(&(index + 1))
+                        })
+                    }) {
+                        "  cmp r13,16\n  je .Lterminal_failure\n"
+                    } else {
+                        ""
+                    };
                 if step.kind() == OrderedKind::Lookup {
                     writeln!(s,"  cmp r13,7\n  je .Lack{a}\n  test r14,r14\n  jne .Lprotocol_fail\n  cmp r13,3\n  je .Lterminal_failure\n  cmp r13,5\n  je .Lterminal_failure\n  cmp r13,11\n  je .Lterminal_failure\n  cmp r13,12\n  je .Lterminal_failure\n{mismatch}{runtime_mismatch}  jmp .Lprotocol_fail\n.Lack{a}:").unwrap();
                     let slot = step.result_slot().unwrap();
@@ -409,6 +471,12 @@ _start:
   je .Lterminal_status
 "#,
     );
+    if app.input_transfer().is_some() {
+        s.push_str("  cmp r13,18\n  je .Lterminal_status\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str("  cmp r13,17\n  je .Lterminal_status\n");
+    }
     if app.is_checked_conservation() {
         s.push_str("  cmp r13,16\n  je .Lterminal_status\n");
     }
@@ -433,6 +501,12 @@ _start:
     if app.is_version() {
         s.push_str("  cmp r13,15\n  je .Lversion_conflict\n");
     }
+    if app.input_transfer().is_some() {
+        s.push_str("  cmp r13,18\n  je .Lruntime_transfer_mismatch\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str("  cmp r13,17\n  je .Lruntime_debit_mismatch\n");
+    }
     if app.is_checked_conservation() {
         s.push_str("  cmp r13,16\n  je .Lruntime_conservation_mismatch\n");
     }
@@ -452,6 +526,12 @@ _start:
     }
     if app.is_version() {
         s.push_str(".Lversion_conflict:\n  mov edi,95\n  jmp .Lexit\n");
+    }
+    if app.input_transfer().is_some() {
+        s.push_str(".Lruntime_transfer_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
+    }
+    if app.input_debit().is_some() {
+        s.push_str(".Lruntime_debit_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
     }
     if app.is_checked_conservation() {
         s.push_str(".Lruntime_conservation_mismatch:\n  mov edi,96\n  jmp .Lexit\n");
@@ -486,6 +566,9 @@ _start:
   jne .Lprotocol_fail
 "#,
     );
+    if app.second_native_input().is_some() {
+        s.push_str("  cmp r12,256\n  je .Lawait_reply\n");
+    }
     writeln!(
         s,
         "  cmp r12,{}\n  jb .Lawait_reply\n  jne .Lprotocol_fail\n  call .Lclose_request",

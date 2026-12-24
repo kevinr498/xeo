@@ -334,6 +334,18 @@ pub fn run(args: &[OsString]) -> Result<i32> {
     let text = crate::policy::read_source(&source)?;
     if db::is_input_ordered_application(&text)
         .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_computed_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_verified_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_verified_pair_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_relational_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_relational_row_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
+        || db::is_input_relational_transfer_ordered_application(&text)
+            .map_err(|d| d.render(&source.to_string_lossy(), &text))?
     {
         return run_ordered_profile(
             &source,
@@ -935,6 +947,8 @@ struct OrderedPolicy {
     ca_sha256: String,
     steps: Vec<(db::OrderedKind, String)>,
     inputs: Vec<(String, String)>,
+    native_input: Option<String>,
+    second_native_input: Option<String>,
 }
 #[cfg(test)]
 fn parse_ordered_policy(raw: &[u8]) -> Result<OrderedPolicy> {
@@ -1040,6 +1054,7 @@ fn parse_ordered_policy_checked(
         false,
     )
 }
+#[cfg(test)]
 fn parse_ordered_policy_input(
     raw: &[u8],
     tenant: bool,
@@ -1051,6 +1066,165 @@ fn parse_ordered_policy_input(
     conservation: bool,
     checked: bool,
     input_profile: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_pair_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_pair_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_relational_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_relational_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_row_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        false,
+    )
+}
+#[cfg(test)]
+fn parse_ordered_policy_input_row_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+) -> Result<OrderedPolicy> {
+    parse_ordered_policy_input_transfer_mode(
+        raw,
+        tenant,
+        outbox,
+        update,
+        version,
+        verified,
+        strict_row,
+        conservation,
+        checked,
+        input_profile,
+        computed,
+        pair,
+        relational,
+        input_row,
+        false,
+    )
+}
+fn parse_ordered_policy_input_transfer_mode(
+    raw: &[u8],
+    tenant: bool,
+    outbox: bool,
+    update: bool,
+    version: bool,
+    verified: bool,
+    strict_row: bool,
+    conservation: bool,
+    checked: bool,
+    input_profile: bool,
+    computed: bool,
+    pair: bool,
+    relational: bool,
+    input_row: bool,
+    transfer: bool,
 ) -> Result<OrderedPolicy> {
     if usize::from(tenant) + usize::from(outbox) + usize::from(update) > 1 {
         return Err(fail("mixed ordered profile unsupported"));
@@ -1075,16 +1249,28 @@ fn parse_ordered_policy_input(
     if input_profile
         && (tenant
             || outbox
-            || update
-            || version
-            || verified
+            || (update && !input_row)
+            || (version && !input_row)
+            || (verified && !computed)
             || strict_row
             || conservation
             || checked)
     {
         return Err(fail("input profile must be ordinary"));
     }
-    let expected_table = if input_profile {
+    let expected_table = if transfer {
+        "[database.input_relational_transfer_plan]"
+    } else if input_row {
+        "[database.input_relational_row_plan]"
+    } else if relational {
+        "[database.input_relational_plan]"
+    } else if pair {
+        "[database.input_verified_pair_plan]"
+    } else if computed && verified {
+        "[database.input_verified_plan]"
+    } else if computed {
+        "[database.input_computed_plan]"
+    } else if input_profile {
         "[database.input_plan]"
     } else if checked {
         "[database.verified_conservation_checked_plan]"
@@ -1141,6 +1327,8 @@ fn parse_ordered_policy_input(
             || (section == expected_table
                 && (matches!(k, "port" | "database" | "ca_sha256" | "steps")
                     || (input_profile && k == "inputs")
+                    || (computed && !pair && k == "native_input")
+                    || (pair && k == "native_inputs")
                     || k == if tenant { "tenant_id" } else { "role" }));
         if !approved_key {
             return Err(fail("unknown ordered manifest key or mixed capability"));
@@ -1150,7 +1338,14 @@ fn parse_ordered_policy_input(
         }
     }
     if tables.len() != 2
-        || fields.len() != if input_profile { 7 } else { 6 }
+        || fields.len()
+            != if computed {
+                8
+            } else if input_profile {
+                7
+            } else {
+                6
+            }
         || fields.get("default") != Some(&"\"deny\"")
     {
         return Err(fail(
@@ -1273,6 +1468,45 @@ fn parse_ordered_policy_input(
             return Err(fail("nonempty input signature required"));
         }
     }
+    let (native_input, second_native_input) = if pair {
+        let raw = fields
+            .get("native_inputs")
+            .and_then(|v| v.strip_prefix('['))
+            .and_then(|v| v.strip_suffix(']'))
+            .ok_or_else(|| fail("ordered native input signatures required"))?;
+        let list = raw
+            .split(',')
+            .map(|v| {
+                v.trim_matches([' ', '\t'])
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(|| fail("invalid native input signature"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if list.len() != 2
+            || list[0] == list[1]
+            || !list
+                .iter()
+                .all(|sig| inputs.iter().any(|(n, t)| format!("{n}:{t}") == *sig))
+        {
+            return Err(fail("exact two distinct native input signatures required"));
+        }
+        (Some(list[0].to_owned()), Some(list[1].to_owned()))
+    } else if computed {
+        let sig = fields
+            .get("native_input")
+            .and_then(|v| v.strip_prefix('"'))
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or_else(|| fail("native input signature required"))?;
+        if !inputs.iter().any(|(n, t)| format!("{n}:{t}") == sig) {
+            return Err(fail(
+                "native input signature differs from input declaration",
+            ));
+        }
+        (Some(sig.to_owned()), None)
+    } else {
+        (None, None)
+    };
     let identity = if tenant {
         let id = fields["tenant_id"]
             .strip_prefix('"')
@@ -1311,6 +1545,8 @@ fn parse_ordered_policy_input(
         ca_sha256,
         steps,
         inputs,
+        native_input,
+        second_native_input,
     })
 }
 fn bind_write_value(ty: &LogicalType, v: &db::WriteValue) -> Result<TypedValue> {
@@ -1760,7 +1996,43 @@ fn run_ordered_profile(
     input_path: Option<&Path>,
 ) -> Result<i32> {
     let input_profile = input_path.is_some();
-    let app = if input_profile {
+    let transfer = input_profile
+        && db::is_input_relational_transfer_ordered_application(text)
+            .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let input_row = transfer
+        || input_profile
+            && db::is_input_relational_row_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let relational = input_row
+        || input_profile
+            && db::is_input_relational_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let input_pair = (relational && !input_row)
+        || input_profile
+            && db::is_input_verified_pair_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let verified_input = input_row
+        || input_pair
+        || input_profile
+            && db::is_input_verified_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?;
+    let computed = verified_input
+        || (input_profile
+            && db::is_input_computed_ordered_application(text)
+                .map_err(|d| d.render(&source.to_string_lossy(), text))?);
+    let app = if transfer {
+        db::parse_input_relational_transfer_ordered_application(text)
+    } else if input_row {
+        db::parse_input_relational_row_ordered_application(text)
+    } else if relational {
+        db::parse_input_relational_ordered_application(text)
+    } else if input_pair {
+        db::parse_input_verified_pair_ordered_application(text)
+    } else if verified_input {
+        db::parse_input_verified_ordered_application(text)
+    } else if computed {
+        db::parse_input_computed_ordered_application(text)
+    } else if input_profile {
         db::parse_input_ordered_application(text)
     } else if checked {
         db::parse_checked_conservation_ordered_application(text)
@@ -1786,17 +2058,22 @@ fn run_ordered_profile(
     .map_err(|d| d.render(&source.to_string_lossy(), text))?;
     let (_, raw) =
         crate::policy::discover_raw(parent)?.ok_or_else(|| fail("ordered manifest required"))?;
-    let policy = parse_ordered_policy_input(
+    let policy = parse_ordered_policy_input_transfer_mode(
         &raw,
         tenant,
         outbox,
-        update,
-        version,
-        verified,
+        update || input_row,
+        version || input_row,
+        verified || verified_input,
         strict_row,
         conservation,
         checked,
         input_profile,
+        computed,
+        input_pair,
+        relational,
+        input_row,
+        transfer,
     )?;
     if policy.steps.len() != app.steps().len()
         || policy
@@ -1815,6 +2092,26 @@ fn run_ordered_profile(
             .collect::<Vec<_>>()
     {
         return Err(fail("input signature differs from explicit approval"));
+    }
+    if policy.native_input
+        != app.native_input().map(|i| {
+            let p = &app.inputs()[i];
+            format!("{}:{}", p.name, p.ty.name())
+        })
+    {
+        return Err(fail(
+            "native input signature differs from explicit approval",
+        ));
+    }
+    if policy.second_native_input
+        != app.second_native_input().map(|i| {
+            let p = &app.inputs()[i];
+            format!("{}:{}", p.name, p.ty.name())
+        })
+    {
+        return Err(fail(
+            "second native input signature differs from explicit approval",
+        ));
     }
     // All input fields are validated before staging, CA/password access,
     // native child construction or any database connection.
@@ -1856,6 +2153,48 @@ fn run_ordered_profile(
                 .collect::<Result<Vec<_>>>()
         })
         .collect::<Result<Vec<_>>>()?;
+    let native_input = app
+        .native_input()
+        .map(|i| {
+            let v = &input_values[i];
+            word(v.value()).ok_or_else(|| fail("invalid native input value"))
+        })
+        .transpose()?;
+    let second_native_input = app
+        .second_native_input()
+        .map(|i| {
+            word(input_values[i].value()).ok_or_else(|| fail("invalid second native input value"))
+        })
+        .transpose()?;
+    let debit_key = app
+        .input_debit()
+        .map(|spec| {
+            let v = &input_values[spec.key_input()];
+            TypedValue::new(v.logical_type(), v.value().clone())
+                .map_err(|_| fail("invalid debit key binding"))
+        })
+        .transpose()?;
+    let transfer_keys = app
+        .input_transfer()
+        .map(|spec| {
+            let [a, b] = spec.legs();
+            let a = &input_values[a.key_input()];
+            let b = &input_values[b.key_input()];
+            if a.logical_type() != b.logical_type()
+                || !matches!(a.value(), Value::Uuid(_))
+                || !matches!(b.value(), Value::Uuid(_))
+                || a.value() == b.value()
+            {
+                return Err(fail("transfer input row keys must be distinct"));
+            }
+            Ok([
+                TypedValue::new(a.logical_type(), a.value().clone())
+                    .map_err(|_| fail("invalid transfer key"))?,
+                TypedValue::new(b.logical_type(), b.value().clone())
+                    .map_err(|_| fail("invalid transfer key"))?,
+            ])
+        })
+        .transpose()?;
     drop(input_values);
     let stage = Stage::new(parent)?;
     let ca = stage.0.join("approved-ca");
@@ -1875,6 +2214,61 @@ fn run_ordered_profile(
         })
         .collect::<Vec<_>>();
     let approval = match &policy.identity {
+        OrderedIdentity::Role(role) if transfer => ordered::Approval::InputRelationalTransfer(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if input_row => ordered::Approval::InputRelationalRow(
+            xeo_postgres::ApprovedUpdatePlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if relational => ordered::Approval::InputRelational(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if input_pair => ordered::Approval::InputVerifiedPair(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
+        OrderedIdentity::Role(role) if verified_input => ordered::Approval::InputVerified(
+            xeo_postgres::ApprovedTransactionPlan::new(
+                policy.port,
+                &policy.database,
+                role,
+                &ca,
+                app.schema(),
+                &specs,
+            )
+            .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+        ),
         OrderedIdentity::Role(role) if input_profile => ordered::Approval::Input(
             xeo_postgres::ApprovedTransactionPlan::new(
                 policy.port,
@@ -1885,6 +2279,7 @@ fn run_ordered_profile(
                 &specs,
             )
             .map_err(|_| fail("invalid approved input endpoint or plans"))?,
+            computed,
         ),
         OrderedIdentity::Role(role) if checked => ordered::Approval::CheckedConservation(
             xeo_postgres::ApprovedUpdatePlan::new(
@@ -2021,7 +2416,7 @@ fn run_ordered_profile(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let proof_sha = if verified {
+    let proof_sha = if verified || verified_input {
         let proof = super::verified_plan_evidence(&app, &digest(&source_file)?)?;
         let file = stage.0.join("calculation.proofs");
         fs::write(&file, proof).map_err(|_| fail("cannot stage checked calculation evidence"))?;
@@ -2030,6 +2425,12 @@ fn run_ordered_profile(
         None
     };
     let canonical=match &policy.identity{
+        OrderedIdentity::Role(role) if transfer=>format!("xeo-db-broker-v24\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-transfer-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
+        OrderedIdentity::Role(role) if input_row=>format!("xeo-db-broker-v23\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-row-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
+        OrderedIdentity::Role(role) if relational=>format!("xeo-db-broker-v22\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_inputs={},{}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-relational-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),policy.second_native_input.as_deref().expect("checked second native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
+        OrderedIdentity::Role(role) if input_pair=>format!("xeo-db-broker-v21\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_inputs={},{}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-verified-pair-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),policy.second_native_input.as_deref().expect("checked second native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
+        OrderedIdentity::Role(role) if verified_input=>format!("xeo-db-broker-v20\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-input-verified-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified input evidence")),
+        OrderedIdentity::Role(role) if computed=>format!("xeo-db-broker-v19\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nnative_input={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-input-computed-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),policy.native_input.as_deref().expect("checked native input signature"),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role) if input_profile=>format!("xeo-db-broker-v18\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\ninputs={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nprofile=serializable-input-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,policy.inputs.iter().map(|(n,t)|format!("{n}:{t}")).collect::<Vec<_>>().join(","),digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?),
         OrderedIdentity::Role(role) if app.is_checked_conservation()=>format!("xeo-db-broker-v17\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-conservation-checked-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
         OrderedIdentity::Role(role) if app.is_verified_conservation()=>format!("xeo-db-broker-v16\nhost=127.0.0.1\nport={}\ndatabase={}\nrole={}\nca_sha256={}\nsteps={}\nsource_sha256={}\nschema_sha256={}\narguments_sha256={}\nproof_sha256={}\nprofile=serializable-verified-conservation-native\n",policy.port,policy.database,role,policy.ca_sha256,steps,digest(&source_file)?,digest(&schema_file)?,digest(&args_file)?,proof_sha.as_deref().expect("verified evidence")),
@@ -2091,7 +2492,19 @@ fn run_ordered_profile(
             .spawn()
             .map_err(|_| fail("cannot start native ordered child"))?,
     );
-    ordered::run(&mut child, &fp, &h, &approval, &password, &app, static_args)
+    ordered::run(
+        &mut child,
+        &fp,
+        &h,
+        &approval,
+        &password,
+        &app,
+        static_args,
+        native_input,
+        second_native_input,
+        debit_key,
+        transfer_keys,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -2754,5 +3167,244 @@ mod typed_input_policy_tests {
             )
             .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod computed_input_policy_tests {
+    use super::*;
+    #[test]
+    fn computed_input_requires_exact_native_signature_and_separate_grant() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_computed_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"amount:UInt64\"]\nnative_input=\"amount:UInt64\"\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+            )
+        };
+        assert_eq!(
+            parse(&base).unwrap().native_input.as_deref(),
+            Some("amount:UInt64")
+        );
+        for bad in [
+            base.replace("[database.input_computed_plan]", "[database.input_plan]"),
+            base.replace(
+                "native_input=\"amount:UInt64\"",
+                "native_input=\"amount:UInt8\"",
+            ),
+            base.replace("native_input=\"amount:UInt64\"", ""),
+            format!("{base}native_input=\"amount:UInt64\"\n"),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod verified_input_policy_tests {
+    use super::*;
+    #[test]
+    fn verified_input_manifest_is_separate_from_computed() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_verified_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"amount:UInt64\"]\nnative_input=\"amount:UInt64\"\n","a".repeat(64));
+        assert!(parse_ordered_policy_input_mode(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true
+        )
+        .is_ok());
+        assert!(parse_ordered_policy_input_mode(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true
+        )
+        .is_err());
+        let other = base.replace(
+            "[database.input_verified_plan]",
+            "[database.input_computed_plan]",
+        );
+        assert!(parse_ordered_policy_input_mode(
+            other.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod verified_pair_input_policy_tests {
+    use super::*;
+    #[test]
+    fn verified_pair_input_exact_distinct_manifest_signatures() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_verified_pair_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"amount:UInt64\",\"surcharge:UInt64\"]\nnative_inputs=[\"amount:UInt64\",\"surcharge:UInt64\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_pair_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+            )
+        };
+        let p = parse(&base).unwrap();
+        assert_eq!(p.native_input.as_deref(), Some("amount:UInt64"));
+        assert_eq!(p.second_native_input.as_deref(), Some("surcharge:UInt64"));
+        for bad in [
+            base.replace(
+                "[database.input_verified_pair_plan]",
+                "[database.input_verified_plan]",
+            ),
+            base.replace(
+                "native_inputs=[\"amount:UInt64\",\"surcharge:UInt64\"]",
+                "native_inputs=[\"amount:UInt64\",\"amount:UInt64\"]",
+            ),
+            base.replace(
+                "native_inputs=[\"amount:UInt64\",\"surcharge:UInt64\"]",
+                "native_inputs=[\"amount:UInt64\"]",
+            ),
+            base.replace(
+                "native_inputs=[\"amount:UInt64\",\"surcharge:UInt64\"]",
+                "native_inputs=[\"amount:UInt64\",\"surcharge:UInt8\"]",
+            ),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod relational_input_policy_tests {
+    use super::*;
+    #[test]
+    fn relational_input_requires_independent_manifest() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_relational_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_invoice\",\"lookup:obtain_invoice\",\"insert:add_audit\"]\ninputs=[\"invoice:InvoiceId\",\"amount:UInt64\",\"surcharge:UInt64\"]\nnative_inputs=[\"amount:UInt64\",\"surcharge:UInt64\"]\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_relational_mode(
+                s.as_bytes(),
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                true,
+            )
+        };
+        assert!(parse(&base).is_ok());
+        assert!(parse(&base.replace(
+            "[database.input_relational_plan]",
+            "[database.input_verified_pair_plan]"
+        ))
+        .is_err());
+        assert!(parse_ordered_policy_input_pair_mode(
+            base.as_bytes(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod relational_input_row_policy_tests {
+    use super::*;
+    #[test]
+    fn relational_input_row_requires_exact_versioned_manifest() {
+        let base=format!("[security]\ndefault=\"deny\"\n[database.input_relational_row_plan]\nport=55433\ndatabase=\"fixture\"\nrole=\"writer\"\nca_sha256=\"{}\"\nsteps=[\"insert:add_audit\",\"lookup:obtain_invoice\",\"lookup:obtain_version\",\"update:revise_invoice\",\"lookup:obtain_invoice\"]\ninputs=[\"invoice:InvoiceId\",\"audit:AuditId\",\"amount:UInt64\",\"message:String\"]\nnative_input=\"amount:UInt64\"\n","a".repeat(64));
+        let parse = |s: &str| {
+            parse_ordered_policy_input_row_mode(
+                s.as_bytes(),
+                false,
+                false,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                true,
+                true,
+            )
+        };
+        assert!(parse(&base).is_ok());
+        assert!(parse(&base.replace(
+            "[database.input_relational_row_plan]",
+            "[database.input_relational_plan]"
+        ))
+        .is_err());
+        assert!(parse(&base.replace("native_input=", "native_inputs=")).is_err());
+        assert!(parse_ordered_policy_input_relational_mode(
+            base.as_bytes(),
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            true
+        )
+        .is_err());
     }
 }

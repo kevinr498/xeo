@@ -126,3 +126,15 @@ The explicit 0.52 verified native plan connects a bounded pure checked-IR functi
 0.57 adds independent trusted-broker validation of actual decoded balance/version, actual CAS bind and both final balance readbacks before commit, in addition to the mathematical proof. Version increment remains generated checked CAS; it is not a final version readback. See [runtime checks](postgresql-native-verified-conservation-checked.md).
 
 0.58 demonstrates reusable native ordinary DB execution from explicitly approved, strictly typed per-invocation external inputs bound only as values into sealed prepared statements. No input may select or alter executable SQL, query/model/column identity or connection capability. See [typed input](postgresql-native-input.md).
+
+0.59 allows one explicitly approved external primitive integer to feed native checked arithmetic, with all other inputs host-only. The result is a typed SQL parameter and overflow rolls back the earlier transaction. See [computed input](postgresql-native-input-computed.md).
+
+0.60 explicitly attaches mandatory pure typed-IR calculation proof to one approved native integer input. It proves the declared function on all admitted inputs, rejects excluded data through the actual native gate and confirms rollback of earlier transactional writes. See [verified external input](postgresql-native-input-verified.md).
+
+0.61 adds two precise approved native integer inputs to mandatory binary function proof, with independent domain restrictions and actual native rejection of excluded values. Other external values remain host-only SQL parameters. See [verified pair input](postgresql-native-input-verified-pair.md).
+
+0.63 adds the new exact relational order proof to a dedicated ordinary external-input transaction only. The actual native relational result is a sealed parameter; previous verified DB profiles still exclude new symbolic relational evidence. See [relational input](postgresql-native-input-relational.md).
+
+0.64 demonstrates a bounded actual debit against a dynamically selected persisted versioned row. The same typed host input key is bound for all observations/mutation, an actual verified relational calculation supplies SET, and the broker independently checks the actual values/readback before committing. Explicit failure and uncertainty, no retry. See [dynamic relational debit](postgresql-native-input-relational-row.md).
+
+0.66 experimental evidence: exact typed dynamic two-row shared-amount conservation, static approved plan and parameter bounds, independent actual runtime key/version/SET/readback and wide total checks, confirmed rollback on failure, no automatic retry. This is not general financial, tenant authorization or database correctness proof; see the 0.66 transfer profile.

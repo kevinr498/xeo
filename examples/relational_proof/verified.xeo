@@ -1,0 +1,10 @@
+import std.io
+fn debit(balance:UInt64,amount:UInt64)->UInt64
+    requires balance>=amount && amount>0
+    ensures result==balance-amount
+{
+    return balance-amount
+}
+fn main(){
+    io.println(debit(UInt64(42),UInt64(10)))
+}

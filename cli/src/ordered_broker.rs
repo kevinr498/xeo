@@ -191,7 +191,19 @@ fn terminal(
     };
     if status == Status::Committed {
         let (lookups, inserts, business, enqueued, updated) = counts.expect("confirmed receipt");
-        if p.profile == wire::Profile::Input {
+        if p.profile == wire::Profile::InputRelationalTransfer {
+            println!("Native relational transfer DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved shared-amount conservation and actual keys, versions, SETs, balance readbacks and mathematical total cross-checked).")
+        } else if p.profile == wire::Profile::InputRelationalRow {
+            println!("Native relational row debit DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; proved debit and actual version bind, SET and balance readback cross-checked).")
+        } else if p.profile == wire::Profile::InputRelational {
+            println!("Native relational verified input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR relational calculation contracts; two validated native integer inputs).")
+        } else if p.profile == wire::Profile::InputVerifiedPair {
+            println!("Native verified paired input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR calculation contracts; two validated native integer inputs).")
+        } else if p.profile == wire::Profile::InputVerified {
+            println!("Native verified input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; checked typed IR calculation contracts; one validated native integer input).")
+        } else if p.profile == wire::Profile::InputComputed {
+            println!("Native computed input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; one validated native integer input).")
+        } else if p.profile == wire::Profile::Input {
             println!("Native input DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; host-only validated typed input bindings).")
         } else if p.profile == wire::Profile::CheckedConservation {
             println!("Native runtime-checked conservation DB transaction confirmed committed (plan SHA-256 {hash}; lookups {lookups}; affected rows {inserts}; business inserts {business}; updated rows {updated}; actual balances, version binds and final mathematical total cross-checked).")
@@ -276,7 +288,12 @@ fn operation_status(e: E, kind: Option<OrderedKind>) -> Status {
 /// implementation, and no way to convert between the two authority kinds.
 pub(super) enum Approval {
     Ordinary(ApprovedTransactionPlan),
-    Input(ApprovedTransactionPlan),
+    Input(ApprovedTransactionPlan, bool),
+    InputVerified(ApprovedTransactionPlan),
+    InputVerifiedPair(ApprovedTransactionPlan),
+    InputRelational(ApprovedTransactionPlan),
+    InputRelationalRow(ApprovedUpdatePlan),
+    InputRelationalTransfer(ApprovedUpdatePlan),
     Verified(ApprovedTransactionPlan, bool),
     VerifiedVersion(ApprovedUpdatePlan),
     VerifiedRow(ApprovedUpdatePlan),
@@ -295,11 +312,18 @@ enum Transaction {
 impl Approval {
     fn begin(&self, password: &Password) -> std::result::Result<Transaction, E> {
         match self {
-            Self::Ordinary(a) | Self::Input(a) | Self::Verified(a, _) => {
+            Self::Ordinary(a)
+            | Self::Input(a, _)
+            | Self::InputVerified(a)
+            | Self::InputVerifiedPair(a)
+            | Self::InputRelational(a)
+            | Self::Verified(a, _) => {
                 begin_transaction_plan(a, password).map(Transaction::Ordinary)
             }
             Self::Outbox(a) => begin_transaction_plan(a, password).map(Transaction::Outbox),
             Self::Update(a)
+            | Self::InputRelationalRow(a)
+            | Self::InputRelationalTransfer(a)
             | Self::VerifiedVersion(a)
             | Self::VerifiedRow(a)
             | Self::VerifiedConservation(a)
@@ -311,10 +335,17 @@ impl Approval {
     }
     fn valid_profile(&self) -> bool {
         match self {
-            Self::Ordinary(a) | Self::Input(a) | Self::Verified(a, _) => !a.is_outbox(),
+            Self::Ordinary(a)
+            | Self::Input(a, _)
+            | Self::InputVerified(a)
+            | Self::InputVerifiedPair(a)
+            | Self::InputRelational(a)
+            | Self::Verified(a, _) => !a.is_outbox(),
             Self::Outbox(a) => a.is_outbox(),
             Self::Update(_) => true,
-            Self::VerifiedVersion(a)
+            Self::InputRelationalRow(a)
+            | Self::InputRelationalTransfer(a)
+            | Self::VerifiedVersion(a)
             | Self::VerifiedRow(a)
             | Self::VerifiedConservation(a)
             | Self::CheckedConservation(a) => a.is_versioned(),
@@ -324,7 +355,13 @@ impl Approval {
     fn profile(&self) -> wire::Profile {
         match self {
             Self::Ordinary(_) => wire::Profile::Ordered,
-            Self::Input(_) => wire::Profile::Input,
+            Self::InputVerified(_) => wire::Profile::InputVerified,
+            Self::InputVerifiedPair(_) => wire::Profile::InputVerifiedPair,
+            Self::InputRelational(_) => wire::Profile::InputRelational,
+            Self::InputRelationalRow(_) => wire::Profile::InputRelationalRow,
+            Self::InputRelationalTransfer(_) => wire::Profile::InputRelationalTransfer,
+            Self::Input(_, true) => wire::Profile::InputComputed,
+            Self::Input(_, false) => wire::Profile::Input,
             Self::VerifiedVersion(_) => wire::Profile::VerifiedVersion,
             Self::VerifiedRow(_) => wire::Profile::VerifiedRow,
             Self::VerifiedConservation(_) => wire::Profile::VerifiedConservation,
@@ -420,6 +457,11 @@ fn receive_or_cleanup(
                             | wire::Profile::VerifiedRow
                             | wire::Profile::VerifiedConservation
                             | wire::Profile::CheckedConservation
+                            | wire::Profile::InputVerified
+                            | wire::Profile::InputVerifiedPair
+                            | wire::Profile::InputRelational
+                            | wire::Profile::InputRelationalRow
+                            | wire::Profile::InputRelationalTransfer
                     ) =>
             {
                 ChildFailure::Precondition
@@ -432,6 +474,45 @@ fn receive_or_cleanup(
 #[path = "conservation_checker.rs"]
 mod conservation_checker;
 use conservation_checker::RuntimeConservation;
+#[path = "debit_checker.rs"]
+mod debit_checker;
+use debit_checker::{RuntimeDebit, RuntimeTransfer};
+enum RuntimeCheck<'a> {
+    Conservation(RuntimeConservation<'a>),
+    Debit(RuntimeDebit<'a>),
+    Transfer(RuntimeTransfer<'a>),
+}
+impl RuntimeCheck<'_> {
+    fn observe(&mut self, step: usize, v: &TypedValue) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.observe(step, v),
+            Self::Debit(r) => r.observe(step, v),
+            Self::Transfer(r) => r.observe(step, v),
+        }
+    }
+    fn validate_cas(&mut self, step: usize, args: &[TypedValue]) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.validate_cas(step, args),
+            Self::Debit(r) => r.validate_cas(step, args),
+            Self::Transfer(r) => r.validate_cas(step, args),
+        }
+    }
+    fn applied(&mut self, step: usize) -> std::result::Result<(), ()> {
+        match self {
+            Self::Conservation(r) => r.applied(step),
+            Self::Debit(r) => r.applied(step),
+            Self::Transfer(r) => r.applied(step),
+        }
+    }
+    fn complete(&self) -> bool {
+        match self {
+            Self::Conservation(r) => r.complete(),
+            Self::Debit(r) => r.complete(),
+            Self::Transfer(r) => r.complete(),
+        }
+    }
+}
+
 fn mismatch(
     tx: Transaction,
     p: &mut Pipes,
@@ -441,7 +522,13 @@ fn mismatch(
     step: usize,
 ) -> i32 {
     let status = if tx.rollback().is_ok() {
-        Status::RuntimeConservationMismatch
+        if p.profile == wire::Profile::InputRelationalTransfer {
+            Status::RuntimeTransferMismatch
+        } else if p.profile == wire::Profile::InputRelationalRow {
+            Status::RuntimeDebitMismatch
+        } else {
+            Status::RuntimeConservationMismatch
+        }
     } else {
         Status::RollbackUnconfirmed
     };
@@ -455,6 +542,10 @@ pub(super) fn run(
     password: &Password,
     app: &OrderedApplication,
     static_args: Vec<Vec<Option<TypedValue>>>,
+    native_input: Option<u64>,
+    second_native_input: Option<u64>,
+    debit_key: Option<TypedValue>,
+    transfer_keys: Option<[TypedValue; 2]>,
 ) -> Result<i32> {
     let profile = wire::Profile::for_app(app);
     if profile != approved.profile() || !approved.valid_profile() {
@@ -475,7 +566,48 @@ pub(super) fn run(
             "ordered argument mask mismatch; no transaction dispatched",
         ));
     }
-    let mut runtime = app.checked_conservation().map(RuntimeConservation::new);
+    for (index, word) in [
+        (app.native_input(), native_input),
+        (app.second_native_input(), second_native_input),
+    ] {
+        match (index, word) {
+            (Some(i), Some(w)) => {
+                let Scalar::Integer(ty) = app.inputs()[i].ty.scalar else {
+                    return Err(fail("invalid native input type"));
+                };
+                if wire::integer_word(ty, w).is_none() {
+                    return Err(fail("invalid native input word"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(fail("native input authority mismatch")),
+        }
+    }
+    let mut runtime = match (
+        app.input_transfer(),
+        transfer_keys,
+        app.input_debit(),
+        debit_key,
+    ) {
+        (Some(spec), Some(keys), None, None) => Some(RuntimeCheck::Transfer(
+            RuntimeTransfer::new(
+                spec,
+                keys,
+                native_input.ok_or_else(|| fail("missing transfer amount"))?,
+            )
+            .map_err(|_| fail("transfer input row keys must be distinct"))?,
+        )),
+        (None, None, Some(spec), Some(key)) => Some(RuntimeCheck::Debit(RuntimeDebit::new(
+            spec,
+            key,
+            native_input.ok_or_else(|| fail("missing debit amount"))?,
+        ))),
+        (None, None, None, None) => app
+            .checked_conservation()
+            .map(RuntimeConservation::new)
+            .map(RuntimeCheck::Conservation),
+        _ => return Err(fail("debit key authority mismatch")),
+    };
     let mut p = Pipes::new_for(child, profile)?;
     if p.receive(child, fp, 0, &[false; wire::WORDS], false)
         .is_err()
@@ -498,8 +630,18 @@ pub(super) fn run(
             ))
         }
     };
-    if p.send(fp, 0, Status::Ack, 0, false).is_err() {
+    if p.send(fp, 0, Status::Ack, native_input.unwrap_or(0), false)
+        .is_err()
+    {
         return Ok(cleanup(tx, ChildFailure::Other));
+    }
+    if let Some(word) = second_native_input {
+        if p.receive(child, fp, 256, &[false; wire::WORDS], false)
+            .is_err()
+            || p.send(fp, 256, Status::Ack, word, false).is_err()
+        {
+            return Ok(cleanup(tx, ChildFailure::Other));
+        }
     }
     for (i, (step, statics)) in app.steps().iter().zip(static_args).enumerate() {
         let number = i + 1;
@@ -534,6 +676,15 @@ pub(super) fn run(
                     return Ok(cleanup(tx, ChildFailure::Other));
                 };
                 args.push(value)
+            }
+        }
+        if runtime.as_ref().is_some_and(|r| match r {
+            RuntimeCheck::Debit(r) => r.validate_key(number, &args).is_err(),
+            RuntimeCheck::Transfer(r) => r.validate_key(number, &args).is_err(),
+            _ => false,
+        }) {
+            {
+                return Ok(mismatch(tx, &mut p, child, fp, hash, number));
             }
         }
         let payload = match step.kind() {
@@ -874,6 +1025,25 @@ mod verified_exit_tests {
     fn native_precondition_exit_is_recognized_only_in_verified_expected_phase() {
         for (profile, allowed, want) in [
             (wire::Profile::Verified, true, ChildFailure::Precondition),
+            (
+                wire::Profile::InputRelational,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputRelational, false, ChildFailure::Other),
+            (
+                wire::Profile::InputVerifiedPair,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputVerifiedPair, false, ChildFailure::Other),
+            (
+                wire::Profile::InputVerified,
+                true,
+                ChildFailure::Precondition,
+            ),
+            (wire::Profile::InputVerified, false, ChildFailure::Other),
+            (wire::Profile::InputComputed, true, ChildFailure::Other),
             (
                 wire::Profile::VerifiedPair,
                 true,

@@ -9,7 +9,7 @@ use crate::{
 };
 
 mod affine;
-pub use affine::AffineEvidence;
+pub use affine::{AffineEvidence, RelationEvidence, SumRelationEvidence};
 
 pub const MAX_OBLIGATIONS: usize = 32;
 pub const MAX_MODEL_NODES: usize = 16_777_216;

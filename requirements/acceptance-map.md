@@ -154,3 +154,19 @@ The production goals are extensive. Prototype stages provide useful compiler evi
 0.57 partial evidence for 4,11,21–23,40,44–45,47–48,52–53,57–58: exact actual typed value/version bind validation and readback total equality before commit, synthetic adversarial checker tests, actual independent PostgreSQL transaction checks. No global DB/engine/concurrency proof. See [runtime checks](../specification/postgresql-native-verified-conservation-checked.md).
 
 0.58 partial evidence for 4,7–10,40,44–45,47–48,52,58: compiler declares exact external scalar types and bind positions, restrictive manifest signatures, trusted protected input snapshot and strict typed parsing, parameter-only binds and actual transactional rollback. No generic application runtime or dynamic SQL. See [native input](../specification/postgresql-native-input.md).
+
+0.59 partial evidence for 4,7–10,40,44–45,47–48,52,58: exact declared native integer input, checked reciprocal width/encoding, immutable slot and native arithmetic result to sealed INSERT; actual overflow rollback. No ordinary input escape hatch or verified-input proof claims. See [computed input](../specification/postgresql-native-input-computed.md).
+
+0.60 partial evidence for 4,7–11,21–23,40,44–45,47–48,52–53,58: strict explicit external native integer source with mandatory checked-IR contract and structural evidence, actual native prerequisite gate before result bind and rollback on excluded input. No general DB/concurrency proof. See [verified external input](../specification/postgresql-native-input-verified.md).
+
+0.61 partial evidence for 4,7–11,21–23,40,44–45,47–48,52–53,58: two approved externally validated native integer slots, exact distinct initial phases, mandatory checked typed-IR calculation contract and actual transactional rollback when either operand is excluded. See [verified pair input](../specification/postgresql-native-input-verified-pair.md).
+
+0.62 partial evidence for 4,11,21–23: exact symbolic clipped integer domain under a direct parameter order predicate, checked affine extrema and intermediate widths, mandatory actual native original guard and explicit source-bound evidence. No SMT/general native/DB correctness proof. See [relational affine contracts](../specification/relational-affine-contracts.md).
+
+0.63 partial evidence for 4,7–11,21–23,40,44–45,47–48,52–53,58: explicit new relational checked proof in ordinary native paired external inputs, exact structural proof/authorization and actual transactional precondition rollback. No general DB invariant/CAS proof. See [relational input](../specification/postgresql-native-input-relational.md).
+
+0.64 partial evidence for 4,7–11,21–23,40,44–45,47–48,52–54,57–58: actual native proved dynamic row subtraction, immutable same typed external key, observed version and balance, exact runtime checks before CAS and commit. No generalized concurrent invariant proof. See [dynamic relational debit](../specification/postgresql-native-input-relational-row.md).
+
+0.65 partial evidence for 4,11,21–23: exact upper-sum clipped unsigned integer domain for a direct total type-max-minus-parameter predicate, checked affine extrema, intermediate widths, actual original native gate and v5 evidence. No SMT/general DB theorem. See [sum relation](../specification/sum-relational-affine-contracts.md).
+
+0.66 experimental evidence: exact typed dynamic two-row shared-amount conservation, static approved plan and parameter bounds, independent actual runtime key/version/SET/readback and wide total checks, confirmed rollback on failure, no automatic retry. This is not general financial, tenant authorization or database correctness proof; see the 0.66 transfer profile.

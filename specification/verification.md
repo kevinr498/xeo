@@ -28,3 +28,7 @@ Proof assumes distinct exclusively borrowed accounts and checked decimal arithme
 **0.21 implementation update:** [Total finite preconditions and native guard](finite-preconditions.md) adds optional requires checked for every finite input, nonempty admitted domain, conditional postcondition and actual mandatory native entry guard exit78. Prior no-requires model remains unchanged. No static caller proof, SMT, machine-code proof or database contract claim.
 
 **0.51 status:** [Symbolic affine checked integer proofs](affine-contracts.md) reason over exact admitted integer boxes and checked typed-IR affine extrema, not enumeration; every arithmetic intermediate remains width-checked. Legacy finite proof artifacts unchanged. Actual native tests and independent evidence reconstruction are separate from typed-model proof; no solver/native compiler/database formal correctness claim.
+
+See [0.62 bounded relational integer affine contracts](relational-affine-contracts.md) for direct ordered parameter comparisons and exact clipped-domain integral vertices.
+
+See [0.65 exact upper-sum relational affine contracts](sum-relational-affine-contracts.md) for overflow-safe unsigned credit conditions.
