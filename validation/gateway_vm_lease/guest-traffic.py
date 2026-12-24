@@ -199,9 +199,8 @@ def validate_gate(actual,base):
             "unexpected fixture gate or hook expression")
     q=extra["set"];elements=q.pop("elem",[])
     typ=q.pop("type",None)
-    # These are two closed, semantically identical JSON representations of
-    # the exact typed nfproto selector, not arbitrary set types.
-    require(typ=="nf_proto" or canon(typ)==canon({"typeof":{"meta":{"key":"nfproto"}}}),
+    # Exact nft 1.0.9 observed typed nfproto selector.
+    require(typ=="nf_proto",
             "unexpected fixture lease key type")
     require(canon(q)==canon({"family":"inet","table":GATE,"name":LIVE,"flags":["timeout"],"size":1,"timeout":TTL}),
             "unexpected singleton lease set")
@@ -210,9 +209,13 @@ def validate_gate(actual,base):
     item=elements[0]
     require(isinstance(item,dict) and set(item)=={"elem"} and isinstance(item["elem"],dict),"unknown lease element")
     elem=item["elem"]
-    require(set(elem)=={"val","timeout","expires"} and elem["val"]=="ipv4"
-            and type(elem["timeout"]) is int and elem["timeout"]==TTL and type(elem["expires"]) is int
-            and 0<=elem["expires"]<=TTL,"unexpected lease element lifetime or key")
+    # Actual nft 1.0.9 omits the element timeout when it inherits the
+    # exact verified set default (15s). No independent per-element
+    # override or arbitrary metadata is admitted. Zero remaining seconds
+    # is still element-present, never the empty/expired verdict.
+    require(set(elem)=={"val","expires"} and elem["val"]=="ipv4"
+            and type(elem["expires"]) is int and 0<=elem["expires"]<=TTL,
+            "unexpected lease element lifetime or key")
     return elem["expires"]
 
 def diagnostic_gate_rows(value):

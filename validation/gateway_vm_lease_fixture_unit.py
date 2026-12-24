@@ -16,7 +16,7 @@ def gate_rows(base,active):
     g=lease.GATE
     new=copy.deepcopy(base)
     q={"family":"inet","table":g,"name":"live","handle":2,"type":"nf_proto","flags":["timeout"],"size":1,"timeout":15}
-    if active:q["elem"]=[{"elem":{"val":"ipv4","timeout":15,"expires":8}}]
+    if active:q["elem"]=[{"elem":{"val":"ipv4","expires":8}}]
     new["nftables"] += [
       {"table":{"family":"inet","name":g,"handle":30}},
       {"set":q},
@@ -88,6 +88,12 @@ def main():
             lambda x:x["gate_armed"]["nftables"][-3]["set"].update(flags=["timeout","dynamic"]),
             lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(val="ipv6"),
             lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(timeout=16),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(timeout=15),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(expires=16),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(expires=-1),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(expires="14"),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"].update(timeout=16),
+            lambda x:x["gate_armed"]["nftables"][-3]["set"].update(type={"typeof":{"meta":{"key":"nfproto"}}}),
             lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(expires=True),
             lambda x:x["gate_armed"]["nftables"][-3]["set"]["elem"][0]["elem"].update(expires=0),
             lambda x:x["gate_empty"]["nftables"][-3]["set"].update(handle=3),
@@ -111,6 +117,20 @@ def main():
     g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
     assert g.validate_gate(t["gate_empty"],t["rules_before"]) is None
     assert g.validate_gate(t["gate_armed"],t["rules_before"])==8
+    # Authentic actual armed gate captured on hosted run 51634855919,
+    # job 159602917295. It failed the prior overstrict representation
+    # predicate; row evidence is not a prior traffic/expiry pass.
+    captured=Path(__file__).parent/"fixtures/gateway-lease-nft-1.0.9-active.json"
+    assert old.sha(captured)=="44c47cd0a2f1fb141b05fb88c54903b6db578071d09bdf729a6fdd96ac72dc98"
+    authentic=json.loads(captured.read_bytes())
+    joined={"nftables":t["rules_before"]["nftables"]+authentic["nftables"]}
+    assert g.validate_gate(joined,t["rules_before"])==14
+    assert lease.composite(joined,t["rules_before"],True)
+    just_present=copy.deepcopy(joined)
+    just_present["nftables"][-3]["set"]["elem"][0]["elem"]["expires"]=0
+    assert g.validate_gate(just_present,t["rules_before"])==0
+    refused(lambda:lease.composite(just_present,t["rules_before"],True))
+    refused(lambda:lease.composite(just_present,t["rules_before"],False))
     assert g.GATE_BATCH.count("\n")==4 and g.ARM_BATCH=="create element inet xeo_fixture_lease live { ipv4 timeout 15s }\n"
     refused(lambda:g.exact_json('{"nftables":[],"nftables":[]}'))
     refused(lambda:g.exact_json('{"x":1.5}'))
@@ -119,7 +139,7 @@ def main():
     # Diagnostic-only unknown format: captured exact rows are retained,
     # but the actual gate validator must still refuse them.
     unrecognized=copy.deepcopy(t["gate_armed"])
-    del unrecognized["nftables"][-3]["set"]["elem"][0]["elem"]["timeout"]
+    unrecognized["nftables"][-3]["set"]["elem"][0]["elem"]["timeout"]=15
     refused(lambda:g.validate_gate(unrecognized,t["rules_before"]))
     raw=g.diagnostic_gate_rows(unrecognized)
     assert len(json.loads(raw))==4

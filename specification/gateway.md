@@ -738,3 +738,18 @@ hosted run is required. No claim is made of immediate disconnect on
 supervisor death, a hard wall-clock deadline, in-flight packet
 revocation, kernel resource quota, HA, malicious administrator
 resistance or deployment readiness.
+
+The first armed-gate diagnostic on hosted run 51634855919, job
+159602917295, observed nft 1.0.9's actual IPv4 element representation:
+the enclosing set reports the exact 15-second timeout, while its
+element has only the IPv4 value and remaining seconds (observed 14).
+The exact four synthetic rows are retained in
+`validation/fixtures/gateway-lease-nft-1.0.9-active.json`
+(SHA-256 `44c47cd0a2f1fb141b05fb88c54903b6db578071d09bdf729a6fdd96ac72dc98`).
+That run was a **failed strict representation check**, not a successful
+lease lifecycle test. The revised independent checkers admit only this
+observed inherited-timeout schema, with the exact enclosing timeout
+and positive remaining time for confirmed arm/live observations. A
+displayed zero remaining seconds during polling is still an element,
+not proof of empty/expired state. Actual absence and the real packet
+denial and shutdown checks remain required.

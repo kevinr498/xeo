@@ -42,14 +42,17 @@ def composite(raw,original,active):
     props={k:v for k,v in val.items() if k not in ("handle","type","elem")}
     require(canonical_json(props)==canonical_json({"family":"inet","table":GATE,"name":"live",
             "flags":["timeout"],"timeout":TTL,"size":1}),"unexpected timed singleton set")
-    require(val.get("type")=="nf_proto" or canonical_json(val.get("type"))==canonical_json({"typeof":{"meta":{"key":"nfproto"}}}),
+    require(val.get("type")=="nf_proto",
             "wrong gate datatype")
     if active:
         require(isinstance(elem,list) and len(elem)==1 and isinstance(elem[0],dict) and set(elem[0])=={"elem"},
                 "missing singleton active lease")
         e=elem[0]["elem"]
-        require(isinstance(e,dict) and set(e)=={"val","timeout","expires"} and e["val"]=="ipv4"
-                and type(e["timeout"]) is int and e["timeout"]==TTL and type(e["expires"]) is int and 0<e["expires"]<=TTL,
+        # Exact observed representation: inherit the verified 15s set
+        # timeout, no independent element override. Arm/live snapshots
+        # require positive remaining time; zero is not an empty set.
+        require(isinstance(e,dict) and set(e)=={"val","expires"} and e["val"]=="ipv4"
+                and type(e["expires"]) is int and 0<e["expires"]<=TTL,
                 "unexpected active key/timeout")
     else:require(elem==[],"lease gate is not empty")
     return canonical_json({k:({a:b for a,b in v.items() if a!="elem"} if k=="set" else v) for k,v in gate.items()})

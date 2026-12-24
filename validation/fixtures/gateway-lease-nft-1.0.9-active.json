@@ -1,0 +1,69 @@
+{
+  "nftables": [
+    {
+      "table": {
+        "family": "inet",
+        "handle": 6,
+        "name": "xeo_fixture_lease"
+      }
+    },
+    {
+      "set": {
+        "elem": [
+          {
+            "elem": {
+              "expires": 14,
+              "val": "ipv4"
+            }
+          }
+        ],
+        "family": "inet",
+        "flags": [
+          "timeout"
+        ],
+        "handle": 1,
+        "name": "live",
+        "size": 1,
+        "table": "xeo_fixture_lease",
+        "timeout": 15,
+        "type": "nf_proto"
+      }
+    },
+    {
+      "chain": {
+        "family": "inet",
+        "handle": 2,
+        "hook": "forward",
+        "name": "gate",
+        "policy": "drop",
+        "prio": -10,
+        "table": "xeo_fixture_lease",
+        "type": "filter"
+      }
+    },
+    {
+      "rule": {
+        "chain": "gate",
+        "expr": [
+          {
+            "match": {
+              "left": {
+                "meta": {
+                  "key": "nfproto"
+                }
+              },
+              "op": "==",
+              "right": "@live"
+            }
+          },
+          {
+            "accept": null
+          }
+        ],
+        "family": "inet",
+        "handle": 3,
+        "table": "xeo_fixture_lease"
+      }
+    }
+  ]
+}
